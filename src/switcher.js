@@ -1,0 +1,1658 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { AppStore } = require('./store');
+const { Logger } = require('./logger');
+const { AppError, translateSystemError } = require('./errors');
+const {
+  INTERNAL_MARKER_FILE,
+  normalizeWinPath,
+  isSameOrSubpath,
+  assertSafeGameSavePath,
+  inspectPath,
+  scanDirectory,
+  buildDirectoryFingerprint,
+  diffFingerprints,
+  checkDirectoryWritableAndUnlocked,
+  copyDirectoryVerified,
+  removeJunctionOnly,
+  createJunction,
+  removeRealDirectory,
+  writeJsonAtomic,
+  readJsonSafe,
+  formatBytes,
+  slugify
+} = require('./fs-utils');
+const {
+  detectRunningGameProcesses,
+  findExecutablesInDir,
+  launchExecutable
+} = require('./windows-dialogs');
+
+const PROFILE_COLORS = [
+  '#ff2e93', // Vice Pink
+  '#00e5ff', // Vice Cyan
+  '#ff9f1c', // Sunset Orange
+  '#9b5de5', // Neon Purple
+  '#00f5a0', // Miami Mint
+  '#ff595e'  // Coral Red
+];
+
+class SaveSwitcher {
+  /**
+   * @param {object} [options]
+   * @param {string} [options.dataDir] Diretório de dados customizado (padrão: %APPDATA%\GTAVISaveSwitcher)
+   * @param {function} [options.processDetector] Injeção opcional para testes
+   * @param {function} [options.launcherRunner] Injeção opcional para testes
+   */
+  constructor(options = {}) {
+    this.store = new AppStore(options.dataDir || null);
+    this.logger = new Logger(this.store.logsDir);
+    this.processDetector = options.processDetector || detectRunningGameProcesses;
+    this.launcherRunner = options.launcherRunner || launchExecutable;
+    this.operationLock = false;
+  }
+
+  /**
+   * Garante que duas operações críticas (ex: cliques duplos em Play) não rodem ao mesmo tempo.
+   */
+  async withLock(operationName, fn) {
+    if (this.operationLock) {
+      throw new AppError({
+        code: 'ERR_OPERATION_IN_PROGRESS',
+        title: 'Outra operação já está em andamento',
+        message: `Aguarde a operação atual terminar antes de ${operationName}.`,
+        suggestion: 'Espere alguns segundos e tente novamente.',
+        statusCode: 409
+      });
+    }
+    this.operationLock = true;
+    try {
+      return await fn();
+    } finally {
+      this.operationLock = false;
+    }
+  }
+
+  /**
+   * Resolve o caminho completo do executável do launcher a partir da configuração.
+   */
+  resolveLauncherExePath(config = null) {
+    const cfg = config || this.store.getConfig();
+    if (cfg.launcherExe) {
+      if (path.isAbsolute(cfg.launcherExe)) {
+        return cfg.launcherExe;
+      }
+      if (cfg.launcherDir) {
+        return path.join(cfg.launcherDir, cfg.launcherExe);
+      }
+    }
+    if (cfg.launcherDir && fs.existsSync(cfg.launcherDir)) {
+      const found = findExecutablesInDir(cfg.launcherDir);
+      if (found.length === 1) {
+        return found[0].fullPath;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * Retorna estado completo do aplicativo para a interface.
+   */
+  getState() {
+    const config = this.store.getConfig();
+    const rawProfiles = this.store.listProfilesRaw();
+    const backups = this.store.listBackupsRaw();
+
+    const gameSaveStatus = this.inspectGameSaveStatus(config, rawProfiles);
+
+    const profiles = rawProfiles.map((p) => {
+      const saveDir = this.store.getProfileSaveDir(p.id);
+      const scan = fs.existsSync(saveDir) ? scanDirectory(saveDir, { ignoreMarker: true }) : {
+        exists: false,
+        fileCount: 0,
+        totalBytes: 0,
+        latestMtimeIso: null
+      };
+      const isLinked = gameSaveStatus.linkedProfileId === p.id;
+      const isActive = isLinked || (gameSaveStatus.type !== 'junction' && config.activeProfileId === p.id);
+      return {
+        ...p,
+        saveDir,
+        fileCount: scan.fileCount,
+        totalBytes: scan.totalBytes,
+        formattedSize: formatBytes(scan.totalBytes),
+        latestMtimeIso: scan.latestMtimeIso,
+        isLinked,
+        isActive,
+        isSelected: config.selectedProfileId === p.id
+      };
+    });
+
+    const launcherExecutables = config.launcherDir && fs.existsSync(config.launcherDir)
+      ? findExecutablesInDir(config.launcherDir)
+      : [];
+    const resolvedLauncherExe = this.resolveLauncherExePath(config);
+
+    return {
+      dataDir: this.store.dataDir,
+      profilesDir: this.store.profilesDir,
+      backupsDir: this.store.backupsDir,
+      logsFile: this.logger.logFile,
+      config,
+      launcherStatus: {
+        dirConfigured: Boolean(config.launcherDir),
+        dirExists: Boolean(config.launcherDir && fs.existsSync(config.launcherDir)),
+        resolvedExe: resolvedLauncherExe,
+        exeExists: Boolean(resolvedLauncherExe && fs.existsSync(resolvedLauncherExe)),
+        detectedExecutables: launcherExecutables
+      },
+      gameSaveStatus,
+      profiles,
+      backups: backups.map((b) => ({
+        ...b,
+        formattedSize: formatBytes(b.totalBytes || 0)
+      }))
+    };
+  }
+
+  /**
+   * Analisa o estado atual da pasta de saves do jogo (Junction vs Pasta Real vs Ausente + Diff de timestamps).
+   */
+  inspectGameSaveStatus(config, profiles = null) {
+    const cfg = config || this.store.getConfig();
+    const allProfiles = profiles || this.store.listProfilesRaw();
+
+    if (!cfg.gameSaveDir) {
+      return {
+        configured: false,
+        exists: false,
+        type: 'unconfigured',
+        linkedProfileId: null,
+        linkedProfileName: null,
+        fileCount: 0,
+        totalBytes: 0,
+        formattedSize: '0 B',
+        latestMtimeIso: null,
+        unsyncedChanges: null,
+        warning: null
+      };
+    }
+
+    const pathInfo = inspectPath(cfg.gameSaveDir);
+    let linkedProfileId = null;
+    let linkedProfileName = null;
+    let junctionTarget = pathInfo.target || null;
+    let junctionBroken = false;
+
+    if (pathInfo.type === 'junction') {
+      junctionBroken = !pathInfo.targetExists;
+      if (junctionTarget) {
+        const normTarget = normalizeWinPath(junctionTarget);
+        for (const p of allProfiles) {
+          const pSaveDir = this.store.getProfileSaveDir(p.id);
+          if (normalizeWinPath(pSaveDir) === normTarget) {
+            linkedProfileId = p.id;
+            linkedProfileName = p.name;
+            break;
+          }
+        }
+      }
+    }
+
+    let scan = { exists: false, fileCount: 0, totalBytes: 0, latestMtimeIso: null, latestMtimeMs: 0 };
+    if (pathInfo.exists && (pathInfo.type === 'directory' || (pathInfo.type === 'junction' && !junctionBroken))) {
+      scan = scanDirectory(cfg.gameSaveDir, { ignoreMarker: true });
+    }
+
+    let marker = null;
+    let unsyncedChanges = null;
+    let warning = null;
+
+    if (pathInfo.type === 'file') {
+      warning = 'O caminho configurado aponta para um arquivo em vez de uma pasta.';
+    } else if (pathInfo.type === 'junction' && junctionBroken) {
+      warning = 'O Link Simbólico (Junction) da pasta do jogo está quebrado (aponta para uma pasta que não existe mais).';
+    } else if (pathInfo.type === 'directory') {
+      marker = readJsonSafe(path.join(cfg.gameSaveDir, INTERNAL_MARKER_FILE), null);
+
+      if (cfg.switchMode === 'junction' && scan.fileCount > 0) {
+        warning = 'A pasta do jogo atualmente é uma pasta real (não um Junction). Ao dar Play, você poderá importar, sincronizar ou fazer backup antes de ativar o link simbólico.';
+      } else if (cfg.switchMode === 'copy' && cfg.activeSession && cfg.activeSession.fingerprint) {
+        const currentFp = buildDirectoryFingerprint(cfg.gameSaveDir);
+        const diff = diffFingerprints(cfg.activeSession.fingerprint, currentFp);
+        if (diff.changed) {
+          unsyncedChanges = {
+            ...diff,
+            lastProfileId: cfg.activeSession.profileId,
+            lastProfileName: cfg.activeSession.profileName
+          };
+        }
+      }
+    }
+
+    return {
+      configured: true,
+      path: cfg.gameSaveDir,
+      exists: pathInfo.exists,
+      type: pathInfo.type,
+      junctionTarget,
+      junctionBroken,
+      linkedProfileId,
+      linkedProfileName,
+      marker,
+      fileCount: scan.fileCount,
+      totalBytes: scan.totalBytes,
+      formattedSize: formatBytes(scan.totalBytes),
+      latestMtimeIso: scan.latestMtimeIso,
+      unsyncedChanges,
+      warning
+    };
+  }
+
+  /**
+   * Atualiza configurações com validação rigorosa de caminhos.
+   */
+  updateSettings(input) {
+    const current = this.store.getConfig();
+    const next = { ...current };
+
+    if (typeof input.gameSaveDir === 'string') {
+      const trimmed = input.gameSaveDir.trim();
+      if (trimmed) {
+        next.gameSaveDir = assertSafeGameSavePath(trimmed, this.store.dataDir);
+      } else {
+        next.gameSaveDir = '';
+      }
+    }
+
+    if (typeof input.launcherDir === 'string') {
+      const trimmed = input.launcherDir.trim();
+      if (trimmed) {
+        const resolved = path.resolve(trimmed);
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          throw new AppError({
+            code: 'ERR_INVALID_LAUNCHER_DIR',
+            title: 'Pasta do Launcher inválida',
+            message: `A pasta "${resolved}" não existe ou não é um diretório válido.`,
+            suggestion: 'Use o botão "Procurar Pasta" para escolher a pasta onde o launcher está instalado.'
+          });
+        }
+        next.launcherDir = resolved;
+        // Se mudou a pasta e não enviou launcherExe explicitamente, tenta detectar automaticamente
+        if (input.launcherExe === undefined) {
+          const detected = findExecutablesInDir(resolved);
+          if (detected.length > 0) {
+            next.launcherExe = detected[0].relPath;
+          } else {
+            next.launcherExe = '';
+          }
+        }
+      } else {
+        next.launcherDir = '';
+      }
+    }
+
+    if (typeof input.launcherExe === 'string') {
+      const trimmed = input.launcherExe.trim();
+      if (trimmed) {
+        const full = path.isAbsolute(trimmed)
+          ? trimmed
+          : (next.launcherDir ? path.join(next.launcherDir, trimmed) : trimmed);
+        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+          throw new AppError({
+            code: 'ERR_LAUNCHER_NOT_FOUND',
+            title: 'Executável do Launcher não encontrado',
+            message: `O executável "${full}" não foi encontrado.`,
+            suggestion: 'Selecione um arquivo .exe, .bat ou .lnk válido dentro da pasta do launcher.'
+          });
+        }
+        next.launcherExe = path.isAbsolute(trimmed) && next.launcherDir && isSameOrSubpath(full, next.launcherDir)
+          ? path.relative(next.launcherDir, full)
+          : trimmed;
+        if (!next.launcherDir) {
+          next.launcherDir = path.dirname(full);
+        }
+      } else {
+        next.launcherExe = '';
+      }
+    }
+
+    if (typeof input.launcherArgs === 'string') {
+      next.launcherArgs = input.launcherArgs.trim();
+    }
+
+    if (input.switchMode === 'junction' || input.switchMode === 'copy') {
+      next.switchMode = input.switchMode;
+    }
+
+    if (typeof input.autoBackupBeforePlay === 'boolean') {
+      next.autoBackupBeforePlay = input.autoBackupBeforePlay;
+    }
+
+    if (input.maxAutoBackups !== undefined) {
+      const num = Number(input.maxAutoBackups);
+      if (!Number.isFinite(num) || num < 3 || num > 200) {
+        throw new AppError({
+          code: 'ERR_INVALID_CONFIG',
+          title: 'Limite de backups inválido',
+          message: 'O limite de backups automáticos deve ficar entre 3 e 200.',
+          suggestion: 'Informe um número entre 3 e 200 (recomendado: 25).'
+        });
+      }
+      next.maxAutoBackups = Math.floor(num);
+    }
+
+    if (input.selectedProfileId !== undefined) {
+      if (input.selectedProfileId === null || input.selectedProfileId === '') {
+        next.selectedProfileId = null;
+      } else {
+        this.store.requireProfile(input.selectedProfileId);
+        next.selectedProfileId = input.selectedProfileId;
+      }
+    }
+
+    const saved = this.store.saveConfig(next);
+    this.logger.info('SETTINGS_UPDATED', 'Configurações atualizadas com sucesso.', {
+      gameSaveDir: saved.gameSaveDir,
+      launcherDir: saved.launcherDir,
+      launcherExe: saved.launcherExe,
+      switchMode: saved.switchMode
+    });
+    return saved;
+  }
+
+  /**
+   * Pré-visualiza uma pasta de save antes de importar na criação de perfil.
+   */
+  previewSaveFolder(folderPath) {
+    if (!folderPath || !folderPath.trim()) {
+      throw new AppError({
+        code: 'ERR_PATH_NOT_FOUND',
+        title: 'Caminho não informado',
+        message: 'Informe o caminho da pasta onde está o save.',
+        suggestion: 'Clique em "Procurar Pasta" para escolher o diretório do save.'
+      });
+    }
+    const resolved = path.resolve(folderPath.trim());
+    const info = inspectPath(resolved);
+    if (!info.exists || (info.type !== 'directory' && info.type !== 'junction')) {
+      throw new AppError({
+        code: 'ERR_PATH_NOT_FOUND',
+        title: 'Pasta de save não encontrada',
+        message: `A pasta "${resolved}" não existe ou não é um diretório.`,
+        suggestion: 'Verifique se o caminho está correto.'
+      });
+    }
+    const scan = scanDirectory(resolved, { ignoreMarker: true });
+    return {
+      path: resolved,
+      fileCount: scan.fileCount,
+      dirCount: scan.dirCount,
+      totalBytes: scan.totalBytes,
+      formattedSize: formatBytes(scan.totalBytes),
+      latestMtimeIso: scan.latestMtimeIso,
+      sampleFiles: scan.files.slice(0, 8).map((f) => f.relPath)
+    };
+  }
+
+  /**
+   * Cria um novo perfil copiando o save selecionado para %APPDATA%\GTAVISaveSwitcher\profiles\<id>\save.
+   */
+  async createProfile({ name, description = '', color = '', sourceMode = 'import', sourceDir = '' }) {
+    return this.withLock('criar um novo perfil', async () => {
+      const cleanName = String(name || '').trim();
+      if (!cleanName) {
+        throw new AppError({
+          code: 'ERR_INVALID_PROFILE_NAME',
+          title: 'Nome do perfil obrigatório',
+          message: 'Informe um nome para identificar este perfil (ex: "História 100%", "Save com Mods").',
+          suggestion: 'Preencha o campo "Nome do Perfil".'
+        });
+      }
+      if (cleanName.length > 60) {
+        throw new AppError({
+          code: 'ERR_INVALID_PROFILE_NAME',
+          title: 'Nome do perfil muito longo',
+          message: 'O nome do perfil deve ter no máximo 60 caracteres.',
+          suggestion: 'Use um nome mais curto e coloque os detalhes no campo de notas.'
+        });
+      }
+
+      const existing = this.store.listProfilesRaw();
+      const duplicate = existing.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+      if (duplicate) {
+        throw new AppError({
+          code: 'ERR_DUPLICATE_PROFILE',
+          title: 'Já existe um perfil com este nome',
+          message: `Já existe um perfil chamado "${duplicate.name}".`,
+          suggestion: 'Escolha outro nome para evitar confusão entre seus saves.'
+        });
+      }
+
+      const config = this.store.getConfig();
+      let resolvedSource = null;
+
+      if (sourceMode === 'import') {
+        if (!sourceDir || !sourceDir.trim()) {
+          throw new AppError({
+            code: 'ERR_SOURCE_REQUIRED',
+            title: 'Pasta do save não informada',
+            message: 'Para importar um save existente, informe onde a pasta desse save está localizada.',
+            suggestion: 'Clique em "Procurar Pasta" e selecione a pasta com os arquivos do save, ou mude para "Perfil Vazio (Novo Jogo)".'
+          });
+        }
+        resolvedSource = path.resolve(sourceDir.trim());
+        const info = inspectPath(resolvedSource);
+        if (!info.exists || (info.type !== 'directory' && info.type !== 'junction')) {
+          throw new AppError({
+            code: 'ERR_PATH_NOT_FOUND',
+            title: 'Pasta de origem do save não encontrada',
+            message: `Não encontramos a pasta "${resolvedSource}".`,
+            suggestion: 'Verifique o caminho e tente selecionar a pasta novamente.'
+          });
+        }
+      } else if (sourceMode === 'current_game') {
+        if (!config.gameSaveDir) {
+          throw new AppError({
+            code: 'ERR_INVALID_CONFIG',
+            title: 'Pasta de save do jogo ainda não configurada',
+            message: 'Para importar o save atual do jogo, primeiro configure a pasta de saves do GTA VI nas Configurações.',
+            suggestion: 'Vá na aba Configurações e aponte a pasta de save do jogo.'
+          });
+        }
+        resolvedSource = path.resolve(config.gameSaveDir);
+        if (!fs.existsSync(resolvedSource)) {
+          throw new AppError({
+            code: 'ERR_PATH_NOT_FOUND',
+            title: 'Pasta de save do jogo não encontrada',
+            message: `A pasta de save do jogo configurada ("${resolvedSource}") ainda não existe.`,
+            suggestion: 'Verifique o caminho nas Configurações ou crie um perfil vazio.'
+          });
+        }
+      } else if (sourceMode !== 'empty') {
+        throw new AppError({
+          code: 'ERR_INVALID_SOURCE_MODE',
+          title: 'Tipo de criação de perfil inválido',
+          message: `Modo de origem desconhecido: "${sourceMode}".`,
+          suggestion: 'Escolha entre Importar pasta existente, Copiar save atual do jogo ou Perfil vazio.'
+        });
+      }
+
+      const id = `${slugify(cleanName)}-${crypto.randomBytes(3).toString('hex')}`;
+      const profileRoot = this.store.getProfileRoot(id);
+      const profileSaveDir = this.store.getProfileSaveDir(id);
+
+      try {
+        fs.mkdirSync(profileSaveDir, { recursive: true });
+
+        let copiedScan = { fileCount: 0, totalBytes: 0 };
+        if (resolvedSource) {
+          if (isSameOrSubpath(profileSaveDir, resolvedSource)) {
+            throw new AppError({
+              code: 'ERR_DANGEROUS_PATH',
+              title: 'Pasta de origem inválida',
+              message: 'A pasta de origem selecionada contém a própria pasta de destino no AppData.',
+              suggestion: 'Selecione apenas a pasta específica do save.'
+            });
+          }
+          copiedScan = copyDirectoryVerified(resolvedSource, profileSaveDir, {
+            ignoreMarker: true,
+            context: `copiar o save do perfil "${cleanName}" para o AppData`
+          });
+        }
+
+        const chosenColor = color || PROFILE_COLORS[existing.length % PROFILE_COLORS.length];
+        const now = new Date().toISOString();
+        const profile = {
+          id,
+          name: cleanName,
+          description: String(description || '').trim(),
+          color: chosenColor,
+          sourceMode,
+          originalSourceDir: resolvedSource,
+          createdAt: now,
+          updatedAt: now,
+          lastUsedAt: null
+        };
+
+        this.store.saveProfileMeta(profile);
+
+        if (!config.selectedProfileId) {
+          this.store.updateConfig({ selectedProfileId: id });
+        }
+
+        this.logger.info('PROFILE_CREATED', `Perfil "${cleanName}" criado no AppData.`, {
+          profileId: id,
+          sourceMode,
+          originalSourceDir: resolvedSource,
+          fileCount: copiedScan.fileCount,
+          totalBytes: copiedScan.totalBytes
+        });
+
+        return {
+          profile,
+          copiedFiles: copiedScan.fileCount,
+          copiedBytes: copiedScan.totalBytes,
+          formattedSize: formatBytes(copiedScan.totalBytes)
+        };
+      } catch (err) {
+        // Limpa pasta parcial se algo falhou na criação
+        try {
+          if (fs.existsSync(profileRoot)) {
+            fs.rmSync(profileRoot, { recursive: true, force: true });
+          }
+        } catch {
+          // ignore cleanup error
+        }
+        const appErr = translateSystemError(err, `criar o perfil "${cleanName}"`);
+        this.logger.error('PROFILE_CREATE_FAILED', appErr.message, appErr.toJSON().error);
+        throw appErr;
+      }
+    });
+  }
+
+  /**
+   * Atualiza metadados de um perfil existente.
+   */
+  updateProfile(profileId, { name, description, color }) {
+    const profile = this.store.requireProfile(profileId);
+    const next = { ...profile };
+
+    if (name !== undefined) {
+      const cleanName = String(name).trim();
+      if (!cleanName || cleanName.length > 60) {
+        throw new AppError({
+          code: 'ERR_INVALID_PROFILE_NAME',
+          title: 'Nome do perfil inválido',
+          message: 'O nome deve ter entre 1 e 60 caracteres.',
+          suggestion: 'Corrija o nome e tente salvar novamente.'
+        });
+      }
+      const conflict = this.store.listProfilesRaw().find(
+        (p) => p.id !== profileId && p.name.toLowerCase() === cleanName.toLowerCase()
+      );
+      if (conflict) {
+        throw new AppError({
+          code: 'ERR_DUPLICATE_PROFILE',
+          title: 'Nome já utilizado',
+          message: `Outro perfil já se chama "${conflict.name}".`,
+          suggestion: 'Escolha um nome diferente.'
+        });
+      }
+      next.name = cleanName;
+    }
+
+    if (description !== undefined) {
+      next.description = String(description).trim();
+    }
+    if (color !== undefined && color) {
+      next.color = color;
+    }
+    next.updatedAt = new Date().toISOString();
+
+    this.store.saveProfileMeta(next);
+    this.logger.info('PROFILE_UPDATED', `Perfil "${next.name}" atualizado.`, { profileId });
+    return next;
+  }
+
+  /**
+   * Clona um perfil existente (útil para testar mods ou escolhas diferentes).
+   */
+  async duplicateProfile(profileId, newName) {
+    const sourceProfile = this.store.requireProfile(profileId);
+    const sourceSaveDir = this.store.getProfileSaveDir(profileId);
+    const targetName = (newName && String(newName).trim()) || `${sourceProfile.name} (Cópia)`;
+    return this.createProfile({
+      name: targetName,
+      description: sourceProfile.description ? `Cópia de ${sourceProfile.name} — ${sourceProfile.description}` : `Clonado de ${sourceProfile.name}`,
+      sourceMode: 'import',
+      sourceDir: sourceSaveDir
+    });
+  }
+
+  /**
+   * Exclui um perfil com segurança: faz backup automático antes e desvincula Junction se estiver ativo.
+   */
+  async deleteProfile(profileId) {
+    return this.withLock('excluir perfil', async () => {
+      const profile = this.store.requireProfile(profileId);
+      const profileRoot = this.store.getProfileRoot(profileId);
+      const profileSaveDir = this.store.getProfileSaveDir(profileId);
+      const config = this.store.getConfig();
+
+      // Checa se está bloqueado
+      const lockCheck = checkDirectoryWritableAndUnlocked(profileSaveDir);
+      if (!lockCheck.ok) {
+        throw new AppError({
+          code: 'ERR_FILE_LOCKED',
+          title: 'Perfil em uso no momento',
+          message: `Não é possível excluir "${profile.name}" porque há arquivos travados (${lockCheck.lockedFiles[0].path}).`,
+          suggestion: 'Feche o GTA VI e o launcher antes de excluir este perfil.'
+        });
+      }
+
+      // Sempre cria backup de segurança antes de excluir (se houver arquivos)
+      let safetyBackup = null;
+      const scan = scanDirectory(profileSaveDir, { ignoreMarker: true });
+      if (scan.fileCount > 0) {
+        safetyBackup = this.createBackupInternal({
+          sourceDir: profileSaveDir,
+          reason: 'PRE_DELETE',
+          profileId: profile.id,
+          profileName: profile.name,
+          manual: true,
+          note: `Backup automático antes de excluir o perfil "${profile.name}"`
+        });
+      }
+
+      // Se a pasta do jogo for um Junction apontando para este perfil, remove APENAS o link primeiro
+      if (config.gameSaveDir) {
+        const gameInfo = inspectPath(config.gameSaveDir);
+        if (gameInfo.type === 'junction' && gameInfo.target &&
+            normalizeWinPath(gameInfo.target) === normalizeWinPath(profileSaveDir)) {
+          removeJunctionOnly(config.gameSaveDir);
+        }
+      }
+
+      removeRealDirectory(profileRoot);
+
+      const updates = {};
+      if (config.activeProfileId === profileId) {
+        updates.activeProfileId = null;
+        updates.activeSession = null;
+      }
+      if (config.selectedProfileId === profileId) {
+        const remaining = this.store.listProfilesRaw();
+        updates.selectedProfileId = remaining.length > 0 ? remaining[0].id : null;
+      }
+      if (Object.keys(updates).length > 0) {
+        this.store.updateConfig(updates);
+      }
+
+      this.logger.info('PROFILE_DELETED', `Perfil "${profile.name}" excluído.`, {
+        profileId,
+        safetyBackupId: safetyBackup ? safetyBackup.id : null
+      });
+
+      return { deletedProfile: profile, safetyBackup };
+    });
+  }
+
+  /**
+   * Cria backup completo de uma pasta de save dentro de %APPDATA%\GTAVISaveSwitcher\backups.
+   */
+  createBackupInternal({ sourceDir, reason = 'MANUAL', profileId = null, profileName = 'Pasta do Jogo', manual = false, note = '' }) {
+    if (!sourceDir || !fs.existsSync(sourceDir)) {
+      throw new AppError({
+        code: 'ERR_PATH_NOT_FOUND',
+        title: 'Pasta para backup não encontrada',
+        message: `Não foi possível fazer backup porque "${sourceDir}" não existe.`,
+        suggestion: 'Verifique se a pasta de origem está acessível.'
+      });
+    }
+
+    const scan = scanDirectory(sourceDir, { ignoreMarker: true });
+    const now = new Date();
+    const stamp = now.toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
+    const id = `${stamp}_${reason.toLowerCase()}_${slugify(profileName)}_${crypto.randomBytes(2).toString('hex')}`;
+    const backupRoot = this.store.getBackupRoot(id);
+    const backupSaveDir = this.store.getBackupSaveDir(id);
+
+    try {
+      fs.mkdirSync(backupSaveDir, { recursive: true });
+      if (scan.fileCount > 0) {
+        copyDirectoryVerified(sourceDir, backupSaveDir, {
+          ignoreMarker: true,
+          context: `criar backup (${reason}) de "${profileName}"`
+        });
+      }
+
+      const meta = {
+        id,
+        createdAt: now.toISOString(),
+        reason,
+        manual: Boolean(manual),
+        profileId,
+        profileName,
+        note: note || this.describeBackupReason(reason, profileName),
+        sourceDir,
+        fileCount: scan.fileCount,
+        totalBytes: scan.totalBytes,
+        latestFileMtimeIso: scan.latestMtimeIso
+      };
+
+      writeJsonAtomic(this.store.getBackupMetaPath(id), meta);
+
+      if (!manual) {
+        this.pruneAutoBackups();
+      }
+
+      this.logger.info('BACKUP_CREATED', `Backup criado: ${meta.note}`, {
+        backupId: id,
+        fileCount: meta.fileCount,
+        totalBytes: meta.totalBytes
+      });
+
+      return meta;
+    } catch (err) {
+      try {
+        if (fs.existsSync(backupRoot)) {
+          fs.rmSync(backupRoot, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore
+      }
+      throw translateSystemError(err, `criar backup de "${profileName}"`);
+    }
+  }
+
+  describeBackupReason(reason, profileName) {
+    const map = {
+      MANUAL: `Backup manual de "${profileName}"`,
+      PRE_PLAY: `Backup automático antes de jogar ("${profileName}")`,
+      PRE_SWITCH: `Backup automático antes de trocar de perfil ("${profileName}")`,
+      PRE_SYNC: `Backup do estado anterior antes de sincronizar ("${profileName}")`,
+      PRE_JUNCTION: `Backup de segurança da pasta real antes de ativar Junction`,
+      PRE_DELETE: `Backup de segurança antes de excluir "${profileName}"`,
+      PRE_RESTORE: `Backup de segurança antes de restaurar outro backup`,
+      POST_SESSION: `Backup pós-sessão de "${profileName}"`
+    };
+    return map[reason] || `Backup (${reason}) de "${profileName}"`;
+  }
+
+  /**
+   * Mantém apenas os últimos `maxAutoBackups` backups automáticos (nunca remove backups manuais).
+   */
+  pruneAutoBackups() {
+    const config = this.store.getConfig();
+    const maxKeep = Math.max(3, Number(config.maxAutoBackups) || 25);
+    const autoBackups = this.store.listBackupsRaw().filter((b) => !b.manual);
+    if (autoBackups.length <= maxKeep) return;
+
+    const toDelete = autoBackups.slice(maxKeep);
+    for (const old of toDelete) {
+      try {
+        removeRealDirectory(this.store.getBackupRoot(old.id));
+        this.logger.info('BACKUP_PRUNED', `Backup automático antigo removido por retenção: ${old.id}`);
+      } catch {
+        // Falha ao limpar backup velho não deve interromper o fluxo principal
+      }
+    }
+  }
+
+  /**
+   * Cria backup manual sob demanda (de um perfil específico ou da pasta atual do jogo).
+   */
+  async createManualBackup({ target = 'profile', profileId = null, note = '' }) {
+    return this.withLock('criar backup manual', async () => {
+      const config = this.store.getConfig();
+      if (target === 'game_dir') {
+        if (!config.gameSaveDir || !fs.existsSync(config.gameSaveDir)) {
+          throw new AppError({
+            code: 'ERR_PATH_NOT_FOUND',
+            title: 'Pasta do save do jogo indisponível',
+            message: 'A pasta de save do jogo não está configurada ou não existe ainda.',
+            suggestion: 'Configure a pasta do save do jogo primeiro.'
+          });
+        }
+        return this.createBackupInternal({
+          sourceDir: config.gameSaveDir,
+          reason: 'MANUAL',
+          profileId: config.activeProfileId,
+          profileName: 'Pasta Atual do Jogo',
+          manual: true,
+          note: note || 'Backup manual da pasta atual do jogo'
+        });
+      }
+
+      const profile = this.store.requireProfile(profileId || config.selectedProfileId);
+      return this.createBackupInternal({
+        sourceDir: this.store.getProfileSaveDir(profile.id),
+        reason: 'MANUAL',
+        profileId: profile.id,
+        profileName: profile.name,
+        manual: true,
+        note: note || `Backup manual do perfil "${profile.name}"`
+      });
+    });
+  }
+
+  /**
+   * Restaura um backup com segurança (cria backup prévio + staging com rollback).
+   */
+  async restoreBackup(backupId, { targetMode = 'original_profile', newProfileName = '' } = {}) {
+    return this.withLock('restaurar backup', async () => {
+      const backup = this.store.requireBackup(backupId);
+      const backupSaveDir = this.store.getBackupSaveDir(backupId);
+      if (!fs.existsSync(backupSaveDir)) {
+        throw new AppError({
+          code: 'ERR_BACKUP_CORRUPT',
+          title: 'Arquivos do backup ausentes',
+          message: `A pasta de arquivos do backup "${backupId}" não foi encontrada.`,
+          suggestion: 'Verifique se os arquivos não foram apagados manualmente da pasta backups.'
+        });
+      }
+
+      if (targetMode === 'new_profile') {
+        const name = (newProfileName && newProfileName.trim()) ||
+          `Restaurado - ${backup.profileName} (${backup.createdAt.slice(0, 10)})`;
+        // Cria diretamente sem reentrar no lock
+        const id = `${slugify(name)}-${crypto.randomBytes(3).toString('hex')}`;
+        const destSaveDir = this.store.getProfileSaveDir(id);
+        fs.mkdirSync(destSaveDir, { recursive: true });
+        copyDirectoryVerified(backupSaveDir, destSaveDir, {
+          ignoreMarker: true,
+          context: `restaurar backup como novo perfil "${name}"`
+        });
+        const now = new Date().toISOString();
+        const profile = {
+          id,
+          name,
+          description: `Restaurado do backup ${backup.id} (${backup.note})`,
+          color: PROFILE_COLORS[0],
+          sourceMode: 'backup_restore',
+          originalSourceDir: backupSaveDir,
+          createdAt: now,
+          updatedAt: now,
+          lastUsedAt: null
+        };
+        this.store.saveProfileMeta(profile);
+        this.logger.info('BACKUP_RESTORED_NEW_PROFILE', `Backup restaurado como novo perfil "${name}".`, {
+          backupId,
+          profileId: id
+        });
+        return { mode: 'new_profile', profile };
+      }
+
+      if (targetMode === 'original_profile') {
+        const profile = this.store.requireProfile(backup.profileId);
+        const destSaveDir = this.store.getProfileSaveDir(profile.id);
+        const lockCheck = checkDirectoryWritableAndUnlocked(destSaveDir);
+        if (!lockCheck.ok) {
+          throw new AppError({
+            code: 'ERR_FILE_LOCKED',
+            title: 'Perfil em uso no momento',
+            message: `Um arquivo do perfil "${profile.name}" está em uso (${lockCheck.lockedFiles[0].path}).`,
+            suggestion: 'Feche o GTA VI e o launcher antes de restaurar o backup.'
+          });
+        }
+
+        let safetyBackup = null;
+        if (scanDirectory(destSaveDir, { ignoreMarker: true }).fileCount > 0) {
+          safetyBackup = this.createBackupInternal({
+            sourceDir: destSaveDir,
+            reason: 'PRE_RESTORE',
+            profileId: profile.id,
+            profileName: profile.name,
+            manual: true,
+            note: `Backup de segurança de "${profile.name}" antes de restaurar ${backup.id}`
+          });
+        }
+
+        this.replaceDirectoryWithRollback(backupSaveDir, destSaveDir, {
+          context: `restaurar backup para o perfil "${profile.name}"`
+        });
+
+        // Se estamos em modo Cópia e esse perfil está ativo, atualiza a sessão caso usuário sincronize
+        this.logger.info('BACKUP_RESTORED_PROFILE', `Backup ${backupId} restaurado para "${profile.name}".`, {
+          backupId,
+          profileId: profile.id,
+          safetyBackupId: safetyBackup ? safetyBackup.id : null
+        });
+        return { mode: 'original_profile', profile, safetyBackup };
+      }
+
+      if (targetMode === 'game_dir') {
+        const config = this.store.getConfig();
+        const gameSaveDir = assertSafeGameSavePath(config.gameSaveDir, this.store.dataDir);
+        const info = inspectPath(gameSaveDir);
+
+        // Se for junction, restaura dentro do alvo real do junction (mantendo o junction intacto!)
+        const actualTarget = info.type === 'junction' && info.target ? info.target : gameSaveDir;
+
+        const lockCheck = checkDirectoryWritableAndUnlocked(actualTarget);
+        if (!lockCheck.ok) {
+          throw new AppError({
+            code: 'ERR_FILE_LOCKED',
+            title: 'Pasta de save do jogo em uso',
+            message: `Um arquivo na pasta de save do jogo está bloqueado (${lockCheck.lockedFiles[0].path}).`,
+            suggestion: 'Feche o jogo e o launcher antes de restaurar.'
+          });
+        }
+
+        let safetyBackup = null;
+        if (fs.existsSync(actualTarget) && scanDirectory(actualTarget, { ignoreMarker: true }).fileCount > 0) {
+          safetyBackup = this.createBackupInternal({
+            sourceDir: actualTarget,
+            reason: 'PRE_RESTORE',
+            profileId: config.activeProfileId,
+            profileName: 'Pasta do Jogo',
+            manual: true,
+            note: `Backup da pasta do jogo antes de restaurar ${backup.id}`
+          });
+        }
+
+        this.replaceDirectoryWithRollback(backupSaveDir, actualTarget, {
+          context: 'restaurar backup diretamente na pasta do jogo'
+        });
+
+        this.logger.info('BACKUP_RESTORED_GAME_DIR', `Backup ${backupId} restaurado na pasta do jogo.`, {
+          backupId,
+          actualTarget,
+          safetyBackupId: safetyBackup ? safetyBackup.id : null
+        });
+        return { mode: 'game_dir', actualTarget, safetyBackup };
+      }
+
+      throw new AppError({
+        code: 'ERR_INVALID_RESTORE_MODE',
+        title: 'Destino de restauração inválido',
+        message: `Modo de restauração desconhecido: "${targetMode}".`,
+        suggestion: 'Escolha restaurar para o perfil original, como novo perfil ou para a pasta do jogo.'
+      });
+    });
+  }
+
+  deleteBackup(backupId) {
+    const backup = this.store.requireBackup(backupId);
+    removeRealDirectory(this.store.getBackupRoot(backupId));
+    this.logger.info('BACKUP_DELETED', `Backup ${backupId} removido pelo usuário.`);
+    return backup;
+  }
+
+  /**
+   * Substitui o conteúdo de `targetDir` pelo conteúdo de `sourceDir` usando pasta staging
+   * e ROLLBACK AUTOMÁTICO caso algo falhe durante a troca!
+   */
+  replaceDirectoryWithRollback(sourceDir, targetDir, { context = 'substituir arquivos de save', markerData = null } = {}) {
+    const resolvedTarget = path.resolve(targetDir);
+    const parentDir = path.dirname(resolvedTarget);
+    const baseName = path.basename(resolvedTarget);
+    const stamp = `${process.pid}_${Date.now()}`;
+    const stagingDir = path.join(parentDir, `${baseName}.__staging_${stamp}`);
+    const rollbackDir = path.join(parentDir, `${baseName}.__rollback_${stamp}`);
+
+    fs.mkdirSync(parentDir, { recursive: true });
+
+    // 1. Copia verificada para staging (não tocou no destino ainda!)
+    try {
+      fs.mkdirSync(stagingDir, { recursive: true });
+      copyDirectoryVerified(sourceDir, stagingDir, { ignoreMarker: true, context });
+      if (markerData) {
+        writeJsonAtomic(path.join(stagingDir, INTERNAL_MARKER_FILE), markerData);
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    // 2. Troca quase-atômica com rollback garantido
+    const targetExists = inspectPath(resolvedTarget).exists;
+    let movedOldToRollback = false;
+
+    try {
+      if (targetExists) {
+        fs.renameSync(resolvedTarget, rollbackDir);
+        movedOldToRollback = true;
+      }
+      fs.renameSync(stagingDir, resolvedTarget);
+    } catch (swapErr) {
+      // ROLLBACK!
+      let rollbackStatus = 'NONE_NEEDED';
+      if (movedOldToRollback && fs.existsSync(rollbackDir) && !fs.existsSync(resolvedTarget)) {
+        try {
+          fs.renameSync(rollbackDir, resolvedTarget);
+          rollbackStatus = 'RESTORED';
+        } catch (rbErr) {
+          rollbackStatus = `FAILED_ROLLBACK_AT:${rollbackDir}`;
+          this.logger.error('ROLLBACK_FAILED', 'Falha crítica ao desfazer troca!', {
+            rollbackDir,
+            error: rbErr.message
+          });
+        }
+      }
+      try {
+        if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+
+      const translated = translateSystemError(swapErr, context, { targetDir: resolvedTarget });
+      translated.rollbackStatus = rollbackStatus;
+      if (rollbackStatus === 'RESTORED') {
+        translated.message += ' Felizmente o rollback automático restaurou sua pasta original intacta.';
+      } else if (rollbackStatus.startsWith('FAILED_ROLLBACK_AT:')) {
+        translated.message += ` ATENÇÃO: seus arquivos originais ficaram salvos com segurança em "${rollbackDir}".`;
+      }
+      throw translated;
+    }
+
+    // 3. Limpa a pasta temporária de rollback após sucesso confirmado
+    if (movedOldToRollback && fs.existsSync(rollbackDir)) {
+      try {
+        fs.rmSync(rollbackDir, { recursive: true, force: true });
+      } catch {
+        this.logger.warn('ROLLBACK_CLEANUP_WARN', `Não foi possível remover pasta temporária "${rollbackDir}", mas a troca foi concluída.`);
+      }
+    }
+  }
+
+  /**
+   * Analisa se é seguro trocar/aplicar `targetProfileId` diretamente ou se o usuário
+   * precisa confirmar alguma ação (ex: pasta real encontrada em modo Junction, ou
+   * arquivos modificados na pasta do jogo em modo Cópia).
+   */
+  analyzePreflight(targetProfileId) {
+    const config = this.store.getConfig();
+    const targetProfile = this.store.requireProfile(targetProfileId);
+    const gameSaveDir = assertSafeGameSavePath(config.gameSaveDir, this.store.dataDir);
+    const pathInfo = inspectPath(gameSaveDir);
+
+    if (pathInfo.type === 'file') {
+      throw new AppError({
+        code: 'ERR_GAME_PATH_IS_FILE',
+        title: 'O caminho de save aponta para um arquivo',
+        message: `"${gameSaveDir}" é um arquivo, não uma pasta.`,
+        suggestion: 'Corrija o caminho da pasta de saves nas Configurações.'
+      });
+    }
+
+    const lastProfile = config.activeProfileId ? this.store.getProfileRaw(config.activeProfileId) : null;
+
+    // --- MODO JUNCTION ---
+    if (config.switchMode === 'junction') {
+      if (pathInfo.type === 'directory') {
+        const scan = scanDirectory(gameSaveDir, { ignoreMarker: true });
+        if (scan.fileCount > 0) {
+          const isGameReplaced = Boolean(config.activeSession && config.activeSession.mode === 'junction');
+          return {
+            requiresConfirmation: true,
+            confirmation: {
+              reason: isGameReplaced ? 'GAME_REPLACED_JUNCTION' : 'REAL_DIR_IN_JUNCTION_MODE',
+              title: isGameReplaced
+                ? 'O jogo substituiu o Link Simbólico por uma pasta real!'
+                : 'Pasta real com saves encontrada antes de ativar o Link Simbólico',
+              description: isGameReplaced
+                ? `Detectamos que a pasta de saves do jogo voltou a ser uma pasta comum com ${scan.fileCount} arquivo(s) (${formatBytes(scan.totalBytes)}). Para não perder nada, escolha o que fazer com esses arquivos antes de religar o Junction para "${targetProfile.name}".`
+                : `A pasta de saves do jogo já contém ${scan.fileCount} arquivo(s) (${formatBytes(scan.totalBytes)}). Como vamos transformá-la em um Link Simbólico (Junction) apontando para "${targetProfile.name}", escolha como preservar esses arquivos atuais:`,
+              gameSaveDir,
+              fileCount: scan.fileCount,
+              totalBytes: scan.totalBytes,
+              formattedSize: formatBytes(scan.totalBytes),
+              latestMtimeIso: scan.latestMtimeIso,
+              lastProfileId: lastProfile ? lastProfile.id : null,
+              lastProfileName: lastProfile ? lastProfile.name : null,
+              targetProfileId: targetProfile.id,
+              targetProfileName: targetProfile.name,
+              options: this.buildConfirmationOptions(lastProfile, targetProfile)
+            }
+          };
+        }
+      }
+      return { requiresConfirmation: false };
+    }
+
+    // --- MODO CÓPIA SEGURA ---
+    if (pathInfo.type === 'junction') {
+      return {
+        requiresConfirmation: true,
+        confirmation: {
+          reason: 'JUNCTION_IN_COPY_MODE',
+          title: 'Converter de Link Simbólico para Modo Cópia',
+          description: `A pasta de saves do jogo atualmente é um Link Simbólico (Junction) apontando para "${pathInfo.target || 'outro perfil'}". Vamos remover APENAS o atalho do link (seu perfil original no AppData permanece 100% intacto) e copiar os arquivos de "${targetProfile.name}" para a pasta do jogo.`,
+          gameSaveDir,
+          targetProfileId: targetProfile.id,
+          targetProfileName: targetProfile.name,
+          options: [
+            {
+              id: 'unlink_and_copy',
+              label: `Desvincular Junction e copiar "${targetProfile.name}"`,
+              description: 'Seguro: não apaga nenhum arquivo do perfil anterior no AppData.',
+              recommended: true
+            }
+          ]
+        }
+      };
+    }
+
+    if (pathInfo.type === 'directory') {
+      const currentFp = buildDirectoryFingerprint(gameSaveDir);
+      const marker = readJsonSafe(path.join(gameSaveDir, INTERNAL_MARKER_FILE), null);
+
+      if (currentFp.fileCount > 0) {
+        // Caso 1: Não existe sessão ativa registrada (save não rastreado na pasta do jogo)
+        if (!config.activeSession || !config.activeSession.fingerprint) {
+          return {
+            requiresConfirmation: true,
+            confirmation: {
+              reason: 'UNTRACKED_GAME_SAVE',
+              title: 'Save existente detectado na pasta do jogo',
+              description: `Encontramos ${currentFp.fileCount} arquivo(s) (${formatBytes(currentFp.totalBytes)}) na pasta do jogo que ainda não estavam vinculados a uma sessão do SaveSwitcher. Confirme como deseja preservá-los antes de carregar "${targetProfile.name}":`,
+              gameSaveDir,
+              fileCount: currentFp.fileCount,
+              totalBytes: currentFp.totalBytes,
+              formattedSize: formatBytes(currentFp.totalBytes),
+              latestMtimeIso: currentFp.latestMtimeIso,
+              lastProfileId: null,
+              lastProfileName: null,
+              targetProfileId: targetProfile.id,
+              targetProfileName: targetProfile.name,
+              options: this.buildConfirmationOptions(null, targetProfile)
+            }
+          };
+        }
+
+        // Caso 2: Validação de timestamp e integridade contra a última sessão ativa
+        const diff = diffFingerprints(config.activeSession.fingerprint, currentFp);
+        const markerMismatch = marker && marker.profileId && marker.profileId !== config.activeSession.profileId;
+        const switchingToAnother = config.activeSession.profileId !== targetProfile.id;
+
+        if (diff.changed || markerMismatch) {
+          const detectedProfile = (marker && marker.profileId && this.store.getProfileRaw(marker.profileId)) || lastProfile;
+          return {
+            requiresConfirmation: true,
+            confirmation: {
+              reason: markerMismatch ? 'PROFILE_MARKER_MISMATCH' : 'UNSYNCED_GAME_CHANGES',
+              title: markerMismatch
+                ? 'Divergência de perfil detectada na pasta do jogo!'
+                : 'Alterações detectadas na pasta do jogo (Validação de Timestamp)',
+              description: markerMismatch
+                ? `O marcador interno da pasta do jogo aponta para "${marker.profileName || marker.profileId}", diferente da última sessão registrada. Confirme para evitar gravar no perfil errado!`
+                : switchingToAnother
+                  ? `Os arquivos na pasta do jogo foram modificados desde o último Play com "${detectedProfile ? detectedProfile.name : 'perfil anterior'}". Antes de trocar para "${targetProfile.name}", confirme se deseja salvar esse progresso no último perfil utilizado:`
+                  : `Os arquivos na pasta do jogo foram modificados desde o último Play com "${detectedProfile ? detectedProfile.name : targetProfile.name}". Deseja atualizar o perfil no AppData com o progresso mais recente antes de continuar?`,
+              gameSaveDir,
+              diff,
+              fileCount: currentFp.fileCount,
+              totalBytes: currentFp.totalBytes,
+              formattedSize: formatBytes(currentFp.totalBytes),
+              latestMtimeIso: currentFp.latestMtimeIso,
+              lastProfileId: detectedProfile ? detectedProfile.id : null,
+              lastProfileName: detectedProfile ? detectedProfile.name : null,
+              targetProfileId: targetProfile.id,
+              targetProfileName: targetProfile.name,
+              options: this.buildConfirmationOptions(detectedProfile, targetProfile)
+            }
+          };
+        }
+      }
+    }
+
+    return { requiresConfirmation: false };
+  }
+
+  buildConfirmationOptions(lastProfile, targetProfile) {
+    const opts = [];
+    if (lastProfile) {
+      opts.push({
+        id: 'sync_to_last_profile',
+        label: `Salvar progresso atual no perfil "${lastProfile.name}" (Recomendado)`,
+        description: `Faz backup do estado antigo de "${lastProfile.name}", grava os arquivos mais recentes da pasta do jogo nele, e então ativa "${targetProfile.name}".`,
+        recommended: true
+      });
+    }
+    opts.push({
+      id: 'import_as_new_profile',
+      label: 'Salvar pasta atual do jogo como um NOVO perfil',
+      description: `Cria um novo perfil no AppData com os arquivos atuais da pasta do jogo e depois ativa "${targetProfile.name}".`,
+      recommended: !lastProfile
+    });
+    opts.push({
+      id: 'backup_and_replace',
+      label: 'Apenas fazer backup da pasta atual e descartar alterações',
+      description: `Cria um backup completo na aba Backups (nada é perdido) e carrega "${targetProfile.name}" sem alterar o perfil anterior.`,
+      recommended: false
+    });
+    return opts;
+  }
+
+  /**
+   * Verifica e sincroniza a sessão atual ao final da jogatina (com validação de timestamp e confirmação).
+   */
+  async syncCurrentSession({ confirm = false, targetProfileId = null } = {}) {
+    return this.withLock('verificar e sincronizar sessão', async () => {
+      const config = this.store.getConfig();
+      const gameSaveDir = assertSafeGameSavePath(config.gameSaveDir, this.store.dataDir);
+      const pathInfo = inspectPath(gameSaveDir);
+
+      // Se estiver em modo Junction e o link estiver ativo
+      if (pathInfo.type === 'junction') {
+        const state = this.inspectGameSaveStatus(config);
+        const linkedProfile = state.linkedProfileId ? this.store.getProfileRaw(state.linkedProfileId) : null;
+        if (!linkedProfile) {
+          throw new AppError({
+            code: 'ERR_UNKNOWN_JUNCTION_TARGET',
+            title: 'Junction aponta para uma pasta desconhecida',
+            message: `O link simbólico da pasta do jogo aponta para "${pathInfo.target}", que não pertence a nenhum perfil cadastrado.`,
+            suggestion: 'Selecione um perfil e clique em "Aplicar Perfil" ou "Jogar" para corrigir o vínculo.'
+          });
+        }
+
+        if (!confirm) {
+          return {
+            mode: 'junction',
+            alreadyLive: true,
+            needsConfirmation: true,
+            profileId: linkedProfile.id,
+            profileName: linkedProfile.name,
+            fileCount: state.fileCount,
+            formattedSize: state.formattedSize,
+            latestMtimeIso: state.latestMtimeIso,
+            message: `Como você está no modo Link Simbólico (Junction), o progresso já está salvo em tempo real direto no perfil "${linkedProfile.name}" no AppData! Deseja criar um backup pós-sessão agora?`
+          };
+        }
+
+        const backup = this.createBackupInternal({
+          sourceDir: this.store.getProfileSaveDir(linkedProfile.id),
+          reason: 'POST_SESSION',
+          profileId: linkedProfile.id,
+          profileName: linkedProfile.name,
+          manual: false
+        });
+        return {
+          mode: 'junction',
+          synced: true,
+          backup,
+          message: `Backup pós-sessão criado para "${linkedProfile.name}" (${backup.fileCount} arquivos).`
+        };
+      }
+
+      // Modo Cópia (ou pasta real)
+      if (!pathInfo.exists || pathInfo.type !== 'directory') {
+        throw new AppError({
+          code: 'ERR_PATH_NOT_FOUND',
+          title: 'Pasta de saves do jogo não encontrada',
+          message: `A pasta "${gameSaveDir}" não existe no momento.`,
+          suggestion: 'Verifique o caminho nas Configurações.'
+        });
+      }
+
+      const resolvedProfileId = targetProfileId ||
+        (config.activeSession && config.activeSession.profileId) ||
+        config.activeProfileId;
+
+      if (!resolvedProfileId) {
+        throw new AppError({
+          code: 'ERR_NO_ACTIVE_PROFILE',
+          title: 'Nenhum perfil ativo para sincronizar',
+          message: 'Não sabemos a qual perfil pertencem os arquivos atuais na pasta do jogo.',
+          suggestion: 'Use "Novo Perfil -> Copiar da pasta atual do jogo" para salvar esses arquivos com segurança.'
+        });
+      }
+
+      const profile = this.store.requireProfile(resolvedProfileId);
+      const profileSaveDir = this.store.getProfileSaveDir(profile.id);
+      const currentFp = buildDirectoryFingerprint(gameSaveDir);
+      const profileFp = buildDirectoryFingerprint(profileSaveDir);
+      const diff = diffFingerprints(profileFp, currentFp);
+
+      if (!diff.changed) {
+        return {
+          mode: 'copy',
+          synced: false,
+          upToDate: true,
+          profileId: profile.id,
+          profileName: profile.name,
+          message: `O perfil "${profile.name}" já está 100% atualizado com a pasta do jogo (nenhuma diferença encontrada).`
+        };
+      }
+
+      if (!confirm) {
+        return {
+          mode: 'copy',
+          needsConfirmation: true,
+          profileId: profile.id,
+          profileName: profile.name,
+          diff,
+          warningOlder: !diff.isNewer && profileFp.latestMtimeMs > currentFp.latestMtimeMs,
+          message: `Foram detectadas alterações em ${diff.totalChanged} arquivo(s) na pasta do jogo. Confirma copiar esse progresso para o último perfil utilizado ("${profile.name}")?`
+        };
+      }
+
+      // Valida locks
+      const lockCheck = checkDirectoryWritableAndUnlocked(gameSaveDir);
+      if (!lockCheck.ok) {
+        throw new AppError({
+          code: 'ERR_FILE_LOCKED',
+          title: 'Arquivos do save ainda estão em uso',
+          message: `O arquivo "${lockCheck.lockedFiles[0].path}" está bloqueado.`,
+          suggestion: 'Feche o GTA VI completamente antes de sincronizar.'
+        });
+      }
+
+      let safetyBackup = null;
+      if (profileFp.fileCount > 0) {
+        safetyBackup = this.createBackupInternal({
+          sourceDir: profileSaveDir,
+          reason: 'PRE_SYNC',
+          profileId: profile.id,
+          profileName: profile.name,
+          manual: false
+        });
+      }
+
+      this.replaceDirectoryWithRollback(gameSaveDir, profileSaveDir, {
+        context: `sincronizar progresso da sessão para "${profile.name}"`
+      });
+
+      const updatedFp = buildDirectoryFingerprint(gameSaveDir);
+      this.store.updateConfig({
+        activeSession: {
+          profileId: profile.id,
+          profileName: profile.name,
+          appliedAt: new Date().toISOString(),
+          mode: 'copy',
+          fingerprint: updatedFp
+        }
+      });
+
+      this.logger.info('SESSION_SYNCED', `Progresso sincronizado com sucesso para "${profile.name}".`, {
+        profileId: profile.id,
+        fileCount: updatedFp.fileCount,
+        safetyBackupId: safetyBackup ? safetyBackup.id : null
+      });
+
+      return {
+        mode: 'copy',
+        synced: true,
+        profileId: profile.id,
+        profileName: profile.name,
+        fileCount: updatedFp.fileCount,
+        safetyBackup,
+        message: `Progresso sincronizado para "${profile.name}" com sucesso!`
+      };
+    });
+  }
+
+  /**
+   * Troca/aplica o perfil selecionado na pasta de saves do jogo.
+   */
+  async switchProfile(profileId, options = {}) {
+    return this.withLock('trocar o perfil de save', async () => {
+      return this.switchProfileUnlocked(profileId, options);
+    });
+  }
+
+  /**
+   * Troca o perfil selecionado e inicia o Launcher do GTA VI!
+   */
+  async playProfile(profileId, options = {}) {
+    return this.withLock('iniciar o jogo com o perfil selecionado', async () => {
+      const config = this.store.getConfig();
+      const launcherExePath = this.resolveLauncherExePath(config);
+
+      // Falha rápido ANTES de mexer em qualquer arquivo se o launcher não estiver configurado!
+      if (!launcherExePath || !fs.existsSync(launcherExePath)) {
+        throw new AppError({
+          code: 'ERR_LAUNCHER_NOT_FOUND',
+          title: 'Launcher não configurado ou não encontrado',
+          message: launcherExePath
+            ? `O executável do launcher ("${launcherExePath}") não foi encontrado.`
+            : 'Você ainda não apontou a pasta/executável do Launcher nas Configurações.',
+          suggestion: 'Vá na aba "Configurações", selecione a pasta do Launcher e o arquivo .exe, salve e clique em Jogar novamente. (Se quiser apenas trocar o save sem abrir o jogo, use o botão "Aplicar Save".)'
+        });
+      }
+
+      const switchResult = await this.switchProfileUnlocked(profileId, {
+        ...options,
+        triggerReason: 'PRE_PLAY'
+      });
+
+      if (switchResult.requiresConfirmation) {
+        return switchResult;
+      }
+
+      const launched = this.launcherRunner(launcherExePath, config.launcherDir, config.launcherArgs || '');
+      switchResult.steps.push(`Launcher iniciado: ${path.basename(launcherExePath)}`);
+      this.logger.info('GAME_LAUNCHED', `Launcher iniciado com o perfil "${switchResult.profile.name}".`, {
+        profileId: switchResult.profile.id,
+        executable: launcherExePath,
+        pid: launched.pid
+      });
+
+      return {
+        ...switchResult,
+        launched
+      };
+    });
+  }
+
+  /**
+   * Implementação interna de troca de perfil (deve ser chamada dentro de `withLock`).
+   */
+  async switchProfileUnlocked(profileId, options = {}) {
+    const {
+      resolution = null,
+      newProfileName = '',
+      ignoreRunningCheck = false,
+      triggerReason = 'PRE_SWITCH'
+    } = options;
+
+    const config = this.store.getConfig();
+    const targetProfile = this.store.requireProfile(profileId);
+    const targetSaveDir = this.store.getProfileSaveDir(targetProfile.id);
+    const gameSaveDir = assertSafeGameSavePath(config.gameSaveDir, this.store.dataDir);
+    const steps = [];
+    const createdBackups = [];
+
+    if (!fs.existsSync(targetSaveDir)) {
+      fs.mkdirSync(targetSaveDir, { recursive: true });
+    }
+
+    // 1. Verifica se o jogo ou launcher está rodando (se for trocar de perfil)
+    const currentStatus = this.inspectGameSaveStatus(config);
+    const alreadySameActive =
+      (config.switchMode === 'junction' && currentStatus.type === 'junction' && currentStatus.linkedProfileId === targetProfile.id) ||
+      (config.switchMode === 'copy' && currentStatus.type === 'directory' && config.activeProfileId === targetProfile.id);
+
+    if (!ignoreRunningCheck && !alreadySameActive) {
+      const running = await this.processDetector(this.resolveLauncherExePath(config));
+      if (running.length > 0) {
+        throw new AppError({
+          code: 'ERR_GAME_RUNNING',
+          title: 'Jogo ou Launcher em execução!',
+          message: `Detectamos que ${running.join(', ')} ainda está aberto. Trocar o save com o jogo rodando pode corromper seus arquivos!`,
+          suggestion: 'Feche completamente o GTA VI / Launcher (verifique também na bandeja perto do relógio) e tente novamente.',
+          statusCode: 409,
+          details: { runningProcesses: running }
+        });
+      }
+    }
+
+    // 2. Verifica locks de arquivo na pasta de saves do jogo
+    if (currentStatus.exists && currentStatus.type === 'directory') {
+      const lockCheck = checkDirectoryWritableAndUnlocked(gameSaveDir);
+      if (!lockCheck.ok) {
+        throw new AppError({
+          code: 'ERR_FILE_LOCKED',
+          title: 'Arquivos de save bloqueados por outro processo',
+          message: `O arquivo "${lockCheck.lockedFiles[0].path}" está em uso no momento.`,
+          suggestion: 'Feche o GTA VI, o launcher e o OneDrive (se a pasta estiver nos Documentos sincronizados) antes de trocar o perfil.',
+          statusCode: 409,
+          details: { lockedFiles: lockCheck.lockedFiles }
+        });
+      }
+    }
+
+    // 3. Preflight: exige confirmação do usuário se houver risco de perda ou ambiguidade
+    const preflight = this.analyzePreflight(targetProfile.id);
+    if (preflight.requiresConfirmation && !resolution) {
+      return {
+        requiresConfirmation: true,
+        confirmation: preflight.confirmation
+      };
+    }
+
+    // 4. Resolve pendência confirmada pelo usuário
+    if (preflight.requiresConfirmation && resolution) {
+      const conf = preflight.confirmation;
+
+      if (resolution === 'sync_to_last_profile') {
+        const lastId = conf.lastProfileId;
+        if (!lastId) {
+          throw new AppError({
+            code: 'ERR_NO_LAST_PROFILE',
+            title: 'Perfil anterior não encontrado',
+            message: 'Não há um perfil anterior identificado para sincronizar.',
+            suggestion: 'Escolha "Salvar como NOVO perfil" ou "Fazer backup e substituir".'
+          });
+        }
+        const lastProfile = this.store.requireProfile(lastId);
+        const lastSaveDir = this.store.getProfileSaveDir(lastProfile.id);
+        if (scanDirectory(lastSaveDir, { ignoreMarker: true }).fileCount > 0) {
+          const b = this.createBackupInternal({
+            sourceDir: lastSaveDir,
+            reason: 'PRE_SYNC',
+            profileId: lastProfile.id,
+            profileName: lastProfile.name,
+            manual: false
+          });
+          createdBackups.push(b);
+          steps.push(`Backup do estado anterior de "${lastProfile.name}" criado.`);
+        }
+        this.replaceDirectoryWithRollback(gameSaveDir, lastSaveDir, {
+          context: `sincronizar alterações da pasta do jogo para "${lastProfile.name}"`
+        });
+        steps.push(`Progresso da pasta do jogo salvo em "${lastProfile.name}".`);
+      } else if (resolution === 'import_as_new_profile') {
+        const safeNewName = (newProfileName && newProfileName.trim()) ||
+          `Save Preservado ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+        const id = `${slugify(safeNewName)}-${crypto.randomBytes(3).toString('hex')}`;
+        const newSaveDir = this.store.getProfileSaveDir(id);
+        fs.mkdirSync(newSaveDir, { recursive: true });
+        copyDirectoryVerified(gameSaveDir, newSaveDir, {
+          ignoreMarker: true,
+          context: `importar pasta atual do jogo como novo perfil "${safeNewName}"`
+        });
+        const now = new Date().toISOString();
+        this.store.saveProfileMeta({
+          id,
+          name: safeNewName,
+          description: 'Criado automaticamente a partir dos arquivos que estavam na pasta do jogo.',
+          color: PROFILE_COLORS[2],
+          sourceMode: 'preserved_game_dir',
+          originalSourceDir: gameSaveDir,
+          createdAt: now,
+          updatedAt: now,
+          lastUsedAt: null
+        });
+        steps.push(`Save atual da pasta do jogo preservado como novo perfil "${safeNewName}".`);
+      } else if (resolution === 'backup_and_replace') {
+        const b = this.createBackupInternal({
+          sourceDir: gameSaveDir,
+          reason: config.switchMode === 'junction' ? 'PRE_JUNCTION' : 'PRE_SWITCH',
+          profileId: conf.lastProfileId || null,
+          profileName: conf.lastProfileName || 'Pasta Real do Jogo',
+          manual: true,
+          note: 'Backup de segurança completo antes de substituir a pasta do jogo'
+        });
+        createdBackups.push(b);
+        steps.push(`Backup completo da pasta atual criado (${b.fileCount} arquivos).`);
+      } else if (resolution === 'unlink_and_copy') {
+        removeJunctionOnly(gameSaveDir);
+        steps.push('Link simbólico antigo desvinculado (arquivos do perfil anterior preservados no AppData).');
+      } else {
+        throw new AppError({
+          code: 'ERR_INVALID_RESOLUTION',
+          title: 'Ação de confirmação inválida',
+          message: `Opção "${resolution}" não reconhecida.`,
+          suggestion: 'Escolha uma das opções exibidas na janela de confirmação.'
+        });
+      }
+    }
+
+    // 5. Backup automático do perfil alvo antes de jogar/trocar (se configurado e houver arquivos)
+    if (config.autoBackupBeforePlay) {
+      const targetScan = scanDirectory(targetSaveDir, { ignoreMarker: true });
+      if (targetScan.fileCount > 0) {
+        const b = this.createBackupInternal({
+          sourceDir: targetSaveDir,
+          reason: triggerReason,
+          profileId: targetProfile.id,
+          profileName: targetProfile.name,
+          manual: false
+        });
+        createdBackups.push(b);
+        steps.push(`Backup automático de "${targetProfile.name}" salvo (${b.fileCount} arquivos).`);
+      }
+    }
+
+    // 6. Aplica o perfil na pasta do jogo conforme o modo escolhido
+    const nowIso = new Date().toISOString();
+    let sessionFingerprint = null;
+
+    if (config.switchMode === 'junction') {
+      const postInfo = inspectPath(gameSaveDir);
+      const alreadyLinkedToTarget = postInfo.type === 'junction' &&
+        postInfo.target &&
+        normalizeWinPath(postInfo.target) === normalizeWinPath(targetSaveDir);
+
+      if (!alreadyLinkedToTarget) {
+        if (postInfo.type === 'junction') {
+          removeJunctionOnly(gameSaveDir);
+          steps.push('Link simbólico anterior desvinculado.');
+        } else if (postInfo.type === 'directory') {
+          // A esta altura o usuário já confirmou e já fizemos sync/import/backup acima!
+          removeRealDirectory(gameSaveDir);
+        }
+        createJunction(targetSaveDir, gameSaveDir);
+        steps.push(`Link Simbólico (Junction) ativado apontando para "${targetProfile.name}" no AppData.`);
+      } else {
+        steps.push(`Link Simbólico (Junction) já está ativo para "${targetProfile.name}".`);
+      }
+    } else {
+      // Modo Cópia Segura
+      const markerData = {
+        profileId: targetProfile.id,
+        profileName: targetProfile.name,
+        appliedAt: nowIso
+      };
+      this.replaceDirectoryWithRollback(targetSaveDir, gameSaveDir, {
+        context: `copiar o save do perfil "${targetProfile.name}" para a pasta do jogo`,
+        markerData
+      });
+      sessionFingerprint = buildDirectoryFingerprint(gameSaveDir);
+      steps.push(`Save de "${targetProfile.name}" copiado e verificado na pasta do jogo (${sessionFingerprint.fileCount} arquivos).`);
+    }
+
+    // 7. Atualiza metadados do perfil e sessão ativa
+    targetProfile.lastUsedAt = nowIso;
+    targetProfile.updatedAt = nowIso;
+    this.store.saveProfileMeta(targetProfile);
+
+    this.store.updateConfig({
+      activeProfileId: targetProfile.id,
+      selectedProfileId: targetProfile.id,
+      activeSession: {
+        profileId: targetProfile.id,
+        profileName: targetProfile.name,
+        appliedAt: nowIso,
+        mode: config.switchMode,
+        fingerprint: sessionFingerprint
+      }
+    });
+
+    this.logger.info('PROFILE_SWITCHED', `Perfil "${targetProfile.name}" ativado (${config.switchMode}).`, {
+      profileId: targetProfile.id,
+      mode: config.switchMode,
+      backupsCreated: createdBackups.map((b) => b.id)
+    });
+
+    return {
+      requiresConfirmation: false,
+      profile: targetProfile,
+      mode: config.switchMode,
+      steps,
+      backups: createdBackups
+    };
+  }
+}
+
+module.exports = { SaveSwitcher, PROFILE_COLORS };

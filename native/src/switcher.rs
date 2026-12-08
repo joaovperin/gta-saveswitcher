@@ -1,0 +1,1699 @@
+use crate::errors::AppError;
+use crate::fs_utils::*;
+use crate::logger::Logger;
+use crate::store::*;
+use crate::windows_ops::*;
+use chrono::Utc;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const PROFILE_COLORS: [&str; 6] = [
+    "#ff2e93", "#00e5ff", "#ff9f1c", "#9b5de5", "#00f5a0", "#ff595e",
+];
+
+pub struct SaveSwitcher {
+    pub store: AppStore,
+    pub logger: Logger,
+    op_lock: Mutex<()>,
+}
+
+impl SaveSwitcher {
+    pub fn new(custom_data_dir: Option<PathBuf>) -> Result<Self, AppError> {
+        let store = AppStore::new(custom_data_dir)?;
+        let logger = Logger::new(store.logs_dir.clone());
+        Ok(Self {
+            store,
+            logger,
+            op_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn resolve_launcher_exe(&self, cfg: &AppConfig) -> String {
+        if !cfg.launcher_exe.trim().is_empty() {
+            let p = Path::new(&cfg.launcher_exe);
+            if p.is_absolute() {
+                return cfg.launcher_exe.clone();
+            }
+            if !cfg.launcher_dir.trim().is_empty() {
+                return Path::new(&cfg.launcher_dir)
+                    .join(&cfg.launcher_exe)
+                    .to_string_lossy()
+                    .to_string();
+            }
+        }
+        if !cfg.launcher_dir.trim().is_empty() && Path::new(&cfg.launcher_dir).exists() {
+            let found = find_executables_in_dir(&cfg.launcher_dir);
+            if found.len() == 1 {
+                return found[0].full_path.clone();
+            }
+        }
+        String::new()
+    }
+
+    pub fn get_state(&self) -> Result<Value, AppError> {
+        let config = self.store.get_config();
+        let raw_profiles = self.store.list_profiles_raw()?;
+        let backups = self.store.list_backups_raw()?;
+        let game_status = self.inspect_game_save_status(&config, &raw_profiles)?;
+
+        let linked_id = game_status
+            .get("linkedProfileId")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let status_type = game_status
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unconfigured");
+
+        let mut profiles_json = Vec::new();
+        for p in &raw_profiles {
+            let save_dir = self.store.get_profile_save_dir(&p.id);
+            let scan = if save_dir.exists() {
+                scan_directory(&save_dir, true).unwrap_or(DirectoryScan {
+                    exists: false,
+                    file_count: 0,
+                    dir_count: 0,
+                    total_bytes: 0,
+                    latest_mtime_ms: 0,
+                    latest_mtime_iso: None,
+                    files: vec![],
+                })
+            } else {
+                DirectoryScan {
+                    exists: false,
+                    file_count: 0,
+                    dir_count: 0,
+                    total_bytes: 0,
+                    latest_mtime_ms: 0,
+                    latest_mtime_iso: None,
+                    files: vec![],
+                }
+            };
+            let is_linked = linked_id.as_deref() == Some(p.id.as_str());
+            let is_active = is_linked
+                || (status_type != "junction" && config.active_profile_id.as_deref() == Some(p.id.as_str()));
+            let is_selected = config.selected_profile_id.as_deref() == Some(p.id.as_str());
+
+            profiles_json.push(json!({
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+                "color": p.color,
+                "sourceMode": p.source_mode,
+                "originalSourceDir": p.original_source_dir,
+                "createdAt": p.created_at,
+                "updatedAt": p.updated_at,
+                "lastUsedAt": p.last_used_at,
+                "saveDir": save_dir.to_string_lossy(),
+                "fileCount": scan.file_count,
+                "totalBytes": scan.total_bytes,
+                "formattedSize": format_bytes(scan.total_bytes),
+                "latestMtimeIso": scan.latest_mtime_iso,
+                "isLinked": is_linked,
+                "isActive": is_active,
+                "isSelected": is_selected
+            }));
+        }
+
+        let detected_exes = if !config.launcher_dir.trim().is_empty() && Path::new(&config.launcher_dir).exists() {
+            find_executables_in_dir(&config.launcher_dir)
+        } else {
+            vec![]
+        };
+        let resolved_exe = self.resolve_launcher_exe(&config);
+
+        let backups_json: Vec<Value> = backups
+            .iter()
+            .map(|b| {
+                json!({
+                    "id": b.id,
+                    "createdAt": b.created_at,
+                    "reason": b.reason,
+                    "manual": b.manual,
+                    "profileId": b.profile_id,
+                    "profileName": b.profile_name,
+                    "note": b.note,
+                    "sourceDir": b.source_dir,
+                    "fileCount": b.file_count,
+                    "totalBytes": b.total_bytes,
+                    "formattedSize": format_bytes(b.total_bytes),
+                    "latestFileMtimeIso": b.latest_file_mtime_iso
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "dataDir": self.store.data_dir.to_string_lossy(),
+            "profilesDir": self.store.profiles_dir.to_string_lossy(),
+            "backupsDir": self.store.backups_dir.to_string_lossy(),
+            "logsFile": self.logger.log_file_path().to_string_lossy(),
+            "config": config,
+            "launcherStatus": {
+                "dirConfigured": !config.launcher_dir.trim().is_empty(),
+                "dirExists": !config.launcher_dir.trim().is_empty() && Path::new(&config.launcher_dir).exists(),
+                "resolvedExe": resolved_exe,
+                "exeExists": !resolved_exe.is_empty() && Path::new(&resolved_exe).exists(),
+                "detectedExecutables": detected_exes
+            },
+            "gameSaveStatus": game_status,
+            "profiles": profiles_json,
+            "backups": backups_json
+        }))
+    }
+
+    pub fn inspect_game_save_status(
+        &self,
+        cfg: &AppConfig,
+        profiles: &[ProfileMeta],
+    ) -> Result<Value, AppError> {
+        if cfg.game_save_dir.trim().is_empty() {
+            return Ok(json!({
+                "configured": false,
+                "exists": false,
+                "type": "unconfigured",
+                "linkedProfileId": Value::Null,
+                "linkedProfileName": Value::Null,
+                "fileCount": 0,
+                "totalBytes": 0,
+                "formattedSize": "0 B",
+                "latestMtimeIso": Value::Null,
+                "unsyncedChanges": Value::Null,
+                "warning": Value::Null
+            }));
+        }
+
+        let game_path = Path::new(&cfg.game_save_dir);
+        let info = inspect_path(game_path)?;
+        let mut linked_profile_id: Option<String> = None;
+        let mut linked_profile_name: Option<String> = None;
+        let junction_broken = info.kind == "junction" && !info.target_exists;
+
+        if info.kind == "junction" {
+            if let Some(ref target) = info.target {
+                let norm_t = normalize_win_path(target);
+                for p in profiles {
+                    let p_dir = self.store.get_profile_save_dir(&p.id);
+                    if normalize_win_path(&p_dir.to_string_lossy()) == norm_t {
+                        linked_profile_id = Some(p.id.clone());
+                        linked_profile_name = Some(p.name.clone());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let scan = if info.exists && (info.kind == "directory" || (info.kind == "junction" && !junction_broken)) {
+            scan_directory(game_path, true).unwrap_or(DirectoryScan {
+                exists: true,
+                file_count: 0,
+                dir_count: 0,
+                total_bytes: 0,
+                latest_mtime_ms: 0,
+                latest_mtime_iso: None,
+                files: vec![],
+            })
+        } else {
+            DirectoryScan {
+                exists: false,
+                file_count: 0,
+                dir_count: 0,
+                total_bytes: 0,
+                latest_mtime_ms: 0,
+                latest_mtime_iso: None,
+                files: vec![],
+            }
+        };
+
+        let mut unsynced: Value = Value::Null;
+        let mut warning: Option<String> = None;
+
+        if info.kind == "file" {
+            warning = Some("O caminho configurado aponta para um arquivo em vez de uma pasta.".into());
+        } else if info.kind == "junction" && junction_broken {
+            warning = Some("O Link Simbólico (Junction) da pasta do jogo está quebrado (destino ausente).".into());
+        } else if info.kind == "directory" {
+            if cfg.switch_mode == "junction" && scan.file_count > 0 {
+                warning = Some("A pasta do jogo atualmente é uma pasta real (não um Junction). Ao dar Play, você poderá importar, sincronizar ou fazer backup antes de ativar o link simbólico.".into());
+            } else if cfg.switch_mode == "copy" {
+                if let Some(ref session) = cfg.active_session {
+                    if let Some(ref before_fp) = session.fingerprint {
+                        if let Ok(curr_fp) = build_directory_fingerprint(game_path) {
+                            let diff = diff_fingerprints(before_fp, &curr_fp);
+                            if diff.changed {
+                                let mut v = serde_json::to_value(&diff).unwrap_or(json!({}));
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("lastProfileId".into(), json!(session.profile_id));
+                                    obj.insert("lastProfileName".into(), json!(session.profile_name));
+                                }
+                                unsynced = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "configured": true,
+            "path": cfg.game_save_dir,
+            "exists": info.exists,
+            "type": info.kind,
+            "junctionTarget": info.target,
+            "junctionBroken": junction_broken,
+            "linkedProfileId": linked_profile_id,
+            "linkedProfileName": linked_profile_name,
+            "fileCount": scan.file_count,
+            "totalBytes": scan.total_bytes,
+            "formattedSize": format_bytes(scan.total_bytes),
+            "latestMtimeIso": scan.latest_mtime_iso,
+            "unsyncedChanges": unsynced,
+            "warning": warning
+        }))
+    }
+
+    pub fn update_settings(&self, input: &Value) -> Result<AppConfig, AppError> {
+        let mut next = self.store.get_config();
+
+        if let Some(gs) = input.get("gameSaveDir").and_then(|v| v.as_str()) {
+            let trimmed = gs.trim();
+            if trimmed.is_empty() {
+                next.game_save_dir = String::new();
+            } else {
+                next.game_save_dir = assert_safe_game_save_path(trimmed, &self.store.data_dir)?;
+            }
+        }
+
+        if let Some(ld) = input.get("launcherDir").and_then(|v| v.as_str()) {
+            let trimmed = ld.trim();
+            if trimmed.is_empty() {
+                next.launcher_dir = String::new();
+            } else {
+                let resolved = resolve_path(trimmed);
+                if !resolved.is_dir() {
+                    return Err(AppError::new(
+                        "ERR_INVALID_LAUNCHER_DIR",
+                        "Pasta do Launcher inválida",
+                        format!("A pasta \"{}\" não existe ou não é um diretório válido.", resolved.to_string_lossy()),
+                    )
+                    .with_suggestion("Use o botão \"Procurar Pasta\" para escolher a pasta onde o launcher está instalado."));
+                }
+                let r_str = resolved.to_string_lossy().to_string();
+                next.launcher_dir = r_str.clone();
+                if input.get("launcherExe").is_none() {
+                    let found = find_executables_in_dir(&r_str);
+                    next.launcher_exe = found.first().map(|e| e.rel_path.clone()).unwrap_or_default();
+                }
+            }
+        }
+
+        if let Some(le) = input.get("launcherExe").and_then(|v| v.as_str()) {
+            let trimmed = le.trim();
+            if trimmed.is_empty() {
+                next.launcher_exe = String::new();
+            } else {
+                let full = if Path::new(trimmed).is_absolute() {
+                    PathBuf::from(trimmed)
+                } else if !next.launcher_dir.is_empty() {
+                    Path::new(&next.launcher_dir).join(trimmed)
+                } else {
+                    PathBuf::from(trimmed)
+                };
+                if !full.is_file() {
+                    return Err(AppError::new(
+                        "ERR_LAUNCHER_NOT_FOUND",
+                        "Executável do Launcher não encontrado",
+                        format!("O arquivo \"{}\" não foi encontrado.", full.to_string_lossy()),
+                    )
+                    .with_suggestion("Selecione um arquivo .cmd, .bat, .exe ou .lnk válido dentro da pasta do launcher."));
+                }
+                if Path::new(trimmed).is_absolute()
+                    && !next.launcher_dir.is_empty()
+                    && is_same_or_subpath(&full.to_string_lossy(), &next.launcher_dir)
+                {
+                    next.launcher_exe = full
+                        .strip_prefix(&next.launcher_dir)
+                        .unwrap_or(&full)
+                        .to_string_lossy()
+                        .to_string();
+                } else {
+                    next.launcher_exe = trimmed.to_string();
+                }
+                if next.launcher_dir.is_empty() {
+                    if let Some(parent) = full.parent() {
+                        next.launcher_dir = parent.to_string_lossy().to_string();
+                    }
+                }
+            }
+        }
+
+        if let Some(args) = input.get("launcherArgs").and_then(|v| v.as_str()) {
+            next.launcher_args = args.trim().to_string();
+        }
+
+        if let Some(mode) = input.get("switchMode").and_then(|v| v.as_str()) {
+            if mode == "junction" || mode == "copy" {
+                next.switch_mode = mode.to_string();
+            }
+        }
+
+        if let Some(ab) = input.get("autoBackupBeforePlay").and_then(|v| v.as_bool()) {
+            next.auto_backup_before_play = ab;
+        }
+
+        if let Some(mb) = input.get("maxAutoBackups").and_then(|v| v.as_u64()) {
+            if !(3..=200).contains(&mb) {
+                return Err(AppError::new(
+                    "ERR_INVALID_CONFIG",
+                    "Limite de backups inválido",
+                    "O limite de backups automáticos deve ficar entre 3 e 200.",
+                ));
+            }
+            next.max_auto_backups = mb as usize;
+        }
+
+        if let Some(sel) = input.get("selectedProfileId") {
+            if sel.is_null() || sel.as_str() == Some("") {
+                next.selected_profile_id = None;
+            } else if let Some(id) = sel.as_str() {
+                self.store.require_profile(id)?;
+                next.selected_profile_id = Some(id.to_string());
+            }
+        }
+
+        let saved = self.store.save_config(&next)?;
+        self.logger.info(
+            "SETTINGS_UPDATED",
+            "Configurações atualizadas com sucesso.",
+            Some(json!({
+                "gameSaveDir": saved.game_save_dir,
+                "launcherDir": saved.launcher_dir,
+                "launcherExe": saved.launcher_exe,
+                "switchMode": saved.switch_mode
+            })),
+        );
+        Ok(saved)
+    }
+
+    /// Se o usuário selecionar uma pasta pai (ex: `marte`, `data`, ou `7952987A`) em vez de
+    /// entrar até `...\saves`, detecta automaticamente a subpasta real onde está `0009000000000001`.
+    fn resolve_smart_save_root(dir: &Path) -> (PathBuf, bool) {
+        if dir.join("0009000000000001").is_dir() {
+            return (dir.to_path_buf(), false);
+        }
+        let candidates = [
+            dir.join("saves"),
+            dir.join("7952987A").join("saves"),
+            dir.join("data").join("7952987A").join("saves"),
+        ];
+        for cand in candidates {
+            if cand.join("0009000000000001").is_dir() {
+                return (cand, true);
+            }
+        }
+        // Busca genérica de 1 nível de Title ID (ex: `<dir>/<TitleID>/saves/0009000000000001`)
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let s = p.join("saves");
+                    if s.join("0009000000000001").is_dir() {
+                        return (s, true);
+                    }
+                }
+            }
+        }
+        (dir.to_path_buf(), false)
+    }
+
+    pub fn preview_save_folder(&self, folder_path: &str) -> Result<Value, AppError> {
+        let trimmed = folder_path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new(
+                "ERR_PATH_NOT_FOUND",
+                "Caminho não informado",
+                "Informe o caminho da pasta onde está o save.",
+            ));
+        }
+        let resolved = resolve_path(trimmed);
+        let info = inspect_path(&resolved)?;
+        if !info.exists || (info.kind != "directory" && info.kind != "junction") {
+            return Err(AppError::new(
+                "ERR_PATH_NOT_FOUND",
+                "Pasta de save não encontrada",
+                format!("A pasta \"{}\" não existe ou não é um diretório.", resolved.to_string_lossy()),
+            )
+            .with_status(404));
+        }
+        let (effective_dir, auto_detected) = Self::resolve_smart_save_root(&resolved);
+        let scan = scan_directory(&effective_dir, true)?;
+        let sample: Vec<String> = scan.files.iter().take(8).map(|f| f.rel_path.clone()).collect();
+        Ok(json!({
+            "path": effective_dir.to_string_lossy(),
+            "autoDetectedSubdir": auto_detected,
+            "fileCount": scan.file_count,
+            "dirCount": scan.dir_count,
+            "totalBytes": scan.total_bytes,
+            "formattedSize": format_bytes(scan.total_bytes),
+            "latestMtimeIso": scan.latest_mtime_iso,
+            "sampleFiles": sample
+        }))
+    }
+
+    pub fn create_profile(&self, input: &Value) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() || name.len() > 60 {
+            return Err(AppError::new(
+                "ERR_INVALID_PROFILE_NAME",
+                "Nome do perfil inválido",
+                "Informe um nome entre 1 e 60 caracteres para o perfil.",
+            ));
+        }
+
+        let existing = self.store.list_profiles_raw()?;
+        if let Some(dup) = existing.iter().find(|p| p.name.to_lowercase() == name.to_lowercase()) {
+            return Err(AppError::new(
+                "ERR_DUPLICATE_PROFILE",
+                "Já existe um perfil com este nome",
+                format!("Já existe um perfil chamado \"{}\".", dup.name),
+            )
+            .with_suggestion("Escolha outro nome para evitar confusão entre seus saves."));
+        }
+
+        let description = input
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let color = input
+            .get("color")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(PROFILE_COLORS[existing.len() % PROFILE_COLORS.len()])
+            .to_string();
+        let source_mode = input
+            .get("sourceMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("import");
+        let source_dir_raw = input
+            .get("sourceDir")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+
+        let mut cfg = self.store.get_config();
+        let resolved_source: Option<PathBuf> = match source_mode {
+            "import" => {
+                if source_dir_raw.is_empty() {
+                    return Err(AppError::new(
+                        "ERR_SOURCE_REQUIRED",
+                        "Pasta do save não informada",
+                        "Para importar um save existente, informe onde a pasta desse save está localizada.",
+                    )
+                    .with_suggestion("Clique em \"Procurar Pasta\" ou mude para \"Perfil Vazio (Novo Jogo)\"."));
+                }
+                let p = resolve_path(source_dir_raw);
+                let info = inspect_path(&p)?;
+                if !info.exists || (info.kind != "directory" && info.kind != "junction") {
+                    return Err(AppError::new(
+                        "ERR_PATH_NOT_FOUND",
+                        "Pasta de origem do save não encontrada",
+                        format!("Não encontramos a pasta \"{}\".", p.to_string_lossy()),
+                    )
+                    .with_status(404));
+                }
+                let (effective, _) = Self::resolve_smart_save_root(&p);
+                Some(effective)
+            }
+            "current_game" => {
+                if cfg.game_save_dir.trim().is_empty() {
+                    return Err(AppError::new(
+                        "ERR_INVALID_CONFIG",
+                        "Pasta de save do jogo ainda não configurada",
+                        "Configure a pasta de saves do GTA VI nas Configurações primeiro.",
+                    ));
+                }
+                let p = PathBuf::from(&cfg.game_save_dir);
+                if !p.exists() {
+                    return Err(AppError::new(
+                        "ERR_PATH_NOT_FOUND",
+                        "Pasta de save do jogo não encontrada",
+                        format!("A pasta \"{}\" ainda não existe.", p.to_string_lossy()),
+                    )
+                    .with_status(404));
+                }
+                Some(p)
+            }
+            "empty" => None,
+            other => {
+                return Err(AppError::new(
+                    "ERR_INVALID_SOURCE_MODE",
+                    "Tipo de criação inválido",
+                    format!("Modo de origem desconhecido: \"{}\".", other),
+                ));
+            }
+        };
+
+        let id = format!("{}-{}", slugify(name), random_hex(6));
+        let profile_root = self.store.get_profile_root(&id);
+        let profile_save = self.store.get_profile_save_dir(&id);
+
+        let create_res: Result<(ProfileMeta, usize, u64), AppError> = (|| {
+            fs::create_dir_all(&profile_save).map_err(|e| {
+                AppError::from_io(e, "criar pasta do perfil no AppData", Some(&profile_save.to_string_lossy()))
+            })?;
+
+            let mut copied_files = 0usize;
+            let mut copied_bytes = 0u64;
+
+            if let Some(ref src) = resolved_source {
+                if is_same_or_subpath(&profile_save.to_string_lossy(), &src.to_string_lossy()) {
+                    return Err(AppError::new(
+                        "ERR_DANGEROUS_PATH",
+                        "Pasta de origem inválida",
+                        "A pasta de origem contém a própria pasta de destino no AppData.",
+                    ));
+                }
+                let scan = copy_directory_verified(
+                    src,
+                    &profile_save,
+                    true,
+                    &format!("copiar o save do perfil \"{}\" para o AppData", name),
+                )?;
+                copied_files = scan.file_count;
+                copied_bytes = scan.total_bytes;
+            }
+
+            let now = Utc::now().to_rfc3339();
+            let profile = ProfileMeta {
+                id: id.clone(),
+                name: name.to_string(),
+                description,
+                color,
+                source_mode: source_mode.to_string(),
+                original_source_dir: resolved_source.as_ref().map(|p| p.to_string_lossy().to_string()),
+                created_at: now.clone(),
+                updated_at: now,
+                last_used_at: None,
+            };
+            self.store.save_profile_meta(&profile)?;
+            if cfg.selected_profile_id.is_none() {
+                cfg.selected_profile_id = Some(id.clone());
+                self.store.save_config(&cfg)?;
+            }
+            Ok((profile, copied_files, copied_bytes))
+        })();
+
+        match create_res {
+            Ok((profile, copied_files, copied_bytes)) => {
+                self.logger.info(
+                    "PROFILE_CREATED",
+                    &format!("Perfil \"{}\" criado no AppData.", profile.name),
+                    Some(json!({
+                        "profileId": profile.id,
+                        "copiedFiles": copied_files,
+                        "copiedBytes": copied_bytes
+                    })),
+                );
+                Ok(json!({
+                    "profile": profile,
+                    "copiedFiles": copied_files,
+                    "copiedBytes": copied_bytes,
+                    "formattedSize": format_bytes(copied_bytes)
+                }))
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&profile_root);
+                self.logger.error("PROFILE_CREATE_FAILED", &err.payload.message, Some(err.to_response_json()));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn update_profile(&self, profile_id: &str, input: &Value) -> Result<ProfileMeta, AppError> {
+        let mut profile = self.store.require_profile(profile_id)?;
+        if let Some(name) = input.get("name").and_then(|v| v.as_str()) {
+            let clean = name.trim();
+            if clean.is_empty() || clean.len() > 60 {
+                return Err(AppError::new(
+                    "ERR_INVALID_PROFILE_NAME",
+                    "Nome do perfil inválido",
+                    "O nome deve ter entre 1 e 60 caracteres.",
+                ));
+            }
+            let all = self.store.list_profiles_raw()?;
+            if let Some(dup) = all.iter().find(|p| p.id != profile_id && p.name.to_lowercase() == clean.to_lowercase()) {
+                return Err(AppError::new(
+                    "ERR_DUPLICATE_PROFILE",
+                    "Nome já utilizado",
+                    format!("Outro perfil já se chama \"{}\".", dup.name),
+                ));
+            }
+            profile.name = clean.to_string();
+        }
+        if let Some(desc) = input.get("description").and_then(|v| v.as_str()) {
+            profile.description = desc.trim().to_string();
+        }
+        if let Some(col) = input.get("color").and_then(|v| v.as_str()) {
+            if !col.trim().is_empty() {
+                profile.color = col.trim().to_string();
+            }
+        }
+        profile.updated_at = Utc::now().to_rfc3339();
+        self.store.save_profile_meta(&profile)?;
+        self.logger.info("PROFILE_UPDATED", &format!("Perfil \"{}\" atualizado.", profile.name), None);
+        Ok(profile)
+    }
+
+    pub fn duplicate_profile(&self, profile_id: &str, new_name: Option<&str>) -> Result<Value, AppError> {
+        let src = self.store.require_profile(profile_id)?;
+        let src_save = self.store.get_profile_save_dir(profile_id);
+        let name = new_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} (Cópia)", src.name));
+        let desc = if src.description.is_empty() {
+            format!("Clonado de {}", src.name)
+        } else {
+            format!("Cópia de {} — {}", src.name, src.description)
+        };
+        self.create_profile(&json!({
+            "name": name,
+            "description": desc,
+            "sourceMode": "import",
+            "sourceDir": src_save.to_string_lossy()
+        }))
+    }
+
+    pub fn delete_profile(&self, profile_id: &str) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = self.store.require_profile(profile_id)?;
+        let profile_root = self.store.get_profile_root(profile_id);
+        let profile_save = self.store.get_profile_save_dir(profile_id);
+        let mut cfg = self.store.get_config();
+
+        check_directory_unlocked(&profile_save)?;
+
+        let mut safety_backup: Option<BackupMeta> = None;
+        if scan_directory(&profile_save, true)?.file_count > 0 {
+            safety_backup = Some(self.create_backup_internal(
+                &profile_save,
+                "PRE_DELETE",
+                Some(profile.id.clone()),
+                &profile.name,
+                true,
+                Some(&format!("Backup automático antes de excluir o perfil \"{}\"", profile.name)),
+            )?);
+        }
+
+        if !cfg.game_save_dir.trim().is_empty() {
+            let game_path = Path::new(&cfg.game_save_dir);
+            let info = inspect_path(game_path)?;
+            if info.kind == "junction" {
+                if let Some(ref target) = info.target {
+                    if normalize_win_path(target) == normalize_win_path(&profile_save.to_string_lossy()) {
+                        remove_junction_only(game_path)?;
+                    }
+                }
+            }
+        }
+
+        remove_real_directory(&profile_root)?;
+
+        if cfg.active_profile_id.as_deref() == Some(profile_id) {
+            cfg.active_profile_id = None;
+            cfg.active_session = None;
+        }
+        if cfg.selected_profile_id.as_deref() == Some(profile_id) {
+            let rem = self.store.list_profiles_raw()?;
+            cfg.selected_profile_id = rem.first().map(|p| p.id.clone());
+        }
+        self.store.save_config(&cfg)?;
+
+        self.logger.info("PROFILE_DELETED", &format!("Perfil \"{}\" excluído.", profile.name), None);
+        Ok(json!({
+            "deletedProfile": profile,
+            "safetyBackup": safety_backup
+        }))
+    }
+
+    fn create_backup_internal(
+        &self,
+        source_dir: &Path,
+        reason: &str,
+        profile_id: Option<String>,
+        profile_name: &str,
+        manual: bool,
+        custom_note: Option<&str>,
+    ) -> Result<BackupMeta, AppError> {
+        if !source_dir.exists() {
+            return Err(AppError::new(
+                "ERR_PATH_NOT_FOUND",
+                "Pasta para backup não encontrada",
+                format!("Não foi possível fazer backup porque \"{}\" não existe.", source_dir.to_string_lossy()),
+            ));
+        }
+        let scan = scan_directory(source_dir, true)?;
+        let now = Utc::now();
+        let stamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
+        let id = format!(
+            "{}_{}_{}_{}",
+            stamp,
+            reason.to_lowercase(),
+            slugify(profile_name),
+            random_hex(4)
+        );
+        let root = self.store.get_backup_root(&id);
+        let save_dir = self.store.get_backup_save_dir(&id);
+
+        let res: Result<BackupMeta, AppError> = (|| {
+            fs::create_dir_all(&save_dir).map_err(|e| {
+                AppError::from_io(e, "criar pasta de backup", Some(&save_dir.to_string_lossy()))
+            })?;
+            if scan.file_count > 0 {
+                copy_directory_verified(
+                    source_dir,
+                    &save_dir,
+                    true,
+                    &format!("criar backup ({}) de \"{}\"", reason, profile_name),
+                )?;
+            }
+            let note = custom_note
+                .map(String::from)
+                .unwrap_or_else(|| describe_backup_reason(reason, profile_name));
+            let meta = BackupMeta {
+                id: id.clone(),
+                created_at: now.to_rfc3339(),
+                reason: reason.to_string(),
+                manual,
+                profile_id,
+                profile_name: profile_name.to_string(),
+                note,
+                source_dir: source_dir.to_string_lossy().to_string(),
+                file_count: scan.file_count,
+                total_bytes: scan.total_bytes,
+                latest_file_mtime_iso: scan.latest_mtime_iso,
+            };
+            write_json_atomic(&self.store.get_backup_meta_path(&id), &meta)?;
+            if !manual {
+                self.prune_auto_backups();
+            }
+            Ok(meta)
+        })();
+
+        match res {
+            Ok(meta) => {
+                self.logger.info("BACKUP_CREATED", &format!("Backup criado: {}", meta.note), None);
+                Ok(meta)
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&root);
+                Err(err)
+            }
+        }
+    }
+
+    fn prune_auto_backups(&self) {
+        let cfg = self.store.get_config();
+        let keep = cfg.max_auto_backups.max(3);
+        if let Ok(all) = self.store.list_backups_raw() {
+            let autos: Vec<BackupMeta> = all.into_iter().filter(|b| !b.manual).collect();
+            if autos.len() > keep {
+                for old in &autos[keep..] {
+                    let _ = remove_real_directory(&self.store.get_backup_root(&old.id));
+                }
+            }
+        }
+    }
+
+    pub fn create_manual_backup(&self, input: &Value) -> Result<BackupMeta, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.store.get_config();
+        let target = input.get("target").and_then(|v| v.as_str()).unwrap_or("profile");
+        let note = input.get("note").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+
+        if target == "game_dir" {
+            if cfg.game_save_dir.trim().is_empty() || !Path::new(&cfg.game_save_dir).exists() {
+                return Err(AppError::new(
+                    "ERR_PATH_NOT_FOUND",
+                    "Pasta do save do jogo indisponível",
+                    "A pasta de save do jogo não está configurada ou não existe ainda.",
+                ));
+            }
+            return self.create_backup_internal(
+                Path::new(&cfg.game_save_dir),
+                "MANUAL",
+                cfg.active_profile_id,
+                "Pasta Atual do Jogo",
+                true,
+                note.or(Some("Backup manual da pasta atual do jogo")),
+            );
+        }
+
+        let pid = input
+            .get("profileId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or(cfg.selected_profile_id)
+            .unwrap_or_default();
+        let profile = self.store.require_profile(&pid)?;
+        let save_dir = self.store.get_profile_save_dir(&profile.id);
+        let default_note = format!("Backup manual do perfil \"{}\"", profile.name);
+        self.create_backup_internal(
+            &save_dir,
+            "MANUAL",
+            Some(profile.id),
+            &profile.name,
+            true,
+            note.or(Some(&default_note)),
+        )
+    }
+
+    pub fn restore_backup(&self, backup_id: &str, input: &Value) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let backup = self.store.require_backup(backup_id)?;
+        let backup_save = self.store.get_backup_save_dir(backup_id);
+        if !backup_save.exists() {
+            return Err(AppError::new(
+                "ERR_BACKUP_CORRUPT",
+                "Arquivos do backup ausentes",
+                format!("A pasta de arquivos do backup \"{}\" não foi encontrada.", backup_id),
+            ));
+        }
+
+        let target_mode = input
+            .get("targetMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("original_profile");
+
+        match target_mode {
+            "new_profile" => {
+                let name = input
+                    .get("newProfileName")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Restaurado - {}", backup.profile_name));
+                let id = format!("{}-{}", slugify(&name), random_hex(6));
+                let dest = self.store.get_profile_save_dir(&id);
+                copy_directory_verified(&backup_save, &dest, true, &format!("restaurar backup como \"{}\"", name))?;
+                let now = Utc::now().to_rfc3339();
+                let profile = ProfileMeta {
+                    id: id.clone(),
+                    name: name.clone(),
+                    description: format!("Restaurado do backup {}", backup.id),
+                    color: PROFILE_COLORS[0].into(),
+                    source_mode: "backup_restore".into(),
+                    original_source_dir: Some(backup_save.to_string_lossy().to_string()),
+                    created_at: now.clone(),
+                    updated_at: now,
+                    last_used_at: None,
+                };
+                self.store.save_profile_meta(&profile)?;
+                self.logger.info("BACKUP_RESTORED_NEW_PROFILE", &format!("Backup restaurado como \"{}\".", name), None);
+                Ok(json!({ "mode": "new_profile", "profile": profile }))
+            }
+            "original_profile" => {
+                let pid = backup.profile_id.as_deref().unwrap_or("");
+                let profile = self.store.require_profile(pid)?;
+                let dest = self.store.get_profile_save_dir(&profile.id);
+                check_directory_unlocked(&dest)?;
+
+                let mut safety: Option<BackupMeta> = None;
+                if scan_directory(&dest, true)?.file_count > 0 {
+                    safety = Some(self.create_backup_internal(
+                        &dest,
+                        "PRE_RESTORE",
+                        Some(profile.id.clone()),
+                        &profile.name,
+                        true,
+                        Some(&format!("Backup de segurança de \"{}\" antes de restaurar {}", profile.name, backup.id)),
+                    )?);
+                }
+
+                self.replace_directory_with_rollback(
+                    &backup_save,
+                    &dest,
+                    &format!("restaurar backup para \"{}\"", profile.name),
+                    None,
+                )?;
+                self.logger.info("BACKUP_RESTORED_PROFILE", &format!("Backup {} restaurado para \"{}\".", backup_id, profile.name), None);
+                Ok(json!({ "mode": "original_profile", "profile": profile, "safetyBackup": safety }))
+            }
+            "game_dir" => {
+                let cfg = self.store.get_config();
+                let game_dir = assert_safe_game_save_path(&cfg.game_save_dir, &self.store.data_dir)?;
+                let info = inspect_path(Path::new(&game_dir))?;
+                let actual_target = if info.kind == "junction" {
+                    info.target.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&game_dir))
+                } else {
+                    PathBuf::from(&game_dir)
+                };
+                check_directory_unlocked(&actual_target)?;
+
+                let mut safety: Option<BackupMeta> = None;
+                if actual_target.exists() && scan_directory(&actual_target, true)?.file_count > 0 {
+                    safety = Some(self.create_backup_internal(
+                        &actual_target,
+                        "PRE_RESTORE",
+                        cfg.active_profile_id,
+                        "Pasta do Jogo",
+                        true,
+                        Some(&format!("Backup da pasta do jogo antes de restaurar {}", backup.id)),
+                    )?);
+                }
+                self.replace_directory_with_rollback(
+                    &backup_save,
+                    &actual_target,
+                    "restaurar backup diretamente na pasta do jogo",
+                    None,
+                )?;
+                self.logger.info("BACKUP_RESTORED_GAME_DIR", &format!("Backup {} restaurado na pasta do jogo.", backup_id), None);
+                Ok(json!({ "mode": "game_dir", "safetyBackup": safety }))
+            }
+            other => Err(AppError::new(
+                "ERR_INVALID_RESTORE_MODE",
+                "Destino de restauração inválido",
+                format!("Modo desconhecido: \"{}\".", other),
+            )),
+        }
+    }
+
+    pub fn delete_backup(&self, backup_id: &str) -> Result<BackupMeta, AppError> {
+        let backup = self.store.require_backup(backup_id)?;
+        remove_real_directory(&self.store.get_backup_root(backup_id))?;
+        self.logger.info("BACKUP_DELETED", &format!("Backup {} removido.", backup_id), None);
+        Ok(backup)
+    }
+
+    fn replace_directory_with_rollback(
+        &self,
+        source_dir: &Path,
+        target_dir: &Path,
+        context: &str,
+        marker_data: Option<&Value>,
+    ) -> Result<(), AppError> {
+        let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
+        let base = target_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "save".into());
+        let stamp = format!("{}_{}", std::process::id(), Utc::now().timestamp_millis());
+        let staging = parent.join(format!("{}.__staging_{}", base, stamp));
+        let rollback = parent.join(format!("{}.__rollback_{}", base, stamp));
+
+        fs::create_dir_all(parent)
+            .map_err(|e| AppError::from_io(e, context, Some(&parent.to_string_lossy())))?;
+
+        if let Err(err) = (|| -> Result<(), AppError> {
+            fs::create_dir_all(&staging)
+                .map_err(|e| AppError::from_io(e, context, Some(&staging.to_string_lossy())))?;
+            copy_directory_verified(source_dir, &staging, true, context)?;
+            if let Some(m) = marker_data {
+                write_json_atomic(&staging.join(INTERNAL_MARKER_FILE), m)?;
+            }
+            Ok(())
+        })() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+
+        let target_exists = inspect_path(target_dir)?.exists;
+        let mut moved_old = false;
+
+        if target_exists {
+            if let Err(e) = fs::rename(target_dir, &rollback) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(AppError::from_io(e, context, Some(&target_dir.to_string_lossy()))
+                    .with_rollback("NONE_NEEDED"));
+            }
+            moved_old = true;
+        }
+
+        if let Err(e) = fs::rename(&staging, target_dir) {
+            let mut rb_status = "NONE_NEEDED".to_string();
+            if moved_old && rollback.exists() && !target_dir.exists() {
+                match fs::rename(&rollback, target_dir) {
+                    Ok(_) => rb_status = "RESTORED".into(),
+                    Err(rb_err) => {
+                        rb_status = format!("FAILED_ROLLBACK_AT:{}", rollback.to_string_lossy());
+                        self.logger.error("ROLLBACK_FAILED", &rb_err.to_string(), None);
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&staging);
+            let mut app_err = AppError::from_io(e, context, Some(&target_dir.to_string_lossy()))
+                .with_rollback(rb_status.clone());
+            if rb_status == "RESTORED" {
+                app_err.payload.message.push_str(
+                    " Felizmente o rollback automático restaurou sua pasta original intacta.",
+                );
+            }
+            return Err(app_err);
+        }
+
+        if moved_old && rollback.exists() {
+            let _ = fs::remove_dir_all(&rollback);
+        }
+        Ok(())
+    }
+
+    fn build_confirmation_options(last_profile: Option<&ProfileMeta>, target: &ProfileMeta) -> Value {
+        let mut opts = Vec::new();
+        if let Some(lp) = last_profile {
+            opts.push(json!({
+                "id": "sync_to_last_profile",
+                "label": format!("Salvar progresso atual no perfil \"{}\" (Recomendado)", lp.name),
+                "description": format!("Faz backup do estado antigo de \"{}\", grava os arquivos mais recentes da pasta do jogo nele, e então ativa \"{}\".", lp.name, target.name),
+                "recommended": true
+            }));
+        }
+        opts.push(json!({
+            "id": "import_as_new_profile",
+            "label": "Salvar pasta atual do jogo como um NOVO perfil",
+            "description": format!("Cria um novo perfil no AppData com os arquivos atuais da pasta do jogo e depois ativa \"{}\".", target.name),
+            "recommended": last_profile.is_none()
+        }));
+        opts.push(json!({
+            "id": "backup_and_replace",
+            "label": "Apenas fazer backup da pasta atual e substituir",
+            "description": format!("Cria um backup completo na aba Backups (nada é perdido) e carrega \"{}\" sem alterar o perfil anterior.", target.name),
+            "recommended": false
+        }));
+        Value::Array(opts)
+    }
+
+    fn analyze_preflight(&self, target_profile: &ProfileMeta) -> Result<Option<Value>, AppError> {
+        let cfg = self.store.get_config();
+        let game_dir = assert_safe_game_save_path(&cfg.game_save_dir, &self.store.data_dir)?;
+        let game_path = Path::new(&game_dir);
+        let info = inspect_path(game_path)?;
+
+        if info.kind == "file" {
+            return Err(AppError::new(
+                "ERR_GAME_PATH_IS_FILE",
+                "O caminho de save aponta para um arquivo",
+                format!("\"{}\" é um arquivo, não uma pasta.", game_dir),
+            ));
+        }
+
+        let last_profile = cfg
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| self.store.get_profile_raw(id));
+
+        if cfg.switch_mode == "junction" {
+            if info.kind == "directory" {
+                let scan = scan_directory(game_path, true)?;
+                if scan.file_count > 0 {
+                    let is_replaced = cfg
+                        .active_session
+                        .as_ref()
+                        .map(|s| s.mode == "junction")
+                        .unwrap_or(false);
+                    return Ok(Some(json!({
+                        "reason": if is_replaced { "GAME_REPLACED_JUNCTION" } else { "REAL_DIR_IN_JUNCTION_MODE" },
+                        "title": if is_replaced {
+                            "O jogo substituiu o Link Simbólico por uma pasta real!"
+                        } else {
+                            "Pasta real com saves encontrada antes de ativar o Link Simbólico"
+                        },
+                        "description": if is_replaced {
+                            format!("Detectamos que a pasta de saves voltou a ser uma pasta comum com {} arquivo(s) ({}). Escolha o que fazer com esses arquivos antes de religar o Junction para \"{}\":", scan.file_count, format_bytes(scan.total_bytes), target_profile.name)
+                        } else {
+                            format!("A pasta de saves do jogo já contém {} arquivo(s) ({}). Como vamos transformá-la em um Link Simbólico (Junction) apontando para \"{}\", escolha como preservar esses arquivos atuais:", scan.file_count, format_bytes(scan.total_bytes), target_profile.name)
+                        },
+                        "gameSaveDir": game_dir,
+                        "fileCount": scan.file_count,
+                        "totalBytes": scan.total_bytes,
+                        "formattedSize": format_bytes(scan.total_bytes),
+                        "latestMtimeIso": scan.latest_mtime_iso,
+                        "lastProfileId": last_profile.as_ref().map(|p| p.id.clone()),
+                        "lastProfileName": last_profile.as_ref().map(|p| p.name.clone()),
+                        "targetProfileId": target_profile.id,
+                        "targetProfileName": target_profile.name,
+                        "options": Self::build_confirmation_options(last_profile.as_ref(), target_profile)
+                    })));
+                }
+            }
+            return Ok(None);
+        }
+
+        // Modo Cópia Segura
+        if info.kind == "junction" {
+            return Ok(Some(json!({
+                "reason": "JUNCTION_IN_COPY_MODE",
+                "title": "Converter de Link Simbólico para Modo Cópia",
+                "description": format!("A pasta do jogo é um Junction apontando para \"{}\". Vamos remover APENAS o link (perfil original intacto no AppData) e copiar \"{}\".", info.target.unwrap_or_default(), target_profile.name),
+                "gameSaveDir": game_dir,
+                "targetProfileId": target_profile.id,
+                "targetProfileName": target_profile.name,
+                "options": [{
+                    "id": "unlink_and_copy",
+                    "label": format!("Desvincular Junction e copiar \"{}\"", target_profile.name),
+                    "description": "Seguro: não apaga nenhum arquivo do perfil anterior no AppData.",
+                    "recommended": true
+                }]
+            })));
+        }
+
+        if info.kind == "directory" {
+            let current_fp = build_directory_fingerprint(game_path)?;
+            if current_fp.file_count > 0 {
+                let marker: Option<Value> = fs::read_to_string(game_path.join(INTERNAL_MARKER_FILE))
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok());
+
+                let Some(ref session) = cfg.active_session else {
+                    return Ok(Some(json!({
+                        "reason": "UNTRACKED_GAME_SAVE",
+                        "title": "Save existente detectado na pasta do jogo",
+                        "description": format!("Encontramos {} arquivo(s) ({}) na pasta do jogo ainda não vinculados a uma sessão. Confirme como preservá-los antes de carregar \"{}\":", current_fp.file_count, format_bytes(current_fp.total_bytes), target_profile.name),
+                        "gameSaveDir": game_dir,
+                        "fileCount": current_fp.file_count,
+                        "totalBytes": current_fp.total_bytes,
+                        "formattedSize": format_bytes(current_fp.total_bytes),
+                        "latestMtimeIso": current_fp.latest_mtime_iso,
+                        "lastProfileId": Value::Null,
+                        "lastProfileName": Value::Null,
+                        "targetProfileId": target_profile.id,
+                        "targetProfileName": target_profile.name,
+                        "options": Self::build_confirmation_options(None, target_profile)
+                    })));
+                };
+
+                if let Some(ref before_fp) = session.fingerprint {
+                    let diff = diff_fingerprints(before_fp, &current_fp);
+                    let marker_pid = marker
+                        .as_ref()
+                        .and_then(|m| m.get("profileId"))
+                        .and_then(|v| v.as_str());
+                    let marker_mismatch = marker_pid.map(|id| id != session.profile_id).unwrap_or(false);
+
+                    if diff.changed || marker_mismatch {
+                        let detected = marker_pid
+                            .and_then(|id| self.store.get_profile_raw(id))
+                            .or(last_profile);
+                        let det_name = detected
+                            .as_ref()
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("perfil anterior");
+                        return Ok(Some(json!({
+                            "reason": if marker_mismatch { "PROFILE_MARKER_MISMATCH" } else { "UNSYNCED_GAME_CHANGES" },
+                            "title": if marker_mismatch {
+                                "Divergência de perfil detectada na pasta do jogo!"
+                            } else {
+                                "Alterações detectadas na pasta do jogo (Validação de Timestamp)"
+                            },
+                            "description": format!("Os arquivos na pasta do jogo foram modificados desde o último Play com \"{}\". Antes de carregar \"{}\", confirme como salvar esse progresso:", det_name, target_profile.name),
+                            "gameSaveDir": game_dir,
+                            "diff": diff,
+                            "fileCount": current_fp.file_count,
+                            "totalBytes": current_fp.total_bytes,
+                            "formattedSize": format_bytes(current_fp.total_bytes),
+                            "latestMtimeIso": current_fp.latest_mtime_iso,
+                            "lastProfileId": detected.as_ref().map(|p| p.id.clone()),
+                            "lastProfileName": detected.as_ref().map(|p| p.name.clone()),
+                            "targetProfileId": target_profile.id,
+                            "targetProfileName": target_profile.name,
+                            "options": Self::build_confirmation_options(detected.as_ref(), target_profile)
+                        })));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn sync_current_session(&self, input: &Value) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let confirm = input.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
+        let target_pid = input.get("targetProfileId").and_then(|v| v.as_str());
+
+        let mut cfg = self.store.get_config();
+        let game_dir = assert_safe_game_save_path(&cfg.game_save_dir, &self.store.data_dir)?;
+        let game_path = Path::new(&game_dir);
+        let info = inspect_path(game_path)?;
+
+        if info.kind == "junction" {
+            let profiles = self.store.list_profiles_raw()?;
+            let gs = self.inspect_game_save_status(&cfg, &profiles)?;
+            let linked_id = gs
+                .get("linkedProfileId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    AppError::new(
+                        "ERR_UNKNOWN_JUNCTION_TARGET",
+                        "Junction aponta para uma pasta desconhecida",
+                        "O link simbólico da pasta do jogo não aponta para um perfil cadastrado.",
+                    )
+                })?;
+            let profile = self.store.require_profile(linked_id)?;
+            if !confirm {
+                return Ok(json!({
+                    "mode": "junction",
+                    "alreadyLive": true,
+                    "needsConfirmation": true,
+                    "profileId": profile.id,
+                    "profileName": profile.name,
+                    "fileCount": gs["fileCount"],
+                    "formattedSize": gs["formattedSize"],
+                    "latestMtimeIso": gs["latestMtimeIso"],
+                    "message": format!("No modo Link Simbólico (Junction), o progresso já está salvo em tempo real direto no perfil \"{}\" no AppData! Deseja criar um backup pós-sessão agora?", profile.name)
+                }));
+            }
+            let backup = self.create_backup_internal(
+                &self.store.get_profile_save_dir(&profile.id),
+                "POST_SESSION",
+                Some(profile.id.clone()),
+                &profile.name,
+                false,
+                None,
+            )?;
+            return Ok(json!({
+                "mode": "junction",
+                "synced": true,
+                "backup": backup,
+                "message": format!("Backup pós-sessão criado para \"{}\" ({} arquivos).", profile.name, backup.file_count)
+            }));
+        }
+
+        if !info.exists || info.kind != "directory" {
+            return Err(AppError::new(
+                "ERR_PATH_NOT_FOUND",
+                "Pasta de saves do jogo não encontrada",
+                format!("A pasta \"{}\" não existe no momento.", game_dir),
+            ));
+        }
+
+        let resolved_pid = target_pid
+            .map(String::from)
+            .or_else(|| cfg.active_session.as_ref().map(|s| s.profile_id.clone()))
+            .or_else(|| cfg.active_profile_id.clone())
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_NO_ACTIVE_PROFILE",
+                    "Nenhum perfil ativo para sincronizar",
+                    "Não sabemos a qual perfil pertencem os arquivos atuais na pasta do jogo.",
+                )
+                .with_suggestion("Use \"Novo Perfil -> Copiar da pasta atual do jogo\" para salvar esses arquivos.")
+            })?;
+
+        let profile = self.store.require_profile(&resolved_pid)?;
+        let profile_save = self.store.get_profile_save_dir(&profile.id);
+        let current_fp = build_directory_fingerprint(game_path)?;
+        let profile_fp = build_directory_fingerprint(&profile_save)?;
+        let diff = diff_fingerprints(&profile_fp, &current_fp);
+
+        if !diff.changed {
+            return Ok(json!({
+                "mode": "copy",
+                "synced": false,
+                "upToDate": true,
+                "profileId": profile.id,
+                "profileName": profile.name,
+                "message": format!("O perfil \"{}\" já está 100% atualizado com a pasta do jogo.", profile.name)
+            }));
+        }
+
+        if !confirm {
+            return Ok(json!({
+                "mode": "copy",
+                "needsConfirmation": true,
+                "profileId": profile.id,
+                "profileName": profile.name,
+                "diff": diff,
+                "warningOlder": !diff.is_newer && profile_fp.latest_mtime_ms > current_fp.latest_mtime_ms,
+                "message": format!("Foram detectadas alterações em {} arquivo(s) na pasta do jogo. Confirma copiar esse progresso para o último perfil utilizado (\"{}\")?", diff.total_changed, profile.name)
+            }));
+        }
+
+        check_directory_unlocked(game_path)?;
+        let mut safety = None;
+        if profile_fp.file_count > 0 {
+            safety = Some(self.create_backup_internal(
+                &profile_save,
+                "PRE_SYNC",
+                Some(profile.id.clone()),
+                &profile.name,
+                false,
+                None,
+            )?);
+        }
+
+        self.replace_directory_with_rollback(
+            game_path,
+            &profile_save,
+            &format!("sincronizar progresso para \"{}\"", profile.name),
+            None,
+        )?;
+        let updated_fp = build_directory_fingerprint(game_path)?;
+        cfg.active_session = Some(ActiveSession {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            applied_at: Utc::now().to_rfc3339(),
+            mode: "copy".into(),
+            fingerprint: Some(updated_fp.clone()),
+        });
+        self.store.save_config(&cfg)?;
+
+        Ok(json!({
+            "mode": "copy",
+            "synced": true,
+            "profileId": profile.id,
+            "profileName": profile.name,
+            "fileCount": updated_fp.file_count,
+            "safetyBackup": safety,
+            "message": format!("Progresso sincronizado para \"{}\" com sucesso!", profile.name)
+        }))
+    }
+
+    pub fn switch_profile(&self, profile_id: &str, input: &Value) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.switch_profile_unlocked(profile_id, input, "PRE_SWITCH")
+    }
+
+    pub fn play_profile(&self, profile_id: &str, input: &Value) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.store.get_config();
+        let launcher_exe = self.resolve_launcher_exe(&cfg);
+        if launcher_exe.is_empty() || !Path::new(&launcher_exe).exists() {
+            return Err(AppError::new(
+                "ERR_LAUNCHER_NOT_FOUND",
+                "Launcher não configurado ou não encontrado",
+                if launcher_exe.is_empty() {
+                    "Você ainda não apontou a pasta/script do Launcher nas Configurações.".into()
+                } else {
+                    format!("O arquivo do launcher (\"{}\") não foi encontrado.", launcher_exe)
+                },
+            )
+            .with_suggestion("Vá em Configurações, aponte a pasta do launcher (ex: series-x.cmd) e salve. (Ou use \"Aplicar Save\" para trocar sem abrir o jogo.)"));
+        }
+
+        let mut res = self.switch_profile_unlocked(profile_id, input, "PRE_PLAY")?;
+        if res
+            .get("requiresConfirmation")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Ok(res);
+        }
+
+        let launched = launch_executable(&launcher_exe, &cfg.launcher_dir, &cfg.launcher_args)?;
+        let exe_name = Path::new(&launcher_exe)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or(launcher_exe.clone());
+        if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
+            steps.push(json!(format!("Launcher iniciado: {}", exe_name)));
+        }
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("launched".into(), launched);
+        }
+        self.logger.info(
+            "GAME_LAUNCHED",
+            &format!("Launcher iniciado ({}) com perfil {}.", exe_name, profile_id),
+            None,
+        );
+        Ok(res)
+    }
+
+    fn switch_profile_unlocked(
+        &self,
+        profile_id: &str,
+        input: &Value,
+        trigger_reason: &str,
+    ) -> Result<Value, AppError> {
+        let resolution = input.get("resolution").and_then(|v| v.as_str());
+        let new_profile_name = input
+            .get("newProfileName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ignore_running = input
+            .get("ignoreRunningCheck")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut cfg = self.store.get_config();
+        let mut target_profile = self.store.require_profile(profile_id)?;
+        let target_save = self.store.get_profile_save_dir(&target_profile.id);
+        let game_dir = assert_safe_game_save_path(&cfg.game_save_dir, &self.store.data_dir)?;
+        let game_path = Path::new(&game_dir);
+
+        fs::create_dir_all(&target_save).map_err(|e| {
+            AppError::from_io(e, "garantir pasta do perfil", Some(&target_save.to_string_lossy()))
+        })?;
+
+        let all_profiles = self.store.list_profiles_raw()?;
+        let cur_status = self.inspect_game_save_status(&cfg, &all_profiles)?;
+        let cur_type = cur_status.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let cur_linked = cur_status.get("linkedProfileId").and_then(|v| v.as_str());
+
+        let already_same = (cfg.switch_mode == "junction"
+            && cur_type == "junction"
+            && cur_linked == Some(target_profile.id.as_str()))
+            || (cfg.switch_mode == "copy"
+                && cur_type == "directory"
+                && cfg.active_profile_id.as_deref() == Some(target_profile.id.as_str()));
+
+        if !ignore_running && !already_same {
+            let running = detect_running_game_processes(&self.resolve_launcher_exe(&cfg));
+            if !running.is_empty() {
+                return Err(AppError::new(
+                    "ERR_GAME_RUNNING",
+                    "Jogo ou Launcher em execução!",
+                    format!("Detectamos que {} ainda está aberto. Trocar o save com o jogo rodando pode corromper seus arquivos!", running.join(", ")),
+                )
+                .with_status(409)
+                .with_suggestion("Feche completamente o GTA VI / larp.exe antes de trocar o perfil.")
+                .with_details(json!({ "runningProcesses": running })));
+            }
+        }
+
+        if cur_type == "directory" {
+            check_directory_unlocked(game_path)?;
+        }
+
+        let mut steps: Vec<String> = Vec::new();
+        let mut created_backups: Vec<BackupMeta> = Vec::new();
+
+        if let Some(conf) = self.analyze_preflight(&target_profile)? {
+            let Some(res_choice) = resolution else {
+                return Ok(json!({
+                    "requiresConfirmation": true,
+                    "confirmation": conf
+                }));
+            };
+
+            match res_choice {
+                "sync_to_last_profile" => {
+                    let last_id = conf
+                        .get("lastProfileId")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            AppError::new(
+                                "ERR_NO_LAST_PROFILE",
+                                "Perfil anterior não encontrado",
+                                "Não há um perfil anterior identificado para sincronizar.",
+                            )
+                        })?;
+                    let lp = self.store.require_profile(last_id)?;
+                    let lp_save = self.store.get_profile_save_dir(&lp.id);
+                    if scan_directory(&lp_save, true)?.file_count > 0 {
+                        let b = self.create_backup_internal(
+                            &lp_save,
+                            "PRE_SYNC",
+                            Some(lp.id.clone()),
+                            &lp.name,
+                            false,
+                            None,
+                        )?;
+                        created_backups.push(b);
+                        steps.push(format!("Backup do estado anterior de \"{}\" criado.", lp.name));
+                    }
+                    self.replace_directory_with_rollback(
+                        game_path,
+                        &lp_save,
+                        &format!("sincronizar progresso para \"{}\"", lp.name),
+                        None,
+                    )?;
+                    steps.push(format!("Progresso da pasta do jogo salvo em \"{}\".", lp.name));
+                }
+                "import_as_new_profile" => {
+                    let safe_name = if new_profile_name.trim().is_empty() {
+                        format!("Save Preservado {}", Utc::now().format("%Y-%m-%d %H-%M"))
+                    } else {
+                        new_profile_name.trim().to_string()
+                    };
+                    let new_id = format!("{}-{}", slugify(&safe_name), random_hex(6));
+                    let new_save = self.store.get_profile_save_dir(&new_id);
+                    copy_directory_verified(
+                        game_path,
+                        &new_save,
+                        true,
+                        &format!("preservar pasta do jogo como \"{}\"", safe_name),
+                    )?;
+                    let now = Utc::now().to_rfc3339();
+                    self.store.save_profile_meta(&ProfileMeta {
+                        id: new_id,
+                        name: safe_name.clone(),
+                        description: "Criado automaticamente a partir da pasta atual do jogo.".into(),
+                        color: PROFILE_COLORS[2].into(),
+                        source_mode: "preserved_game_dir".into(),
+                        original_source_dir: Some(game_dir.clone()),
+                        created_at: now.clone(),
+                        updated_at: now,
+                        last_used_at: None,
+                    })?;
+                    steps.push(format!("Save atual preservado como novo perfil \"{}\".", safe_name));
+                }
+                "backup_and_replace" => {
+                    let last_id = conf.get("lastProfileId").and_then(|v| v.as_str()).map(String::from);
+                    let last_name = conf
+                        .get("lastProfileName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Pasta Real do Jogo");
+                    let b = self.create_backup_internal(
+                        game_path,
+                        if cfg.switch_mode == "junction" { "PRE_JUNCTION" } else { "PRE_SWITCH" },
+                        last_id,
+                        last_name,
+                        true,
+                        Some("Backup de segurança completo antes de substituir a pasta do jogo"),
+                    )?;
+                    steps.push(format!("Backup completo da pasta atual criado ({} arquivos).", b.file_count));
+                    created_backups.push(b);
+                }
+                "unlink_and_copy" => {
+                    remove_junction_only(game_path)?;
+                    steps.push("Link simbólico antigo desvinculado (perfil anterior intacto no AppData).".into());
+                }
+                other => {
+                    return Err(AppError::new(
+                        "ERR_INVALID_RESOLUTION",
+                        "Ação de confirmação inválida",
+                        format!("Opção \"{}\" não reconhecida.", other),
+                    ));
+                }
+            }
+        }
+
+        // Backup automático do perfil alvo antes de ativar
+        if cfg.auto_backup_before_play && scan_directory(&target_save, true)?.file_count > 0 {
+            let b = self.create_backup_internal(
+                &target_save,
+                trigger_reason,
+                Some(target_profile.id.clone()),
+                &target_profile.name,
+                false,
+                None,
+            )?;
+            steps.push(format!(
+                "Backup automático de \"{}\" salvo ({} arquivos).",
+                target_profile.name, b.file_count
+            ));
+            created_backups.push(b);
+        }
+
+        let now_iso = Utc::now().to_rfc3339();
+        let mut session_fp: Option<DirectoryFingerprint> = None;
+
+        if cfg.switch_mode == "junction" {
+            let post_info = inspect_path(game_path)?;
+            let already_linked = post_info.kind == "junction"
+                && post_info
+                    .target
+                    .as_deref()
+                    .map(|t| normalize_win_path(t) == normalize_win_path(&target_save.to_string_lossy()))
+                    .unwrap_or(false);
+
+            if !already_linked {
+                if post_info.kind == "junction" {
+                    remove_junction_only(game_path)?;
+                    steps.push("Link simbólico anterior desvinculado.".into());
+                } else if post_info.kind == "directory" {
+                    remove_real_directory(game_path)?;
+                }
+                create_junction(&target_save, game_path)?;
+                steps.push(format!(
+                    "Link Simbólico (Junction) ativado apontando para \"{}\" no AppData.",
+                    target_profile.name
+                ));
+            } else {
+                steps.push(format!("Junction já está ativo para \"{}\".", target_profile.name));
+            }
+        } else {
+            let marker = json!({
+                "profileId": target_profile.id,
+                "profileName": target_profile.name,
+                "appliedAt": now_iso
+            });
+            self.replace_directory_with_rollback(
+                &target_save,
+                game_path,
+                &format!("copiar save de \"{}\" para a pasta do jogo", target_profile.name),
+                Some(&marker),
+            )?;
+            let fp = build_directory_fingerprint(game_path)?;
+            steps.push(format!(
+                "Save de \"{}\" copiado e verificado ({} arquivos).",
+                target_profile.name, fp.file_count
+            ));
+            session_fp = Some(fp);
+        }
+
+        target_profile.last_used_at = Some(now_iso.clone());
+        target_profile.updated_at = now_iso.clone();
+        self.store.save_profile_meta(&target_profile)?;
+
+        cfg.active_profile_id = Some(target_profile.id.clone());
+        cfg.selected_profile_id = Some(target_profile.id.clone());
+        cfg.active_session = Some(ActiveSession {
+            profile_id: target_profile.id.clone(),
+            profile_name: target_profile.name.clone(),
+            applied_at: now_iso,
+            mode: cfg.switch_mode.clone(),
+            fingerprint: session_fp,
+        });
+        self.store.save_config(&cfg)?;
+
+        self.logger.info(
+            "PROFILE_SWITCHED",
+            &format!("Perfil \"{}\" ativado ({}).", target_profile.name, cfg.switch_mode),
+            None,
+        );
+
+        Ok(json!({
+            "requiresConfirmation": false,
+            "profile": target_profile,
+            "mode": cfg.switch_mode,
+            "steps": steps,
+            "backups": created_backups
+        }))
+    }
+}
+
+fn describe_backup_reason(reason: &str, profile_name: &str) -> String {
+    match reason {
+        "MANUAL" => format!("Backup manual de \"{}\"", profile_name),
+        "PRE_PLAY" => format!("Backup automático antes de jogar (\"{}\")", profile_name),
+        "PRE_SWITCH" => format!("Backup automático antes de trocar de perfil (\"{}\")", profile_name),
+        "PRE_SYNC" => format!("Backup do estado anterior antes de sincronizar (\"{}\")", profile_name),
+        "PRE_JUNCTION" => "Backup de segurança da pasta real antes de ativar Junction".into(),
+        "PRE_DELETE" => format!("Backup de segurança antes de excluir \"{}\"", profile_name),
+        "PRE_RESTORE" => "Backup de segurança antes de restaurar outro backup".into(),
+        "POST_SESSION" => format!("Backup pós-sessão de \"{}\"", profile_name),
+        _ => format!("Backup ({}) de \"{}\"", reason, profile_name),
+    }
+}

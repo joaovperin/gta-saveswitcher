@@ -1,0 +1,30 @@
+# Rust / Cargo build outputs
+native/target/
+**/*.rs.bk
+*.pdb
+
+# Executável compilado (publique via GitHub Releases em vez de commitar binários)
+*.exe
+*.lnk
+
+# Cache gerado em runtime pelo WebView2 ao lado do .exe
+*.WebView2/
+EBWebView/
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Logs, temporários e testes locais
+*.log
+*.tmp
+.tmp-*
+*.__staging_*
+*.__rollback_*
+
+# Sistema operacional e editores
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

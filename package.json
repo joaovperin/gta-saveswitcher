@@ -1,0 +1,15 @@
+{
+  "name": "gta6-saveswitcher",
+  "version": "1.0.0",
+  "description": "Gerenciador de perfis e saves para GTA VI com suporte a Junction NTFS, backups automáticos e validação de integridade.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "start:dev": "node src/server.js --no-open --no-autoshutdown",
+    "test": "node --test tests/switcher.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}

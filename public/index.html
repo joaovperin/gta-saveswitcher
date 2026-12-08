@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GTA VI SaveSwitcher</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23ff2e93'/%3E%3Cstop offset='55%25' stop-color='%23ff9f1c'/%3E%3Cstop offset='100%25' stop-color='%2300e5ff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230d0b1a'/%3E%3Crect x='3' y='3' width='58' height='58' rx='13' fill='none' stroke='url(%23g)' stroke-width='3'/%3E%3Ctext x='32' y='41' text-anchor='middle' font-family='Segoe UI,Arial,sans-serif' font-weight='900' font-size='26' fill='url(%23g)'%3EVI%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- SIDEBAR -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">VI</div>
+        <div class="brand-text">
+          <h1>SaveSwitcher</h1>
+          <span>GTA VI Edition</span>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="profiles">
+          <span class="nav-icon">🎮</span>
+          <span>Perfis &amp; Jogar</span>
+          <span class="nav-pill" id="navProfileCount">0</span>
+        </button>
+        <button class="nav-item" data-tab="backups">
+          <span class="nav-icon">🛡️</span>
+          <span>Backups</span>
+          <span class="nav-pill" id="navBackupCount">0</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-icon">⚙️</span>
+          <span>Configurações</span>
+          <span class="nav-dot hidden" id="navSettingsAlert" title="Configuração pendente"></span>
+        </button>
+        <button class="nav-item" data-tab="logs">
+          <span class="nav-icon">📋</span>
+          <span>Logs &amp; Diagnóstico</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mode-badge" id="sidebarModeBadge">
+          <span class="mode-badge-label">Modo de troca</span>
+          <strong id="sidebarModeValue">🔗 Junction NTFS</strong>
+        </div>
+        <button class="btn btn-ghost btn-sm btn-block" id="btnOpenAppData" title="Abrir pasta no AppData">
+          📂 Abrir pasta no AppData
+        </button>
+      </div>
+    </aside>
+
+    <!-- MAIN CONTENT -->
+    <main class="main-content">
+      <!-- TAB: PERFIS & JOGAR -->
+      <section class="tab-panel active" id="tab-profiles">
+        <header class="page-header">
+          <div>
+            <h2>Perfis de Save</h2>
+            <p class="subtitle">Selecione um perfil para ativar o save e iniciar o GTA VI com segurança.</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-secondary" id="btnSyncSession" title="Verificar timestamps e sincronizar progresso da última sessão">
+              ↻ Verificar Sessão
+            </button>
+            <button class="btn btn-primary" id="btnNewProfile">
+              ＋ Novo Perfil
+            </button>
+          </div>
+        </header>
+
+        <!-- Aviso de configuração inicial -->
+        <div class="banner banner-warning hidden" id="setupBanner">
+          <div class="banner-body">
+            <strong>Configuração inicial pendente</strong>
+            <p id="setupBannerText">Configure a pasta de saves do jogo e a pasta do launcher para começar.</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="btnGoToSettings">Ir para Configurações</button>
+        </div>
+
+        <!-- Aviso de alterações não sincronizadas / pasta real -->
+        <div class="banner banner-info hidden" id="gameStatusBanner">
+          <div class="banner-body">
+            <strong id="gameStatusBannerTitle">Atenção na pasta do jogo</strong>
+            <p id="gameStatusBannerText"></p>
+          </div>
+          <button class="btn btn-secondary btn-sm hidden" id="btnBannerSync">Sincronizar Agora</button>
+        </div>
+
+        <!-- Barra de status da pasta do jogo -->
+        <div class="status-strip" id="statusStrip">
+          <div class="status-cell">
+            <span class="status-label">Pasta do Save do Jogo</span>
+            <strong class="status-value" id="statusGameType">Não configurada</strong>
+          </div>
+          <div class="status-cell">
+            <span class="status-label">Perfil Ativo no Jogo</span>
+            <strong class="status-value" id="statusActiveProfile">Nenhum</strong>
+          </div>
+          <div class="status-cell">
+            <span class="status-label">Launcher</span>
+            <strong class="status-value" id="statusLauncher">Não configurado</strong>
+          </div>
+          <div class="status-cell">
+            <span class="status-label">Último Backup</span>
+            <strong class="status-value" id="statusLastBackup">Nenhum ainda</strong>
+          </div>
+        </div>
+
+        <!-- Card Hero do Perfil Selecionado -->
+        <div class="hero-card" id="selectedHero">
+          <div class="hero-empty" id="heroEmpty">
+            <div class="hero-empty-icon">🌴</div>
+            <h3>Nenhum perfil selecionado</h3>
+            <p>Crie seu primeiro perfil de save para copiá-lo ao AppData e começar a alternar com segurança.</p>
+            <button class="btn btn-primary" id="btnHeroCreateProfile">＋ Criar Primeiro Perfil</button>
+          </div>
+
+          <div class="hero-content hidden" id="heroContent">
+            <div class="hero-left">
+              <div class="hero-color-bar" id="heroColorBar"></div>
+              <div class="hero-info">
+                <div class="hero-badges" id="heroBadges"></div>
+                <h3 id="heroName">Nome do Perfil</h3>
+                <p id="heroDescription" class="hero-desc"></p>
+                <div class="hero-meta">
+                  <span id="heroFiles">0 arquivos</span>
+                  <span>•</span>
+                  <span id="heroSize">0 B</span>
+                  <span>•</span>
+                  <span id="heroLastModified">Sem arquivos</span>
+                  <span>•</span>
+                  <span id="heroLastUsed">Nunca jogado</span>
+                </div>
+              </div>
+            </div>
+            <div class="hero-actions">
+              <button class="btn btn-play" id="btnPlaySelected">
+                <span class="play-triangle">▶</span>
+                <span>JOGAR</span>
+              </button>
+              <div class="hero-subactions">
+                <button class="btn btn-secondary btn-sm" id="btnSwitchOnly" title="Ativa este perfil na pasta do jogo sem abrir o launcher">
+                  ⇄ Aplicar Save
+                </button>
+                <button class="btn btn-ghost btn-sm" id="btnQuickBackup" title="Cria um backup manual deste perfil agora">
+                  🛡️ Backup
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Lista de Perfis -->
+        <div class="section-head">
+          <h3>Todos os Perfis</h3>
+          <span class="muted" id="profilesHint">Clique em um perfil para selecioná-lo</span>
+        </div>
+        <div class="profiles-grid" id="profilesGrid"></div>
+      </section>
+
+      <!-- TAB: BACKUPS -->
+      <section class="tab-panel" id="tab-backups">
+        <header class="page-header">
+          <div>
+            <h2>Central de Backups</h2>
+            <p class="subtitle">Backups automáticos antes de cada troca e snapshots manuais salvos no AppData.</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-ghost" id="btnOpenBackupsFolder">📂 Abrir Pasta</button>
+            <button class="btn btn-secondary" id="btnBackupGameDir">🛡️ Backup da Pasta do Jogo</button>
+            <button class="btn btn-primary" id="btnBackupSelectedProfile">＋ Backup do Perfil Selecionado</button>
+          </div>
+        </header>
+
+        <div class="status-strip">
+          <div class="status-cell">
+            <span class="status-label">Total de Backups</span>
+            <strong class="status-value" id="backupTotalCount">0</strong>
+          </div>
+          <div class="status-cell">
+            <span class="status-label">Espaço Ocupado</span>
+            <strong class="status-value" id="backupTotalSize">0 B</strong>
+          </div>
+          <div class="status-cell">
+            <span class="status-label">Retenção Automática</span>
+            <strong class="status-value" id="backupRetentionLabel">Últimos 25 automáticos</strong>
+          </div>
+        </div>
+
+        <div class="backups-list" id="backupsList"></div>
+      </section>
+
+      <!-- TAB: CONFIGURAÇÕES -->
+      <section class="tab-panel" id="tab-settings">
+        <header class="page-header">
+          <div>
+            <h2>Configurações</h2>
+            <p class="subtitle">Configure as pastas do GTA VI, o launcher e o modo de troca de saves.</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-primary" id="btnSaveSettings">💾 Salvar Configurações</button>
+          </div>
+        </header>
+
+        <form id="settingsForm" class="settings-grid">
+          <!-- Pasta do Save do Jogo -->
+          <div class="card">
+            <div class="card-header">
+              <h3>📁 Pasta do Save do Jogo</h3>
+              <span class="badge" id="cfgGameSaveBadge">Pendente</span>
+            </div>
+            <p class="card-desc">
+              Aponte a pasta onde o GTA VI lê e grava os arquivos de save no seu PC.
+            </p>
+            <div class="input-row">
+              <input type="text" id="cfgGameSaveDir" placeholder="Ex: C:\Users\SeuUsuario\Documents\Rockstar Games\GTA VI\Profiles\12345" />
+              <button type="button" class="btn btn-secondary" id="btnPickGameSaveDir">Procurar Pasta</button>
+            </div>
+            <div class="field-hint" id="cfgGameSaveHint"></div>
+          </div>
+
+          <!-- Pasta do Launcher -->
+          <div class="card">
+            <div class="card-header">
+              <h3>🚀 Pasta e Executável do Launcher</h3>
+              <span class="badge" id="cfgLauncherBadge">Pendente</span>
+            </div>
+            <p class="card-desc">
+              Aponte a pasta do launcher (detectamos os .cmd / .exe automaticamente) ou escolha diretamente o arquivo.
+            </p>
+            <label class="field-label">Pasta do Launcher</label>
+            <div class="input-row">
+              <input type="text" id="cfgLauncherDir" placeholder="Ex: C:\Users\SeuUsuario\Downloads\GTA VI\larp" />
+              <button type="button" class="btn btn-secondary" id="btnPickLauncherDir">Procurar Pasta</button>
+            </div>
+
+            <label class="field-label mt-12">Executável ou script (.cmd / .exe) a abrir ao clicar em Play</label>
+            <div class="input-row">
+              <select id="cfgLauncherExeSelect" class="hidden"></select>
+              <input type="text" id="cfgLauncherExe" placeholder="Ex: series-x.cmd ou Launcher.exe" />
+              <button type="button" class="btn btn-secondary" id="btnPickLauncherFile">Escolher arquivo</button>
+            </div>
+
+            <label class="field-label mt-12">Argumentos extras (opcional)</label>
+            <input type="text" id="cfgLauncherArgs" placeholder="Ex: -Intro ou deixe em branco" />
+          </div>
+
+          <!-- Modo de Troca -->
+          <div class="card card-full">
+            <div class="card-header">
+              <h3>⚡ Modo de Troca de Save</h3>
+            </div>
+            <p class="card-desc">
+              Escolha como o SaveSwitcher conecta o perfil do AppData à pasta de saves do jogo.
+            </p>
+            <div class="mode-cards">
+              <label class="mode-option">
+                <input type="radio" name="switchMode" value="junction" checked />
+                <div class="mode-option-body">
+                  <div class="mode-option-top">
+                    <strong>🔗 Link Simbólico / Junction NTFS</strong>
+                    <span class="badge badge-success">Recomendado</span>
+                  </div>
+                  <p>
+                    Transforma a pasta de saves do jogo em um <strong>Junction NTFS</strong> apontando direto para o perfil ativo no AppData.
+                    Não precisa de Administrador, troca instantaneamente sem copiar gigabytes, e elimina o risco de salvar progresso no perfil errado!
+                  </p>
+                </div>
+              </label>
+
+              <label class="mode-option">
+                <input type="radio" name="switchMode" value="copy" />
+                <div class="mode-option-body">
+                  <div class="mode-option-top">
+                    <strong>📦 Cópia Segura com Validação de Timestamp</strong>
+                    <span class="badge badge-neutral">Alternativo</span>
+                  </div>
+                  <p>
+                    Copia fisicamente os arquivos entre o AppData e a pasta do jogo usando pasta staging + rollback automático.
+                    Ao detectar mudanças de timestamp na pasta do jogo, sempre abre uma janela de confirmação antes de gravar de volta no último perfil utilizado.
+                    Ideal se o disco for FAT32/exFAT ou se o jogo rejeitar links simbólicos.
+                  </p>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <!-- Backups & Dados -->
+          <div class="card card-full">
+            <div class="card-header">
+              <h3>🛡️ Segurança e Backups Automáticos</h3>
+            </div>
+            <div class="settings-inline">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfgAutoBackup" checked />
+                <span>Criar backup automático antes de cada troca / Play</span>
+              </label>
+              <div class="retention-box">
+                <label for="cfgMaxBackups">Manter últimos backups automáticos:</label>
+                <input type="number" id="cfgMaxBackups" min="3" max="200" value="25" />
+                <span class="muted">(backups manuais nunca são apagados)</span>
+              </div>
+            </div>
+            <div class="appdata-info">
+              <span>Local dos dados no AppData:</span>
+              <code id="cfgDataDir">...</code>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnSettingsOpenAppData">📂 Abrir</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- TAB: LOGS -->
+      <section class="tab-panel" id="tab-logs">
+        <header class="page-header">
+          <div>
+            <h2>Logs &amp; Diagnóstico</h2>
+            <p class="subtitle">Histórico completo de operações, trocas de perfil, backups e eventuais erros.</p>
+          </div>
+          <div class="header-actions">
+            <select id="logFilter">
+              <option value="ALL">Todos os níveis</option>
+              <option value="ERROR">Apenas Erros</option>
+              <option value="WARN">Avisos</option>
+              <option value="INFO">Informações</option>
+            </select>
+            <button class="btn btn-secondary" id="btnRefreshLogs">↻ Atualizar</button>
+            <button class="btn btn-ghost" id="btnClearLogs">🗑️ Limpar</button>
+          </div>
+        </header>
+
+        <div class="logs-container" id="logsContainer"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: CRIAR / EDITAR PERFIL -->
+  <div class="modal-backdrop hidden" id="profileModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="profileModalTitle">Novo Perfil de Save</h3>
+        <button class="modal-close" data-close-modal="profileModal">✕</button>
+      </div>
+      <form id="profileForm" class="modal-body">
+        <input type="hidden" id="pmProfileId" />
+
+        <label class="field-label">Nome do Perfil *</label>
+        <input type="text" id="pmName" maxlength="60" placeholder="Ex: Modo História Principal, 100% Completo, Save com Mods..." required />
+
+        <label class="field-label mt-12">Descrição / Notas (opcional)</label>
+        <input type="text" id="pmDescription" maxlength="140" placeholder="Ex: Antes da missão final, sem cheats" />
+
+        <label class="field-label mt-12">Cor de destaque</label>
+        <div class="color-picker" id="pmColorPicker"></div>
+
+        <!-- Seção de origem (apenas ao criar) -->
+        <div id="pmSourceSection">
+          <label class="field-label mt-16">De onde vem o save deste perfil?</label>
+          <div class="source-options">
+            <label class="source-opt">
+              <input type="radio" name="pmSourceMode" value="import" checked />
+              <div>
+                <strong>📁 Importar de uma pasta de save</strong>
+                <span>Você aponta a pasta onde esse save está e copiamos tudo para o AppData.</span>
+              </div>
+            </label>
+            <label class="source-opt">
+              <input type="radio" name="pmSourceMode" value="current_game" />
+              <div>
+                <strong>🎮 Copiar da pasta atual do jogo</strong>
+                <span>Pega o save que está agora na pasta configurada do GTA VI.</span>
+              </div>
+            </label>
+            <label class="source-opt">
+              <input type="radio" name="pmSourceMode" value="empty" />
+              <div>
+                <strong>✨ Perfil Vazio (Novo Jogo do Zero)</strong>
+                <span>Cria uma pasta limpa no AppData para começar uma nova campanha.</span>
+              </div>
+            </label>
+          </div>
+
+          <div id="pmImportDirGroup" class="mt-12">
+            <label class="field-label">Onde está a pasta desse save? *</label>
+            <div class="input-row">
+              <input type="text" id="pmSourceDir" placeholder="Selecione a pasta contendo os arquivos de save..." />
+              <button type="button" class="btn btn-secondary" id="btnPickProfileSource">Procurar Pasta</button>
+            </div>
+            <div class="preview-box hidden" id="pmSourcePreview"></div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="profileModal">Cancelar</button>
+          <button type="submit" class="btn btn-primary" id="pmSubmitBtn">Criar Perfil e Copiar pro AppData</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRMAÇÃO SEGURA (JUNCTION / TIMESTAMP / SYNC) -->
+  <div class="modal-backdrop hidden" id="confirmModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="cmTitle">Confirmação Necessária</h3>
+        <button class="modal-close" data-close-modal="confirmModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="cmDescription" class="cm-desc"></p>
+        <div class="cm-details hidden" id="cmDetails"></div>
+        <div class="cm-options" id="cmOptions"></div>
+        <div class="mt-12 hidden" id="cmNewProfileNameWrap">
+          <label class="field-label">Nome para o novo perfil preservado:</label>
+          <input type="text" id="cmNewProfileName" placeholder="Ex: Save Preservado do Jogo" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Cancelar (Não mexer em nada)</button>
+        <button type="button" class="btn btn-primary" id="cmConfirmBtn">Confirmar e Prosseguir</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: RESTAURAR BACKUP -->
+  <div class="modal-backdrop hidden" id="restoreModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Restaurar Backup</h3>
+        <button class="modal-close" data-close-modal="restoreModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="rmSummary" class="cm-desc"></p>
+        <div class="banner banner-info">
+          <div class="banner-body">
+            <strong>Proteção dupla:</strong> um backup de segurança do estado atual será criado automaticamente antes da restauração.
+          </div>
+        </div>
+        <div class="cm-options mt-12" id="rmOptions"></div>
+        <div class="mt-12 hidden" id="rmNewNameWrap">
+          <label class="field-label">Nome do novo perfil:</label>
+          <input type="text" id="rmNewProfileName" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="restoreModal">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="rmConfirmBtn">Restaurar Backup</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ERRO DETALHADO -->
+  <div class="modal-backdrop hidden" id="errorModal">
+    <div class="modal modal-error">
+      <div class="modal-header error-header">
+        <div class="error-title-wrap">
+          <span class="error-icon">⚠️</span>
+          <div>
+            <h3 id="emTitle">Erro</h3>
+            <span class="error-code" id="emCode">ERR_UNKNOWN</span>
+          </div>
+        </div>
+        <button class="modal-close" data-close-modal="errorModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="error-section">
+          <label>O que aconteceu:</label>
+          <p id="emMessage"></p>
+        </div>
+
+        <div class="error-rollback hidden" id="emRollback"></div>
+
+        <div class="error-suggestion" id="emSuggestionWrap">
+          <label>💡 Como resolver:</label>
+          <p id="emSuggestion"></p>
+        </div>
+
+        <details class="error-tech">
+          <summary>Detalhes técnicos para diagnóstico</summary>
+          <pre id="emTechDetails"></pre>
+        </details>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="emCopyBtn">📋 Copiar Detalhes</button>
+        <button type="button" class="btn btn-primary" data-close-modal="errorModal">Entendi</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOASTS -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <!-- LOADING OVERLAY -->
+  <div class="loading-overlay hidden" id="loadingOverlay">
+    <div class="loading-box">
+      <div class="spinner"></div>
+      <p id="loadingText">Processando com segurança...</p>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
