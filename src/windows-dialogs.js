@@ -82,7 +82,7 @@ function pickFileDialog(title = 'Selecione o executável do Launcher', initialDi
       '$owner.Activate()',
       '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
       `$dialog.Title = '${safeTitle}'`,
-      "$dialog.Filter = 'Executáveis (*.exe;*.bat;*.cmd;*.lnk)|*.exe;*.bat;*.cmd;*.lnk|Todos os arquivos (*.*)|*.*'",
+      "$dialog.Filter = 'Executáveis e Scripts (*.exe;*.bat;*.cmd;*.ps1;*.lnk)|*.exe;*.bat;*.cmd;*.ps1;*.lnk|Todos os arquivos (*.*)|*.*'",
       safeInit ? `$dialog.InitialDirectory = '${safeInit}'` : '',
       '$result = $dialog.ShowDialog($owner)',
       '$owner.Close()',
@@ -182,7 +182,7 @@ function findExecutablesInDir(dirPath) {
     return [];
   }
   const results = [];
-  const exts = new Set(['.exe', '.bat', '.cmd', '.lnk']);
+  const exts = new Set(['.exe', '.bat', '.cmd', '.ps1', '.lnk']);
 
   function scan(current, depth) {
     let entries = [];
@@ -211,7 +211,7 @@ function findExecutablesInDir(dirPath) {
   const priorityScore = (item) => {
     const lower = item.name.toLowerCase();
     let score = 0;
-    if (lower === 'series-x.cmd' || lower === 'series-s.cmd' || lower === 'play.cmd') score += 65;
+    if (lower === 'series-x.cmd' || lower === 'series-s.cmd' || lower === 'play.cmd' || lower === 'launch.ps1') score += 65;
     if (lower.includes('launcher')) score += 50;
     if (lower.includes('gta')) score += 40;
     if (lower.includes('rockstar')) score += 35;
@@ -251,6 +251,19 @@ function launchExecutable(launcherExePath, launcherDir, argsString = '') {
       const quotedExe = `"${path.resolve(launcherExePath).replace(/"/g, '')}"`;
       const extraArgs = argsString && argsString.trim() ? ` ${argsString.trim()}` : '';
       const cmdLine = `start "" /D ${quotedCwd} cmd.exe /c "${quotedExe}${extraArgs}"`;
+
+      child = spawn('cmd.exe', ['/c', cmdLine], {
+        cwd,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        windowsVerbatimArguments: true
+      });
+    } else if (ext === '.ps1') {
+      const quotedCwd = `"${cwd.replace(/"/g, '')}"`;
+      const quotedExe = `"${path.resolve(launcherExePath).replace(/"/g, '')}"`;
+      const extraArgs = argsString && argsString.trim() ? ` ${argsString.trim()}` : '';
+      const cmdLine = `start "" /D ${quotedCwd} powershell.exe -NoProfile -ExecutionPolicy Bypass -File ${quotedExe}${extraArgs}`;
 
       child = spawn('cmd.exe', ['/c', cmdLine], {
         cwd,

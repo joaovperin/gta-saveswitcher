@@ -30,7 +30,7 @@ pub fn pick_folder(title: &str, initial_dir: &str) -> Option<String> {
 pub fn pick_executable_file(title: &str, initial_dir: &str) -> Option<String> {
     let mut dialog = rfd::FileDialog::new()
         .set_title(title)
-        .add_filter("Executáveis e Scripts", &["exe", "cmd", "bat", "lnk"])
+        .add_filter("Executáveis e Scripts", &["exe", "cmd", "bat", "ps1", "lnk"])
         .add_filter("Todos os arquivos", &["*"]);
     if !initial_dir.trim().is_empty() && Path::new(initial_dir).exists() {
         dialog = dialog.set_directory(initial_dir);
@@ -124,7 +124,7 @@ pub fn find_executables_in_dir(dir_path: &str) -> Vec<DetectedExecutable> {
                     .extension()
                     .map(|e| e.to_string_lossy().to_lowercase())
                     .unwrap_or_default();
-                if matches!(ext.as_str(), "exe" | "cmd" | "bat" | "lnk") {
+                if matches!(ext.as_str(), "exe" | "cmd" | "bat" | "ps1" | "lnk") {
                     let name = entry.file_name().to_string_lossy().to_string();
                     let rel = full
                         .strip_prefix(root)
@@ -148,7 +148,7 @@ pub fn find_executables_in_dir(dir_path: &str) -> Vec<DetectedExecutable> {
     let score = |item: &DetectedExecutable| -> i32 {
         let lower = item.name.to_lowercase();
         let mut s = 0;
-        if lower == "series-x.cmd" || lower == "series-s.cmd" || lower == "play.cmd" {
+        if lower == "series-x.cmd" || lower == "series-s.cmd" || lower == "play.cmd" || lower == "launch.ps1" {
             s += 65;
         }
         if lower.contains("launcher") {
@@ -219,6 +219,23 @@ pub fn launch_executable(
             format!(" {}", args_str.trim())
         };
         let raw_args = format!("/c start \"\" /D {} cmd.exe /c \"{}{}\"", q_cwd, q_exe, extra);
+        Command::new("cmd.exe")
+            .raw_arg(&raw_args)
+            .current_dir(&cwd)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    } else if ext == "ps1" {
+        let q_cwd = format!("\"{}\"", cwd.to_string_lossy().replace('"', ""));
+        let q_exe = format!("\"{}\"", exe_path.to_string_lossy().replace('"', ""));
+        let extra = if args_str.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" {}", args_str.trim())
+        };
+        let raw_args = format!(
+            "/c start \"\" /D {} powershell.exe -NoProfile -ExecutionPolicy Bypass -File {}{}",
+            q_cwd, q_exe, extra
+        );
         Command::new("cmd.exe")
             .raw_arg(&raw_args)
             .current_dir(&cwd)

@@ -470,3 +470,37 @@ test('Gerencia múltiplos launchers/builds, alterna pastas de save e inicia o ex
   }
 });
 
+test('Executa script .ps1 em caminho com espaços passando parâmetros corretamente', async () => {
+  const sb = makeTempSandbox();
+  try {
+    const spacedRoot = path.join(sb.root, 'GTA 6 GTA VI', 'GimzzyLarpV4.04');
+    const binDir = path.join(spacedRoot, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const markerOut = path.join(spacedRoot, 'ps1-args.txt');
+    const ps1Path = path.join(binDir, 'launch.ps1');
+
+    fs.writeFileSync(
+      ps1Path,
+      `param([switch]$SeriesS, [string]$Resolution)\r\nSet-Content -LiteralPath '${markerOut}' -Value "SeriesS=$SeriesS;Resolution=$Resolution;CWD=$PWD"\r\n`,
+      'utf8'
+    );
+
+    const detected = findExecutablesInDir(spacedRoot);
+    assert.ok(detected.some((e) => e.relPath === path.join('bin', 'launch.ps1')));
+
+    launchExecutable(ps1Path, spacedRoot, '-Resolution 2560x1440');
+
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(markerOut) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.equal(fs.existsSync(markerOut), true, 'launch.ps1 deveria ter executado com parâmetros');
+    const out = fs.readFileSync(markerOut, 'utf8').trim();
+    assert.match(out, /SeriesS=False/);
+    assert.match(out, /Resolution=2560x1440/);
+    assert.ok(out.toLowerCase().includes(spacedRoot.toLowerCase()));
+  } finally {
+    sb.cleanup();
+  }
+});
+
