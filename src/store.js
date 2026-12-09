@@ -19,7 +19,8 @@ const DEFAULT_CONFIG = {
   selectedProfileId: null,
   activeSession: null, // { profileId, profileName, appliedAt, mode, fingerprint }
   launchers: [],
-  selectedLauncherId: null
+  selectedLauncherId: null,
+  disableAds: false
 };
 
 class AppStore {

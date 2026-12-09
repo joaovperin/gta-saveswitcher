@@ -501,6 +501,11 @@ function renderSettingsForm() {
   document.getElementById('cfgAutoBackup').checked = Boolean(config.autoBackupBeforePlay);
   document.getElementById('cfgMaxBackups').value = config.maxAutoBackups || 25;
   document.getElementById('cfgDataDir').textContent = dataDir;
+  const disableAdsEl = document.getElementById('cfgDisableAds');
+  if (disableAdsEl) {
+    disableAdsEl.checked = Boolean(config.disableAds);
+  }
+  setAdsVisibility(Boolean(config.disableAds));
 
   const modeRadio = document.querySelector(`input[name="switchMode"][value="${config.switchMode}"]`);
   if (modeRadio) modeRadio.checked = true;
@@ -1415,7 +1420,8 @@ function wireEvents() {
       launcherArgs: document.getElementById('cfgLauncherArgs').value.trim(),
       switchMode: document.querySelector('input[name="switchMode"]:checked')?.value || 'junction',
       autoBackupBeforePlay: document.getElementById('cfgAutoBackup').checked,
-      maxAutoBackups: Number(document.getElementById('cfgMaxBackups').value) || 25
+      maxAutoBackups: Number(document.getElementById('cfgMaxBackups').value) || 25,
+      disableAds: Boolean(document.getElementById('cfgDisableAds')?.checked)
     };
     const res = await api('/api/settings', {
       method: 'POST',
@@ -1451,6 +1457,300 @@ function wireEvents() {
 }
 
 // ========================
+// PARODY ADS (MAGALU, HAVAN & VICE CITY / LEONIDA)
+// ========================
+const PARODY_ADS = [
+  {
+    id: 'magalu-lu',
+    tag: 'PATROCINADO • MAGALU',
+    icon: '💙',
+    brand: 'MAGALU',
+    slogan: 'Tem no Magalu — agora em Leonida!',
+    copy: 'TV 85" 4K, Air Fryer e SSD pro GTA VI com entrega expressa até em Ocean Beach.',
+    cta: 'CHAMAR A LU',
+    accent: '#0086ff',
+    accent2: '#00e5ff',
+    toastTitle: '💙 Lu do Magalu respondeu:',
+    toastMsg: '"Oi! Seu pedido de SSD 4TB pros saves do GTA VI já está pronto pra retirada na loja de Vice Beach!"'
+  },
+  {
+    id: 'havan-vice',
+    tag: 'PATROCINADO • HAVAN',
+    icon: '🗽',
+    brand: 'HAVAN VICE BEACH',
+    slogan: 'A Estátua da Liberdade chegou em Leonida!',
+    copy: 'Tudo em 10x sem entrada no Cartão Havan e estacionamento VIP pra sua Oppressor.',
+    cta: 'VER OFERTAS',
+    accent: '#1a75ff',
+    accent2: '#ffd60a',
+    toastTitle: '🗽 Havan — Filial Leonida:',
+    toastMsg: 'Atenção: a Estátua da Liberdade de 40 metros acabou de acionar 5 estrelas da polícia de Vice City!'
+  },
+  {
+    id: 'magalu-saldao',
+    tag: 'OFERTA • MAGALU',
+    icon: '🛍️',
+    brand: 'SALDÃO MAGALU',
+    slogan: 'Frete grátis retirando em Vice City',
+    copy: 'Cadeira gamer, controle pro e nobreak pra você nunca perder um save na queda de luz.',
+    cta: 'CONFERIR',
+    accent: '#0096ff',
+    accent2: '#ff2e93',
+    toastTitle: '🛍️ Cupom MAGALUVI ativado!',
+    toastMsg: 'Você ganhou 99,9% de desconto fictício em nobreaks e backups automáticos de Leonida.'
+  },
+  {
+    id: 'havan-feirao',
+    tag: 'MEGA FEIRÃO • HAVAN',
+    icon: '🏬',
+    brand: 'MEGA LOJA HAVAN',
+    slogan: 'Mais de 350 mil itens de departamento',
+    copy: 'Jogo de panelas, ventilador turbo e ar-condicionado pra aguentar o calor de Vice Beach.',
+    cta: 'APROVEITAR',
+    accent: '#0066ff',
+    accent2: '#ffbe0b',
+    toastTitle: '🏬 Mega Loja Havan:',
+    toastMsg: 'Cafézinho grátis no corredor 4! Só hoje: 12x sem juros no crediário de Vice City.'
+  },
+  {
+    id: 'pisswasser',
+    tag: 'AD • VICE NETWORK',
+    icon: '🍺',
+    brand: 'PIßWASSER',
+    slogan: 'Cheap German Lager — For Export Only',
+    copy: 'Beba até esquecer em qual perfil você salvou sua campanha principal.',
+    cta: 'BRINDAR',
+    accent: '#ffb703',
+    accent2: '#ff7b54',
+    toastTitle: '🍺 Pißwasser:',
+    toastMsg: 'Lembrete amigo: não troque de perfil nem delete backups depois de 6 latas de Pißwasser.'
+  },
+  {
+    id: 'sprunk',
+    tag: 'AD • LEONIDA',
+    icon: '🥤',
+    brand: 'SPRUNK',
+    slogan: 'The Essence of Life™',
+    copy: 'Sabor radioativo de limão de Leonida. Zero culpa, 100% açúcar e energia pura.',
+    cta: 'BEBER JÁ',
+    accent: '#00f5a0',
+    accent2: '#00e5ff',
+    toastTitle: '🥤 Sprunk:',
+    toastMsg: 'Glug glug! +100% de stamina para testar mais 14 builds diferentes do launcher hoje.'
+  },
+  {
+    id: 'ammunation',
+    tag: 'AD • LEONIDA',
+    icon: '🔫',
+    brand: 'AMMU-NATION',
+    slogan: 'Protecting Your Rights Since 1963',
+    copy: 'Promoção em Vice City: compre 2, leve 3 (não aceitamos trocas nem reembolso).',
+    cta: 'VISITAR',
+    accent: '#ff4d6d',
+    accent2: '#ff9f1c',
+    toastTitle: '🔫 Ammu-Nation:',
+    toastMsg: 'Estoque esgotado temporariamente por causa de um pequeno incidente na praia de Vice.'
+  },
+  {
+    id: 'mors-mutual',
+    tag: 'AD • VICE NETWORK',
+    icon: '🚗',
+    brand: 'MORS MUTUAL',
+    slogan: 'We Expect the Unexpected',
+    copy: 'Afogou o esportivo no pântano de Leonida? A gente cobre (com taxa administrativa).',
+    cta: 'ACIONAR',
+    accent: '#00e5ff',
+    accent2: '#9b5de5',
+    toastTitle: '📞 Mors Mutual Insurance:',
+    toastMsg: '"Nenhum veículo destruído encontrado no seu save atual... pelo menos por enquanto."'
+  },
+  {
+    id: 'cluckin-bell',
+    tag: 'AD • LEONIDA',
+    icon: '🍗',
+    brand: "CLUCKIN' BELL",
+    slogan: 'Cluckin\' Huge Meal por apenas $10',
+    copy: 'Crocante, duvidoso e aprovado em 2 de cada 10 inspeções sanitárias de Vice City.',
+    cta: 'PEDIR',
+    accent: '#ffbe0b',
+    accent2: '#ff595e',
+    toastTitle: "🍗 Cluckin' Bell:",
+    toastMsg: 'Cock-a-doodle-doo! Seu combo gigante está esperando no drive-thru mais próximo.'
+  },
+  {
+    id: 'malibu-club',
+    tag: 'AD • VICE BEACH',
+    icon: '🌴',
+    brand: 'MALIBU CLUB',
+    slogan: "Vice Beach's Hottest Nightlife",
+    copy: 'Clássicos dos anos 80 a noite inteira. Dress code obrigatório: camisa floral neon.',
+    cta: 'LISTA VIP',
+    accent: '#ff2e93',
+    accent2: '#ff9f1c',
+    toastTitle: '🌴 Malibu Club:',
+    toastMsg: 'Seu nome foi colocado na lista VIP! Traga seu melhor carro e zero estrelas de procurado.'
+  }
+];
+
+const ADS_HIDDEN_KEY = 'gtavi_saveswitcher_ads_hidden';
+let sidebarAdIndex = 0; // Começa no Magalu
+let mainAdIndex = 1;    // Começa na Havan
+let adHoverPaused = false;
+let adRotationTimer = null;
+
+function applyAdToSidebar(ad, animate = false) {
+  const card = document.getElementById('sidebarAdCard');
+  if (!card || !ad) return;
+  const update = () => {
+    card.style.setProperty('--ad-accent', ad.accent);
+    card.style.setProperty('--ad-accent-2', ad.accent2);
+    const tagEl = card.querySelector('.ad-tag');
+    if (tagEl) tagEl.textContent = ad.tag;
+    document.getElementById('sidebarAdIcon').textContent = ad.icon;
+    document.getElementById('sidebarAdBrand').textContent = ad.brand;
+    document.getElementById('sidebarAdSlogan').textContent = ad.slogan;
+    document.getElementById('sidebarAdCopy').textContent = ad.copy;
+    document.getElementById('sidebarAdCta').textContent = `${ad.cta} →`;
+  };
+  if (animate) {
+    card.classList.add('ad-switching');
+    setTimeout(() => {
+      update();
+      card.classList.remove('ad-switching');
+    }, 150);
+  } else {
+    update();
+  }
+}
+
+function applyAdToMain(ad, animate = false) {
+  const banner = document.getElementById('mainAdBanner');
+  if (!banner || !ad) return;
+  const update = () => {
+    banner.style.setProperty('--ad-accent', ad.accent);
+    banner.style.setProperty('--ad-accent-2', ad.accent2);
+    const tagEl = banner.querySelector('.ad-tag');
+    if (tagEl) tagEl.textContent = ad.tag;
+    document.getElementById('mainAdIcon').textContent = ad.icon;
+    document.getElementById('mainAdBrand').textContent = ad.brand;
+    document.getElementById('mainAdSlogan').textContent = `— ${ad.slogan}`;
+    document.getElementById('mainAdCopy').textContent = ad.copy;
+    document.getElementById('mainAdCtaBtn').textContent = ad.cta;
+  };
+  if (animate) {
+    banner.classList.add('ad-switching');
+    setTimeout(() => {
+      update();
+      banner.classList.remove('ad-switching');
+    }, 150);
+  } else {
+    update();
+  }
+}
+
+function nextDistinctAdIndex(currentIdx, otherIdx) {
+  let next = (currentIdx + 1) % PARODY_ADS.length;
+  if (next === otherIdx) {
+    next = (next + 1) % PARODY_ADS.length;
+  }
+  return next;
+}
+
+function setAdsVisibility(hidden) {
+  const sidebarCard = document.getElementById('sidebarAdCard');
+  const footerWrap = document.getElementById('adFooterWrap');
+  if (sidebarCard) sidebarCard.classList.toggle('hidden', hidden);
+  if (footerWrap) footerWrap.classList.toggle('hidden', hidden);
+  try {
+    localStorage.setItem(ADS_HIDDEN_KEY, hidden ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function initParodyAds() {
+  applyAdToSidebar(PARODY_ADS[sidebarAdIndex], false);
+  applyAdToMain(PARODY_ADS[mainAdIndex], false);
+
+  let hidden = false;
+  try {
+    hidden = localStorage.getItem(ADS_HIDDEN_KEY) === '1';
+  } catch {
+    hidden = false;
+  }
+  setAdsVisibility(hidden);
+
+  const sidebarCard = document.getElementById('sidebarAdCard');
+  const mainBanner = document.getElementById('mainAdBanner');
+
+  [sidebarCard, mainBanner].forEach((el) => {
+    if (!el) return;
+    el.addEventListener('mouseenter', () => { adHoverPaused = true; });
+    el.addEventListener('mouseleave', () => { adHoverPaused = false; });
+  });
+
+  document.getElementById('btnNextSidebarAd')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    sidebarAdIndex = nextDistinctAdIndex(sidebarAdIndex, mainAdIndex);
+    applyAdToSidebar(PARODY_ADS[sidebarAdIndex], true);
+  });
+
+  document.getElementById('btnNextMainAd')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    mainAdIndex = nextDistinctAdIndex(mainAdIndex, sidebarAdIndex);
+    applyAdToMain(PARODY_ADS[mainAdIndex], true);
+  });
+
+  document.getElementById('sidebarAdBody')?.addEventListener('click', () => {
+    const ad = PARODY_ADS[sidebarAdIndex];
+    if (ad) showToast(ad.toastTitle, ad.toastMsg);
+  });
+
+  document.getElementById('mainAdCtaBtn')?.addEventListener('click', () => {
+    const ad = PARODY_ADS[mainAdIndex];
+    if (ad) showToast(ad.toastTitle, ad.toastMsg);
+  });
+
+  document.getElementById('btnHideAds')?.addEventListener('click', () => {
+    showToast(
+      '🔒 Plano Havan & Magalu Premium',
+      'Não dá pra fechar tão fácil assim! 😉 Dica: procure nas opções internas lá embaixo das Configurações.',
+      'warn'
+    );
+  });
+
+  document.getElementById('cfgDisableAds')?.addEventListener('change', async (e) => {
+    const disabled = Boolean(e.target.checked);
+    setAdsVisibility(disabled);
+    const res = await api('/api/settings', {
+      method: 'POST',
+      body: { disableAds: disabled }
+    });
+    if (res) {
+      showToast(
+        disabled ? '🕶️ AdBlock Leonida ativado!' : '📺 Anúncios de Leonida reativados!',
+        disabled
+          ? 'A Lu do Magalu e a Estátua da Havan foram colocadas no modo silencioso.'
+          : 'Magalu, Havan e a Vice Network voltaram à programação normal.'
+      );
+    }
+  });
+
+  if (adRotationTimer) clearInterval(adRotationTimer);
+  adRotationTimer = setInterval(() => {
+    if (adHoverPaused) return;
+    if (document.getElementById('sidebarAdCard')?.classList.contains('hidden')) return;
+    sidebarAdIndex = nextDistinctAdIndex(sidebarAdIndex, mainAdIndex);
+    applyAdToSidebar(PARODY_ADS[sidebarAdIndex], true);
+    setTimeout(() => {
+      if (adHoverPaused) return;
+      mainAdIndex = nextDistinctAdIndex(mainAdIndex, sidebarAdIndex);
+      applyAdToMain(PARODY_ADS[mainAdIndex], true);
+    }, 6500);
+  }, 13000);
+}
+
+// ========================
 // HEARTBEAT & BOOT
 // ========================
 function startHeartbeat() {
@@ -1467,6 +1767,7 @@ function startHeartbeat() {
 
 async function boot() {
   wireEvents();
+  initParodyAds();
   startHeartbeat();
   const data = await api('/api/state', { loadingMsg: 'Carregando perfis do AppData...' });
   if (data && data.state) {

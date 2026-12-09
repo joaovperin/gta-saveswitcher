@@ -722,6 +722,10 @@ class SaveSwitcher {
       next.autoBackupBeforePlay = input.autoBackupBeforePlay;
     }
 
+    if (typeof input.disableAds === 'boolean') {
+      next.disableAds = input.disableAds;
+    }
+
     if (input.maxAutoBackups !== undefined) {
       const num = Number(input.maxAutoBackups);
       if (!Number.isFinite(num) || num < 3 || num > 200) {

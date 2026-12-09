@@ -909,6 +909,10 @@ impl SaveSwitcher {
             next.auto_backup_before_play = ab;
         }
 
+        if let Some(da) = input.get("disableAds").and_then(|v| v.as_bool()) {
+            next.disable_ads = da;
+        }
+
         if let Some(mb) = input.get("maxAutoBackups").and_then(|v| v.as_u64()) {
             if !(3..=200).contains(&mb) {
                 return Err(AppError::new(

@@ -73,6 +73,8 @@ pub struct AppConfig {
     pub launchers: Vec<LauncherProfile>,
     #[serde(default)]
     pub selected_launcher_id: Option<String>,
+    #[serde(default)]
+    pub disable_ads: bool,
 }
 
 fn default_version() -> u32 {
@@ -104,6 +106,7 @@ impl Default for AppConfig {
             active_session: None,
             launchers: Vec::new(),
             selected_launcher_id: None,
+            disable_ads: false,
         }
     }
 }

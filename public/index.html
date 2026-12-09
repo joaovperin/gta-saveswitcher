@@ -46,6 +46,27 @@
         </button>
       </nav>
 
+      <!-- ANÚNCIO PARÓDIA LATERAL (LEONIDA / VICE CITY) -->
+      <div class="ad-sidebar-card" id="sidebarAdCard" role="region" aria-label="Anúncio fictício estilo GTA">
+        <div class="ad-meta-row">
+          <span class="ad-tag">AD • LEONIDA</span>
+          <div class="ad-meta-actions">
+            <button type="button" class="ad-mini-btn" id="btnNextSidebarAd" title="Trocar anúncio">↻</button>
+          </div>
+        </div>
+        <div class="ad-sidebar-body" id="sidebarAdBody">
+          <div class="ad-brand-row">
+            <span class="ad-icon" id="sidebarAdIcon">🥤</span>
+            <div class="ad-brand-text">
+              <strong id="sidebarAdBrand">SPRUNK</strong>
+              <span class="ad-slogan" id="sidebarAdSlogan">The Essence of Life™</span>
+            </div>
+          </div>
+          <p class="ad-copy" id="sidebarAdCopy">Sabor radioativo de limão de Leonida.</p>
+          <span class="ad-cta-pill" id="sidebarAdCta">BEBER AGORA →</span>
+        </div>
+      </div>
+
       <div class="sidebar-footer">
         <div class="mode-badge" id="sidebarModeBadge">
           <span class="mode-badge-label">Modo de troca</span>
@@ -351,6 +372,20 @@
               <button type="button" class="btn btn-ghost btn-sm" id="btnSettingsOpenAppData">📂 Abrir</button>
             </div>
           </div>
+
+          <!-- Opção discreta / escondida no rodapé das Configurações -->
+          <details class="secret-settings card-full" id="secretSettings">
+            <summary>v1.0.0 • Opções internas</summary>
+            <div class="secret-settings-body">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfgDisableAds" />
+                <span>🕶️ Ativar AdBlock Leonida (desativar anúncios do Magalu, Havan e Vice City)</span>
+              </label>
+              <p class="secret-settings-hint">
+                Achou a opção secreta! Marque acima para esconder os banners da Lu do Magalu, da Estátua da Havan e da Vice Network.
+              </p>
+            </div>
+          </details>
         </form>
       </section>
 
@@ -375,6 +410,26 @@
 
         <div class="logs-container" id="logsContainer"></div>
       </section>
+
+      <!-- BILLBOARD PARÓDIA DISCRETO NO RODAPÉ -->
+      <div class="ad-footer-wrap" id="adFooterWrap">
+        <div class="ad-billboard" id="mainAdBanner" role="region" aria-label="Outdoor fictício estilo GTA">
+          <div class="ad-billboard-badge" id="mainAdIcon">🍺</div>
+          <div class="ad-billboard-content">
+            <div class="ad-billboard-top">
+              <span class="ad-tag">PATROCINADO • VICE NETWORK</span>
+              <strong class="ad-billboard-brand" id="mainAdBrand">PIßWASSER</strong>
+              <span class="ad-billboard-slogan" id="mainAdSlogan">— Cheap German Lager</span>
+            </div>
+            <p class="ad-billboard-copy" id="mainAdCopy">Beba até esquecer em qual perfil você salvou o jogo.</p>
+          </div>
+          <div class="ad-billboard-actions">
+            <button type="button" class="ad-cta-btn" id="mainAdCtaBtn">CONHECER</button>
+            <button type="button" class="ad-mini-btn" id="btnNextMainAd" title="Próximo anúncio">↻</button>
+            <button type="button" class="ad-mini-btn" id="btnHideAds" title="Fechar anúncio">✕</button>
+          </div>
+        </div>
+      </div>
     </main>
   </div>
 
