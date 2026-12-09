@@ -273,6 +273,42 @@ function createServer(switcher, options = {}) {
         }
       }
 
+      // --- Launchers ---
+      if (method === 'POST' && pathname === '/api/launchers') {
+        const body = await readJsonBody(req);
+        const launcher = switcher.createLauncher(body);
+        return sendJson(res, 201, { ok: true, launcher, state: switcher.getState() });
+      }
+
+      const launcherMatch = pathname.match(/^\/api\/launchers\/([^/]+)$/);
+      if (launcherMatch) {
+        const launcherId = decodeURIComponent(launcherMatch[1]);
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          const launcher = switcher.updateLauncher(launcherId, body);
+          return sendJson(res, 200, { ok: true, launcher, state: switcher.getState() });
+        }
+        if (method === 'DELETE') {
+          const deletedLauncher = switcher.deleteLauncher(launcherId);
+          return sendJson(res, 200, { ok: true, deletedLauncher, state: switcher.getState() });
+        }
+      }
+
+      const launcherActionMatch = pathname.match(/^\/api\/launchers\/([^/]+)\/(select|duplicate)$/);
+      if (launcherActionMatch && method === 'POST') {
+        const launcherId = decodeURIComponent(launcherActionMatch[1]);
+        const action = launcherActionMatch[2];
+        const body = await readJsonBody(req);
+        if (action === 'select') {
+          const launcher = switcher.selectLauncher(launcherId);
+          return sendJson(res, 200, { ok: true, launcher, state: switcher.getState() });
+        }
+        if (action === 'duplicate') {
+          const launcher = switcher.duplicateLauncher(launcherId, body.name);
+          return sendJson(res, 201, { ok: true, launcher, state: switcher.getState() });
+        }
+      }
+
       // --- Session Sync ---
       if (method === 'POST' && pathname === '/api/sync-session') {
         const body = await readJsonBody(req);

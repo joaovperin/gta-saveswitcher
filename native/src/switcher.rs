@@ -30,21 +30,21 @@ impl SaveSwitcher {
         })
     }
 
-    pub fn resolve_launcher_exe(&self, cfg: &AppConfig) -> String {
-        if !cfg.launcher_exe.trim().is_empty() {
-            let p = Path::new(&cfg.launcher_exe);
+    fn resolve_launcher_exe_from_parts(launcher_dir: &str, launcher_exe: &str) -> String {
+        if !launcher_exe.trim().is_empty() {
+            let p = Path::new(launcher_exe);
             if p.is_absolute() {
-                return cfg.launcher_exe.clone();
+                return launcher_exe.to_string();
             }
-            if !cfg.launcher_dir.trim().is_empty() {
-                return Path::new(&cfg.launcher_dir)
-                    .join(&cfg.launcher_exe)
+            if !launcher_dir.trim().is_empty() {
+                return Path::new(launcher_dir)
+                    .join(launcher_exe)
                     .to_string_lossy()
                     .to_string();
             }
         }
-        if !cfg.launcher_dir.trim().is_empty() && Path::new(&cfg.launcher_dir).exists() {
-            let found = find_executables_in_dir(&cfg.launcher_dir);
+        if !launcher_dir.trim().is_empty() && Path::new(launcher_dir).exists() {
+            let found = find_executables_in_dir(launcher_dir);
             if found.len() == 1 {
                 return found[0].full_path.clone();
             }
@@ -52,8 +52,492 @@ impl SaveSwitcher {
         String::new()
     }
 
+    pub fn resolve_launcher_exe(&self, cfg: &AppConfig) -> String {
+        Self::resolve_launcher_exe_from_parts(&cfg.launcher_dir, &cfg.launcher_exe)
+    }
+
+    fn sync_selected_launcher_to_top_level(cfg: &mut AppConfig) {
+        if cfg.launchers.is_empty() {
+            cfg.selected_launcher_id = None;
+            return;
+        }
+        let idx = cfg
+            .selected_launcher_id
+            .as_deref()
+            .and_then(|id| cfg.launchers.iter().position(|l| l.id == id))
+            .unwrap_or(0);
+        let selected = cfg.launchers[idx].clone();
+        cfg.selected_launcher_id = Some(selected.id.clone());
+        cfg.game_save_dir = selected.game_save_dir;
+        cfg.launcher_dir = selected.launcher_dir;
+        cfg.launcher_exe = selected.launcher_exe;
+        cfg.launcher_args = selected.launcher_args;
+        cfg.active_profile_id = selected.active_profile_id;
+        cfg.active_session = selected.active_session;
+    }
+
+    fn sync_top_level_session_to_launchers(cfg: &mut AppConfig) {
+        if cfg.launchers.is_empty() {
+            return;
+        }
+        let norm_game_dir = normalize_win_path(&cfg.game_save_dir);
+        let selected_id = cfg.selected_launcher_id.clone();
+        for l in &mut cfg.launchers {
+            let is_sel = selected_id.as_deref() == Some(l.id.as_str());
+            let same_dir = !norm_game_dir.is_empty() && normalize_win_path(&l.game_save_dir) == norm_game_dir;
+            if is_sel || same_dir {
+                l.active_profile_id = cfg.active_profile_id.clone();
+                l.active_session = cfg.active_session.clone();
+            }
+        }
+    }
+
+    fn validate_launcher_paths(
+        &self,
+        launcher_dir_raw: &str,
+        launcher_exe_raw: &str,
+        game_save_dir_raw: &str,
+        auto_detect_exe: bool,
+    ) -> Result<(String, String, String), AppError> {
+        let mut norm_save_dir = String::new();
+        if !game_save_dir_raw.trim().is_empty() {
+            norm_save_dir = assert_safe_game_save_path(game_save_dir_raw, &self.store.data_dir)?;
+        }
+
+        let mut norm_launcher_dir = String::new();
+        if !launcher_dir_raw.trim().is_empty() {
+            let resolved = resolve_path(launcher_dir_raw);
+            if !resolved.is_dir() {
+                return Err(AppError::new(
+                    "ERR_INVALID_LAUNCHER_DIR",
+                    "Pasta do Launcher inválida",
+                    format!(
+                        "A pasta \"{}\" não existe ou não é um diretório válido.",
+                        resolved.to_string_lossy()
+                    ),
+                )
+                .with_suggestion(
+                    "Use o botão \"Procurar Pasta\" para escolher a pasta onde o launcher está instalado.",
+                ));
+            }
+            norm_launcher_dir = resolved.to_string_lossy().to_string();
+        }
+
+        let mut norm_launcher_exe = String::new();
+        let exe_trimmed = launcher_exe_raw.trim();
+        if !exe_trimmed.is_empty() {
+            let full = if Path::new(exe_trimmed).is_absolute() {
+                PathBuf::from(exe_trimmed)
+            } else if !norm_launcher_dir.is_empty() {
+                Path::new(&norm_launcher_dir).join(exe_trimmed)
+            } else {
+                PathBuf::from(exe_trimmed)
+            };
+            if !full.is_file() {
+                return Err(AppError::new(
+                    "ERR_LAUNCHER_NOT_FOUND",
+                    "Executável do Launcher não encontrado",
+                    format!("O arquivo \"{}\" não foi encontrado.", full.to_string_lossy()),
+                )
+                .with_suggestion(
+                    "Selecione um arquivo .cmd, .bat, .exe ou .lnk válido dentro da pasta do launcher.",
+                ));
+            }
+            if Path::new(exe_trimmed).is_absolute()
+                && !norm_launcher_dir.is_empty()
+                && is_same_or_subpath(&full.to_string_lossy(), &norm_launcher_dir)
+            {
+                norm_launcher_exe = full
+                    .strip_prefix(&norm_launcher_dir)
+                    .unwrap_or(&full)
+                    .to_string_lossy()
+                    .to_string();
+            } else {
+                norm_launcher_exe = exe_trimmed.to_string();
+            }
+            if norm_launcher_dir.is_empty() {
+                if let Some(parent) = full.parent() {
+                    norm_launcher_dir = parent.to_string_lossy().to_string();
+                }
+            }
+        } else if auto_detect_exe && !norm_launcher_dir.is_empty() {
+            let found = find_executables_in_dir(&norm_launcher_dir);
+            if let Some(first) = found.first() {
+                norm_launcher_exe = first.rel_path.clone();
+            }
+        }
+
+        Ok((norm_launcher_dir, norm_launcher_exe, norm_save_dir))
+    }
+
+    pub fn create_launcher(&self, input: &Value) -> Result<LauncherProfile, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.store.get_config();
+
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() || name.len() > 60 {
+            return Err(AppError::new(
+                "ERR_INVALID_LAUNCHER_NAME",
+                "Nome do Launcher inválido",
+                "Informe um nome entre 1 e 60 caracteres para identificar esta build/launcher.",
+            ));
+        }
+
+        if let Some(dup) = cfg
+            .launchers
+            .iter()
+            .find(|l| l.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err(AppError::new(
+                "ERR_DUPLICATE_LAUNCHER",
+                "Já existe um launcher com este nome",
+                format!("Já existe um launcher chamado \"{}\".", dup.name),
+            )
+            .with_suggestion("Escolha outro nome para diferenciar suas builds."));
+        }
+
+        let description = input
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let color = input
+            .get("color")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(PROFILE_COLORS[cfg.launchers.len() % PROFILE_COLORS.len()])
+            .to_string();
+        let launcher_dir_raw = input
+            .get("launcherDir")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let launcher_exe_raw = input
+            .get("launcherExe")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let launcher_args = input
+            .get("launcherArgs")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let game_save_dir_raw = match input.get("gameSaveDir").and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => cfg.game_save_dir.clone(),
+        };
+
+        if launcher_dir_raw.trim().is_empty() && launcher_exe_raw.trim().is_empty() {
+            return Err(AppError::new(
+                "ERR_INVALID_LAUNCHER_DIR",
+                "Pasta ou executável do Launcher obrigatório",
+                "Informe a pasta do launcher ou escolha diretamente o arquivo .cmd / .exe.",
+            )
+            .with_suggestion("Clique em \"Procurar Pasta\" ou \"Escolher arquivo\" para apontar o launcher."));
+        }
+
+        let (norm_dir, norm_exe, norm_save_dir) = self.validate_launcher_paths(
+            launcher_dir_raw,
+            launcher_exe_raw,
+            &game_save_dir_raw,
+            true,
+        )?;
+
+        let norm_new_save = normalize_win_path(&norm_save_dir);
+        let mut inherited_active_profile = None;
+        let mut inherited_session = None;
+        if !norm_new_save.is_empty() {
+            if let Some(same) = cfg
+                .launchers
+                .iter()
+                .find(|l| normalize_win_path(&l.game_save_dir) == norm_new_save)
+            {
+                inherited_active_profile = same.active_profile_id.clone();
+                inherited_session = same.active_session.clone();
+            } else if normalize_win_path(&cfg.game_save_dir) == norm_new_save {
+                inherited_active_profile = cfg.active_profile_id.clone();
+                inherited_session = cfg.active_session.clone();
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let id = format!("{}-{}", slugify(name), random_hex(6));
+        let launcher = LauncherProfile {
+            id: id.clone(),
+            name: name.to_string(),
+            description,
+            color,
+            game_save_dir: norm_save_dir,
+            launcher_dir: norm_dir,
+            launcher_exe: norm_exe,
+            launcher_args,
+            active_profile_id: inherited_active_profile,
+            active_session: inherited_session,
+            created_at: now.clone(),
+            updated_at: now,
+            last_used_at: None,
+        };
+
+        let select_after = input
+            .get("selectAfterCreate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let should_select = select_after || cfg.launchers.is_empty();
+        cfg.launchers.push(launcher.clone());
+        if should_select {
+            cfg.selected_launcher_id = Some(id.clone());
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        self.store.save_config(&cfg)?;
+
+        self.logger.info(
+            "LAUNCHER_CREATED",
+            &format!("Launcher \"{}\" criado.", launcher.name),
+            Some(json!({
+                "launcherId": launcher.id,
+                "launcherDir": launcher.launcher_dir,
+                "launcherExe": launcher.launcher_exe,
+                "gameSaveDir": launcher.game_save_dir
+            })),
+        );
+        Ok(launcher)
+    }
+
+    pub fn update_launcher(&self, launcher_id: &str, input: &Value) -> Result<LauncherProfile, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.store.get_config();
+        let idx = cfg
+            .launchers
+            .iter()
+            .position(|l| l.id == launcher_id)
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                    "Launcher não encontrado",
+                    format!("O perfil de launcher \"{}\" não foi encontrado.", launcher_id),
+                )
+                .with_status(404)
+            })?;
+
+        let mut next = cfg.launchers[idx].clone();
+        if let Some(name) = input.get("name").and_then(|v| v.as_str()) {
+            let clean = name.trim();
+            if clean.is_empty() || clean.len() > 60 {
+                return Err(AppError::new(
+                    "ERR_INVALID_LAUNCHER_NAME",
+                    "Nome do Launcher inválido",
+                    "O nome deve ter entre 1 e 60 caracteres.",
+                ));
+            }
+            if let Some(dup) = cfg
+                .launchers
+                .iter()
+                .find(|l| l.id != launcher_id && l.name.to_lowercase() == clean.to_lowercase())
+            {
+                return Err(AppError::new(
+                    "ERR_DUPLICATE_LAUNCHER",
+                    "Nome já utilizado",
+                    format!("Outro launcher já se chama \"{}\".", dup.name),
+                ));
+            }
+            next.name = clean.to_string();
+        }
+        if let Some(desc) = input.get("description").and_then(|v| v.as_str()) {
+            next.description = desc.trim().to_string();
+        }
+        if let Some(col) = input.get("color").and_then(|v| v.as_str()) {
+            if !col.trim().is_empty() {
+                next.color = col.trim().to_string();
+            }
+        }
+        if let Some(args) = input.get("launcherArgs").and_then(|v| v.as_str()) {
+            next.launcher_args = args.trim().to_string();
+        }
+
+        let new_dir_raw = input
+            .get("launcherDir")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&next.launcher_dir);
+        let exe_sent = input.get("launcherExe").and_then(|v| v.as_str());
+        let new_exe_raw = match exe_sent {
+            Some(s) => s,
+            None => {
+                if input.get("launcherDir").is_some()
+                    && normalize_win_path(new_dir_raw) != normalize_win_path(&next.launcher_dir)
+                {
+                    ""
+                } else {
+                    &next.launcher_exe
+                }
+            }
+        };
+        let new_save_raw = input
+            .get("gameSaveDir")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&next.game_save_dir);
+
+        let old_save_norm = normalize_win_path(&next.game_save_dir);
+        let (norm_dir, norm_exe, norm_save) = self.validate_launcher_paths(
+            new_dir_raw,
+            new_exe_raw,
+            new_save_raw,
+            exe_sent.is_none(),
+        )?;
+        next.launcher_dir = norm_dir;
+        next.launcher_exe = norm_exe;
+        next.game_save_dir = norm_save;
+
+        let new_save_norm = normalize_win_path(&next.game_save_dir);
+        if old_save_norm != new_save_norm {
+            if let Some(same) = cfg
+                .launchers
+                .iter()
+                .find(|l| l.id != launcher_id && !new_save_norm.is_empty() && normalize_win_path(&l.game_save_dir) == new_save_norm)
+            {
+                next.active_profile_id = same.active_profile_id.clone();
+                next.active_session = same.active_session.clone();
+            } else {
+                next.active_profile_id = None;
+                next.active_session = None;
+            }
+        }
+
+        next.updated_at = Utc::now().to_rfc3339();
+        cfg.launchers[idx] = next.clone();
+        if cfg.selected_launcher_id.as_deref() == Some(launcher_id) {
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        self.store.save_config(&cfg)?;
+        self.logger.info(
+            "LAUNCHER_UPDATED",
+            &format!("Launcher \"{}\" atualizado.", next.name),
+            None,
+        );
+        Ok(next)
+    }
+
+    pub fn duplicate_launcher(
+        &self,
+        launcher_id: &str,
+        new_name: Option<&str>,
+    ) -> Result<LauncherProfile, AppError> {
+        let cfg = self.store.get_config();
+        let src = cfg
+            .launchers
+            .iter()
+            .find(|l| l.id == launcher_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                    "Launcher não encontrado",
+                    format!("O perfil de launcher \"{}\" não foi encontrado.", launcher_id),
+                )
+                .with_status(404)
+            })?;
+
+        let mut candidate = new_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} (Cópia)", src.name));
+
+        let mut suffix = 2usize;
+        while cfg
+            .launchers
+            .iter()
+            .any(|l| l.name.to_lowercase() == candidate.to_lowercase())
+        {
+            candidate = format!("{} (Cópia {})", src.name, suffix);
+            suffix += 1;
+        }
+
+        self.create_launcher(&json!({
+            "name": candidate,
+            "description": src.description,
+            "gameSaveDir": src.game_save_dir,
+            "launcherDir": src.launcher_dir,
+            "launcherExe": src.launcher_exe,
+            "launcherArgs": src.launcher_args,
+            "selectAfterCreate": false
+        }))
+    }
+
+    pub fn select_launcher(&self, launcher_id: &str) -> Result<LauncherProfile, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.store.get_config();
+        let launcher = cfg
+            .launchers
+            .iter()
+            .find(|l| l.id == launcher_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                    "Launcher não encontrado",
+                    format!("O perfil de launcher \"{}\" não foi encontrado.", launcher_id),
+                )
+                .with_status(404)
+            })?;
+
+        cfg.selected_launcher_id = Some(launcher.id.clone());
+        Self::sync_selected_launcher_to_top_level(&mut cfg);
+        self.store.save_config(&cfg)?;
+        self.logger.info(
+            "LAUNCHER_SELECTED",
+            &format!("Launcher selecionado: \"{}\".", launcher.name),
+            Some(json!({
+                "launcherId": launcher.id,
+                "launcherExe": launcher.launcher_exe,
+                "gameSaveDir": launcher.game_save_dir
+            })),
+        );
+        Ok(launcher)
+    }
+
+    pub fn delete_launcher(&self, launcher_id: &str) -> Result<LauncherProfile, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.store.get_config();
+        let idx = cfg
+            .launchers
+            .iter()
+            .position(|l| l.id == launcher_id)
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                    "Launcher não encontrado",
+                    format!("O perfil de launcher \"{}\" não foi encontrado.", launcher_id),
+                )
+                .with_status(404)
+            })?;
+
+        let removed = cfg.launchers.remove(idx);
+        if cfg.selected_launcher_id.as_deref() == Some(launcher_id) {
+            if let Some(first) = cfg.launchers.first() {
+                cfg.selected_launcher_id = Some(first.id.clone());
+                Self::sync_selected_launcher_to_top_level(&mut cfg);
+            } else {
+                cfg.selected_launcher_id = None;
+            }
+        }
+        self.store.save_config(&cfg)?;
+        self.logger.info(
+            "LAUNCHER_DELETED",
+            &format!("Launcher \"{}\" excluído.", removed.name),
+            None,
+        );
+        Ok(removed)
+    }
+
     pub fn get_state(&self) -> Result<Value, AppError> {
-        let config = self.store.get_config();
+        let mut config = self.store.get_config();
+        if !config.launchers.is_empty() {
+            Self::sync_selected_launcher_to_top_level(&mut config);
+        }
         let raw_profiles = self.store.list_profiles_raw()?;
         let backups = self.store.list_backups_raw()?;
         let game_status = self.inspect_game_save_status(&config, &raw_profiles)?;
@@ -124,6 +608,65 @@ impl SaveSwitcher {
         };
         let resolved_exe = self.resolve_launcher_exe(&config);
 
+        let selected_launcher_name = config
+            .selected_launcher_id
+            .as_deref()
+            .and_then(|id| config.launchers.iter().find(|l| l.id == id))
+            .map(|l| l.name.clone());
+
+        let mut launchers_json = Vec::new();
+        for l in &config.launchers {
+            let l_resolved = Self::resolve_launcher_exe_from_parts(&l.launcher_dir, &l.launcher_exe);
+            let l_exe_exists = !l_resolved.is_empty() && Path::new(&l_resolved).exists();
+            let l_dir_exists = !l.launcher_dir.trim().is_empty() && Path::new(&l.launcher_dir).exists();
+            let l_save_configured = !l.game_save_dir.trim().is_empty();
+            let mut l_save_exists = false;
+            let mut l_save_type = "unconfigured".to_string();
+            let mut l_linked_profile_name: Option<String> = None;
+
+            if l_save_configured {
+                if let Ok(info) = inspect_path(Path::new(&l.game_save_dir)) {
+                    l_save_exists = info.exists;
+                    l_save_type = info.kind.clone();
+                    if info.kind == "junction" {
+                        if let Some(ref target) = info.target {
+                            let norm_t = normalize_win_path(target);
+                            for p in &raw_profiles {
+                                let p_dir = self.store.get_profile_save_dir(&p.id);
+                                if normalize_win_path(&p_dir.to_string_lossy()) == norm_t {
+                                    l_linked_profile_name = Some(p.name.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            launchers_json.push(json!({
+                "id": l.id,
+                "name": l.name,
+                "description": l.description,
+                "color": l.color,
+                "gameSaveDir": l.game_save_dir,
+                "launcherDir": l.launcher_dir,
+                "launcherExe": l.launcher_exe,
+                "launcherArgs": l.launcher_args,
+                "activeProfileId": l.active_profile_id,
+                "createdAt": l.created_at,
+                "updatedAt": l.updated_at,
+                "lastUsedAt": l.last_used_at,
+                "isSelected": config.selected_launcher_id.as_deref() == Some(l.id.as_str()),
+                "resolvedExe": l_resolved,
+                "exeExists": l_exe_exists,
+                "dirExists": l_dir_exists,
+                "gameSaveConfigured": l_save_configured,
+                "gameSaveExists": l_save_exists,
+                "gameSaveType": l_save_type,
+                "linkedProfileName": l_linked_profile_name
+            }));
+        }
+
         let backups_json: Vec<Value> = backups
             .iter()
             .map(|b| {
@@ -150,7 +693,11 @@ impl SaveSwitcher {
             "backupsDir": self.store.backups_dir.to_string_lossy(),
             "logsFile": self.logger.log_file_path().to_string_lossy(),
             "config": config,
+            "selectedLauncherId": config.selected_launcher_id,
+            "launchers": launchers_json,
             "launcherStatus": {
+                "selectedLauncherId": config.selected_launcher_id,
+                "selectedLauncherName": selected_launcher_name,
                 "dirConfigured": !config.launcher_dir.trim().is_empty(),
                 "dirExists": !config.launcher_dir.trim().is_empty() && Path::new(&config.launcher_dir).exists(),
                 "resolvedExe": resolved_exe,
@@ -379,6 +926,47 @@ impl SaveSwitcher {
             } else if let Some(id) = sel.as_str() {
                 self.store.require_profile(id)?;
                 next.selected_profile_id = Some(id.to_string());
+            }
+        }
+
+        if let Some(sel_l) = input.get("selectedLauncherId") {
+            if sel_l.is_null() || sel_l.as_str() == Some("") {
+                next.selected_launcher_id = None;
+            } else if let Some(lid) = sel_l.as_str() {
+                if !next.launchers.iter().any(|l| l.id == lid) {
+                    return Err(AppError::new(
+                        "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                        "Launcher não encontrado",
+                        format!("O perfil de launcher \"{}\" não foi encontrado.", lid),
+                    )
+                    .with_status(404));
+                }
+                next.selected_launcher_id = Some(lid.to_string());
+                Self::sync_selected_launcher_to_top_level(&mut next);
+            }
+        }
+
+        let touched_launcher_fields = input.get("gameSaveDir").is_some()
+            || input.get("launcherDir").is_some()
+            || input.get("launcherExe").is_some()
+            || input.get("launcherArgs").is_some();
+
+        if touched_launcher_fields {
+            if let Some(ref sel_id) = next.selected_launcher_id {
+                if let Some(l) = next.launchers.iter_mut().find(|l| &l.id == sel_id) {
+                    let old_save_norm = normalize_win_path(&l.game_save_dir);
+                    l.game_save_dir = next.game_save_dir.clone();
+                    l.launcher_dir = next.launcher_dir.clone();
+                    l.launcher_exe = next.launcher_exe.clone();
+                    l.launcher_args = next.launcher_args.clone();
+                    l.updated_at = Utc::now().to_rfc3339();
+                    if old_save_norm != normalize_win_path(&l.game_save_dir) {
+                        l.active_profile_id = None;
+                        l.active_session = None;
+                        next.active_profile_id = None;
+                        next.active_session = None;
+                    }
+                }
             }
         }
 
@@ -715,8 +1303,22 @@ impl SaveSwitcher {
             )?);
         }
 
+        let mut save_dirs_to_check: Vec<String> = Vec::new();
         if !cfg.game_save_dir.trim().is_empty() {
-            let game_path = Path::new(&cfg.game_save_dir);
+            save_dirs_to_check.push(cfg.game_save_dir.clone());
+        }
+        for l in &cfg.launchers {
+            if !l.game_save_dir.trim().is_empty()
+                && !save_dirs_to_check
+                    .iter()
+                    .any(|d| normalize_win_path(d) == normalize_win_path(&l.game_save_dir))
+            {
+                save_dirs_to_check.push(l.game_save_dir.clone());
+            }
+        }
+
+        for dir_str in save_dirs_to_check {
+            let game_path = Path::new(&dir_str);
             let info = inspect_path(game_path)?;
             if info.kind == "junction" {
                 if let Some(ref target) = info.target {
@@ -732,6 +1334,12 @@ impl SaveSwitcher {
         if cfg.active_profile_id.as_deref() == Some(profile_id) {
             cfg.active_profile_id = None;
             cfg.active_session = None;
+        }
+        for l in &mut cfg.launchers {
+            if l.active_profile_id.as_deref() == Some(profile_id) {
+                l.active_profile_id = None;
+                l.active_session = None;
+            }
         }
         if cfg.selected_profile_id.as_deref() == Some(profile_id) {
             let rem = self.store.list_profiles_raw()?;
@@ -1366,6 +1974,7 @@ impl SaveSwitcher {
             mode: "copy".into(),
             fingerprint: Some(updated_fp.clone()),
         });
+        Self::sync_top_level_session_to_launchers(&mut cfg);
         self.store.save_config(&cfg)?;
 
         Ok(json!({
@@ -1379,26 +1988,53 @@ impl SaveSwitcher {
         }))
     }
 
+    fn apply_requested_launcher_override(&self, input: &Value) -> Result<(), AppError> {
+        if let Some(lid) = input
+            .get("launcherId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut cfg = self.store.get_config();
+            if cfg.selected_launcher_id.as_deref() != Some(lid) {
+                if !cfg.launchers.iter().any(|l| l.id == lid) {
+                    return Err(AppError::new(
+                        "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                        "Launcher selecionado não encontrado",
+                        format!("O perfil de launcher \"{}\" não existe mais.", lid),
+                    )
+                    .with_status(404));
+                }
+                cfg.selected_launcher_id = Some(lid.to_string());
+                Self::sync_selected_launcher_to_top_level(&mut cfg);
+                self.store.save_config(&cfg)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn switch_profile(&self, profile_id: &str, input: &Value) -> Result<Value, AppError> {
         let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_requested_launcher_override(input)?;
         self.switch_profile_unlocked(profile_id, input, "PRE_SWITCH")
     }
 
     pub fn play_profile(&self, profile_id: &str, input: &Value) -> Result<Value, AppError> {
         let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let cfg = self.store.get_config();
+        self.apply_requested_launcher_override(input)?;
+        let mut cfg = self.store.get_config();
         let launcher_exe = self.resolve_launcher_exe(&cfg);
         if launcher_exe.is_empty() || !Path::new(&launcher_exe).exists() {
             return Err(AppError::new(
                 "ERR_LAUNCHER_NOT_FOUND",
                 "Launcher não configurado ou não encontrado",
                 if launcher_exe.is_empty() {
-                    "Você ainda não apontou a pasta/script do Launcher nas Configurações.".into()
+                    "Você ainda não apontou a pasta/script do Launcher nas Configurações ou na aba Launchers.".into()
                 } else {
                     format!("O arquivo do launcher (\"{}\") não foi encontrado.", launcher_exe)
                 },
             )
-            .with_suggestion("Vá em Configurações, aponte a pasta do launcher (ex: series-x.cmd) e salve. (Ou use \"Aplicar Save\" para trocar sem abrir o jogo.)"));
+            .with_suggestion("Configure a pasta e executável do Launcher na aba Launchers ou Configurações e salve. (Ou use \"Aplicar Save\" para trocar sem abrir o jogo.)"));
         }
 
         let mut res = self.switch_profile_unlocked(profile_id, input, "PRE_PLAY")?;
@@ -1410,20 +2046,29 @@ impl SaveSwitcher {
             return Ok(res);
         }
 
+        cfg = self.store.get_config();
         let launched = launch_executable(&launcher_exe, &cfg.launcher_dir, &cfg.launcher_args)?;
         let exe_name = Path::new(&launcher_exe)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or(launcher_exe.clone());
+        let mut launcher_label = exe_name.clone();
+        if let Some(ref sel_id) = cfg.selected_launcher_id {
+            if let Some(l) = cfg.launchers.iter_mut().find(|l| &l.id == sel_id) {
+                l.last_used_at = Some(Utc::now().to_rfc3339());
+                launcher_label = format!("{} ({})", l.name, exe_name);
+            }
+            let _ = self.store.save_config(&cfg);
+        }
         if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
-            steps.push(json!(format!("Launcher iniciado: {}", exe_name)));
+            steps.push(json!(format!("Launcher iniciado: {}", launcher_label)));
         }
         if let Some(obj) = res.as_object_mut() {
             obj.insert("launched".into(), launched);
         }
         self.logger.info(
             "GAME_LAUNCHED",
-            &format!("Launcher iniciado ({}) com perfil {}.", exe_name, profile_id),
+            &format!("Launcher iniciado ({}) com perfil {}.", launcher_label, profile_id),
             None,
         );
         Ok(res)
@@ -1666,6 +2311,7 @@ impl SaveSwitcher {
             mode: cfg.switch_mode.clone(),
             fingerprint: session_fp,
         });
+        Self::sync_top_level_session_to_launchers(&mut cfg);
         self.store.save_config(&cfg)?;
 
         self.logger.info(

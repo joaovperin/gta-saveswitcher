@@ -25,6 +25,11 @@
           <span>Perfis &amp; Jogar</span>
           <span class="nav-pill" id="navProfileCount">0</span>
         </button>
+        <button class="nav-item" data-tab="launchers">
+          <span class="nav-icon">🚀</span>
+          <span>Launchers / Builds</span>
+          <span class="nav-pill" id="navLauncherCount">0</span>
+        </button>
         <button class="nav-item" data-tab="backups">
           <span class="nav-icon">🛡️</span>
           <span>Backups</span>
@@ -137,6 +142,13 @@
               </div>
             </div>
             <div class="hero-actions">
+              <div class="hero-launcher-picker">
+                <label class="hero-launcher-label" for="heroLauncherSelect">🚀 Build / Launcher</label>
+                <div class="hero-launcher-row">
+                  <select id="heroLauncherSelect" title="Selecione qual build/launcher usar"></select>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnHeroManageLaunchers" title="Adicionar ou gerenciar launchers">＋</button>
+                </div>
+              </div>
               <button class="btn btn-play" id="btnPlaySelected">
                 <span class="play-triangle">▶</span>
                 <span>JOGAR</span>
@@ -159,6 +171,27 @@
           <span class="muted" id="profilesHint">Clique em um perfil para selecioná-lo</span>
         </div>
         <div class="profiles-grid" id="profilesGrid"></div>
+      </section>
+
+      <!-- TAB: LAUNCHERS / BUILDS -->
+      <section class="tab-panel" id="tab-launchers">
+        <header class="page-header">
+          <div>
+            <h2>Launchers &amp; Builds</h2>
+            <p class="subtitle">Cadastre diferentes builds do GTA VI / larp (cada uma com seu executável e pasta de save) para testar seus perfis em qualquer versão.</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-primary" id="btnNewLauncher">
+              ＋ Novo Launcher
+            </button>
+          </div>
+        </header>
+
+        <div class="section-head">
+          <h3>Builds Cadastradas</h3>
+          <span class="muted">Clique em uma build para torná-la o launcher ativo</span>
+        </div>
+        <div class="launchers-grid" id="launchersGrid"></div>
       </section>
 
       <!-- TAB: BACKUPS -->
@@ -204,6 +237,14 @@
             <button class="btn btn-primary" id="btnSaveSettings">💾 Salvar Configurações</button>
           </div>
         </header>
+
+        <div class="banner banner-info hidden" id="settingsLauncherBanner">
+          <div class="banner-body">
+            <strong id="settingsLauncherBannerTitle">Editando launcher selecionado</strong>
+            <p id="settingsLauncherBannerText">As pastas abaixo pertencem ao launcher ativo. Você pode adicionar outras builds na aba Launchers / Builds.</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="btnSettingsGoLaunchers">🚀 Gerenciar Launchers</button>
+        </div>
 
         <form id="settingsForm" class="settings-grid">
           <!-- Pasta do Save do Jogo -->
@@ -335,6 +376,58 @@
         <div class="logs-container" id="logsContainer"></div>
       </section>
     </main>
+  </div>
+
+  <!-- MODAL: CRIAR / EDITAR LAUNCHER -->
+  <div class="modal-backdrop hidden" id="launcherModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="launcherModalTitle">Novo Launcher / Build</h3>
+        <button class="modal-close" data-close-modal="launcherModal">✕</button>
+      </div>
+      <form id="launcherForm" class="modal-body">
+        <input type="hidden" id="lmLauncherId" />
+
+        <label class="field-label">Nome do Launcher / Build *</label>
+        <input type="text" id="lmName" maxlength="60" placeholder="Ex: Gizzmo v4, Larp Original, Build Experimental..." required />
+
+        <label class="field-label mt-12">Descrição / Notas (opcional)</label>
+        <input type="text" id="lmDescription" maxlength="140" placeholder="Ex: Build GimzzyLarp v4.04 com play.cmd" />
+
+        <label class="field-label mt-12">Cor de destaque</label>
+        <div class="color-picker" id="lmColorPicker"></div>
+
+        <label class="field-label mt-16">Pasta do Launcher *</label>
+        <div class="input-row">
+          <input type="text" id="lmLauncherDir" placeholder="Ex: C:\Users\SeuUsuario\Downloads\GTA 6 GTA VI\GimzzyLarpV4.04" />
+          <button type="button" class="btn btn-secondary" id="btnPickLmLauncherDir">Procurar Pasta</button>
+        </div>
+
+        <label class="field-label mt-12">Executável ou script (.cmd / .exe) *</label>
+        <div class="input-row">
+          <select id="lmLauncherExeSelect" class="hidden"></select>
+          <input type="text" id="lmLauncherExe" placeholder="Ex: play.cmd, series-x.cmd ou Launcher.exe" />
+          <button type="button" class="btn btn-secondary" id="btnPickLmLauncherFile">Escolher arquivo</button>
+        </div>
+
+        <label class="field-label mt-12">Argumentos extras (opcional)</label>
+        <input type="text" id="lmLauncherArgs" placeholder="Ex: -Intro ou deixe em branco" />
+
+        <label class="field-label mt-16">Pasta do Save desta Build</label>
+        <div class="input-row">
+          <input type="text" id="lmGameSaveDir" placeholder="Ex: C:\Users\SeuUsuario\AppData\Roaming\GimzzyLarp\data\7952987A\saves" />
+          <button type="button" class="btn btn-secondary" id="btnPickLmGameSaveDir">Procurar Pasta</button>
+        </div>
+        <div class="field-hint">
+          Cada build pode usar sua própria pasta de save (ex: <code>GimzzyLarp\...\saves</code> vs <code>marte\...\saves</code>) ou compartilhar a mesma pasta entre builds.
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="launcherModal">Cancelar</button>
+          <button type="submit" class="btn btn-primary" id="lmSubmitBtn">Salvar Launcher</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- MODAL: CRIAR / EDITAR PERFIL -->

@@ -379,3 +379,94 @@ test('Detecta series-x.cmd com prioridade e executa .cmd em caminho com espaços
   }
 });
 
+test('Gerencia múltiplos launchers/builds, alterna pastas de save e inicia o executável selecionado', async () => {
+  const sb = makeTempSandbox();
+  try {
+    const buildADir = path.join(sb.root, 'GimzzyLarpV4');
+    const buildBDir = path.join(sb.root, 'MarteLarp');
+    const saveDirA = path.join(sb.root, 'saves-gizzmo');
+    const saveDirB = path.join(sb.root, 'saves-marte');
+    fs.mkdirSync(buildADir, { recursive: true });
+    fs.mkdirSync(buildBDir, { recursive: true });
+    fs.writeFileSync(path.join(buildADir, 'play.cmd'), '@echo off\r\n', 'utf8');
+    fs.writeFileSync(path.join(buildBDir, 'series-x.cmd'), '@echo off\r\n', 'utf8');
+
+    const launchedCalls = [];
+    const switcher = new SaveSwitcher({
+      dataDir: sb.dataDir,
+      processDetector: async () => [],
+      launcherRunner: (exe, dir, args) => {
+        launchedCalls.push({ exe, dir, args });
+        return { pid: 4242, executable: exe, cwd: dir };
+      }
+    });
+
+    switcher.updateSettings({ switchMode: 'copy' });
+    const profile = (await switcher.createProfile({
+      name: 'Pacheco',
+      sourceMode: 'import',
+      sourceDir: sb.importA
+    })).profile;
+
+    // Cria launcher Gizzmo v4 (auto-detecta play.cmd e seleciona automaticamente)
+    const gizzmo = switcher.createLauncher({
+      name: 'Gizzmo v4',
+      description: 'Build GimzzyLarp V4',
+      launcherDir: buildADir,
+      gameSaveDir: saveDirA
+    });
+    assert.equal(gizzmo.launcherExe, 'play.cmd');
+    assert.equal(switcher.getState().selectedLauncherId, gizzmo.id);
+
+    // Rejeita nome duplicado (case-insensitive)
+    assert.throws(
+      () => switcher.createLauncher({ name: 'gizzmo v4', launcherDir: buildADir }),
+      (err) => err.code === 'ERR_DUPLICATE_LAUNCHER'
+    );
+
+    // Cria segundo launcher com pasta de save própria e argumentos
+    const marte = switcher.createLauncher({
+      name: 'Marte Larp',
+      launcherDir: buildBDir,
+      launcherArgs: '-Intro',
+      gameSaveDir: saveDirB,
+      selectAfterCreate: false
+    });
+    assert.equal(marte.launcherExe, 'series-x.cmd');
+    assert.equal(switcher.getState().selectedLauncherId, gizzmo.id);
+
+    // Joga com Gizzmo v4 -> aplica save em saveDirA e chama play.cmd
+    const playGizzmo = await switcher.playProfile(profile.id);
+    assert.equal(playGizzmo.requiresConfirmation, false);
+    assert.equal(launchedCalls.length, 1);
+    assert.equal(path.basename(launchedCalls[0].exe), 'play.cmd');
+    assert.equal(fs.readFileSync(path.join(saveDirA, 'SGTA60000'), 'utf8'), 'save-A-main-progress');
+    assert.equal(fs.existsSync(saveDirB), false);
+
+    // Joga passando launcherId=marte.id -> alterna launcher, aplica save em saveDirB e chama series-x.cmd com -Intro
+    const playMarte = await switcher.playProfile(profile.id, { launcherId: marte.id });
+    assert.equal(playMarte.requiresConfirmation, false);
+    assert.equal(launchedCalls.length, 2);
+    assert.equal(path.basename(launchedCalls[1].exe), 'series-x.cmd');
+    assert.equal(launchedCalls[1].args, '-Intro');
+    assert.equal(fs.readFileSync(path.join(saveDirB, 'SGTA60000'), 'utf8'), 'save-A-main-progress');
+    assert.equal(switcher.getState().selectedLauncherId, marte.id);
+
+    // Clonar e editar launcher
+    const cloned = switcher.duplicateLauncher(marte.id);
+    assert.equal(cloned.name, 'Marte Larp (Cópia)');
+    const updated = switcher.updateLauncher(cloned.id, { name: 'Marte Beta', launcherArgs: '-Dev' });
+    assert.equal(updated.name, 'Marte Beta');
+    assert.equal(updated.launcherArgs, '-Dev');
+
+    // Excluir launcher selecionado faz fallback para o primeiro restante
+    switcher.deleteLauncher(marte.id);
+    const afterDel = switcher.getState();
+    assert.equal(afterDel.launchers.length, 2);
+    assert.equal(afterDel.selectedLauncherId, gizzmo.id);
+    assert.equal(afterDel.launcherStatus.selectedLauncherName, 'Gizzmo v4');
+  } finally {
+    sb.cleanup();
+  }
+});
+

@@ -4,6 +4,7 @@ const COLORS = ['#ff2e93', '#00e5ff', '#ff9f1c', '#9b5de5', '#00f5a0', '#ff595e'
 
 let appState = null;
 let selectedProfileId = null;
+let selectedLauncherId = null;
 let lastErrorPayload = null;
 let pendingConfirmAction = null;
 let pendingRestoreBackup = null;
@@ -162,14 +163,17 @@ function formatBytes(bytes) {
 // ========================
 function renderAll() {
   if (!appState) return;
-  const { config, profiles, backups, gameSaveStatus, launcherStatus } = appState;
+  const { config, profiles, backups, launchers = [], gameSaveStatus, launcherStatus } = appState;
 
   if (!selectedProfileId || !profiles.some((p) => p.id === selectedProfileId)) {
     selectedProfileId = config.selectedProfileId || (profiles[0] ? profiles[0].id : null);
   }
 
+  selectedLauncherId = appState.selectedLauncherId || config.selectedLauncherId || (launchers[0] ? launchers[0].id : null);
+
   // Sidebar counters & mode
   document.getElementById('navProfileCount').textContent = profiles.length;
+  document.getElementById('navLauncherCount').textContent = launchers.length;
   document.getElementById('navBackupCount').textContent = backups.length;
   document.getElementById('sidebarModeValue').textContent =
     config.switchMode === 'junction' ? '🔗 Junction NTFS' : '📦 Cópia Segura';
@@ -180,7 +184,9 @@ function renderAll() {
   renderSetupAndStatusBanners();
   renderStatusStrip();
   renderHero();
+  renderHeroLauncherPicker();
   renderProfilesGrid();
+  renderLaunchersGrid();
   renderBackups();
   renderSettingsForm();
 }
@@ -241,9 +247,18 @@ function renderStatusStrip() {
     ? `${activeProfile.isLinked ? '🔗 ' : '✓ '}${activeProfile.name}`
     : 'Nenhum ativado ainda';
 
-  document.getElementById('statusLauncher').textContent = launcherStatus.exeExists
-    ? `✓ ${launcherStatus.resolvedExe.split(/[\\/]/).pop()}`
-    : '⚠️ Não configurado';
+  const exeBase = launcherStatus.resolvedExe
+    ? launcherStatus.resolvedExe.split(/[\\/]/).pop()
+    : '';
+  if (launcherStatus.selectedLauncherName) {
+    document.getElementById('statusLauncher').textContent = launcherStatus.exeExists
+      ? `✓ ${launcherStatus.selectedLauncherName} (${exeBase})`
+      : `⚠️ ${launcherStatus.selectedLauncherName} (exe ausente)`;
+  } else {
+    document.getElementById('statusLauncher').textContent = launcherStatus.exeExists
+      ? `✓ ${exeBase}`
+      : '⚠️ Não configurado';
+  }
 
   document.getElementById('statusLastBackup').textContent = backups.length > 0
     ? formatDate(backups[0].createdAt)
@@ -286,6 +301,107 @@ function renderHero() {
     badges.push('<span class="badge badge-neutral">Pronto para ativar</span>');
   }
   document.getElementById('heroBadges').innerHTML = badges.join('');
+}
+
+function renderHeroLauncherPicker() {
+  const select = document.getElementById('heroLauncherSelect');
+  if (!select || !appState) return;
+  const launchers = appState.launchers || [];
+  if (launchers.length === 0) {
+    const fallbackExe = appState.launcherStatus?.exeExists
+      ? appState.launcherStatus.resolvedExe.split(/[\\/]/).pop()
+      : 'Nenhum launcher configurado';
+    select.innerHTML = `<option value="">${escapeHtml(fallbackExe)}</option>`;
+    select.disabled = true;
+    return;
+  }
+  select.disabled = false;
+  select.innerHTML = launchers.map((l) => {
+    const exeName = l.resolvedExe ? l.resolvedExe.split(/[\\/]/).pop() : (l.launcherExe || 'sem exe');
+    const warn = l.exeExists ? '' : '⚠️ ';
+    return `<option value="${escapeHtml(l.id)}" ${l.id === selectedLauncherId ? 'selected' : ''}>${warn}${escapeHtml(l.name)} — ${escapeHtml(exeName)}</option>`;
+  }).join('');
+}
+
+function renderLaunchersGrid() {
+  const grid = document.getElementById('launchersGrid');
+  if (!grid || !appState) return;
+  const launchers = appState.launchers || [];
+
+  if (launchers.length === 0) {
+    grid.innerHTML = `
+      <div class="empty-state" style="grid-column: 1 / -1;">
+        Nenhum perfil de launcher cadastrado ainda. Clique em <strong>"＋ Novo Launcher"</strong> para cadastrar diferentes builds (ex: Gizzmo v4, Larp Original) e alternar rapidamente!
+      </div>
+    `;
+    return;
+  }
+
+  grid.innerHTML = launchers.map((l) => {
+    const isSelected = l.id === selectedLauncherId;
+    const statusBadges = [];
+    if (isSelected) {
+      statusBadges.push('<span class="badge badge-cyan">✓ Ativo</span>');
+    }
+    if (l.exeExists) {
+      statusBadges.push('<span class="badge badge-success">Pronto</span>');
+    } else {
+      statusBadges.push('<span class="badge badge-warning">⚠️ Exe ausente</span>');
+    }
+
+    let saveStateText = 'Não configurada';
+    if (l.gameSaveConfigured) {
+      if (l.gameSaveType === 'junction') {
+        saveStateText = l.linkedProfileName ? `🔗 ${l.linkedProfileName}` : '🔗 Junction';
+      } else if (l.gameSaveType === 'directory') {
+        saveStateText = '📁 Pasta real';
+      } else if (l.gameSaveType === 'missing') {
+        saveStateText = '📭 A criar';
+      } else {
+        saveStateText = '⚠️ Inválida';
+      }
+    }
+
+    return `
+      <div class="launcher-card ${isSelected ? 'selected' : ''}" data-launcher-id="${escapeHtml(l.id)}" style="--card-accent: ${escapeHtml(l.color || COLORS[1])}">
+        <div class="profile-card-top">
+          <div class="profile-card-title">${escapeHtml(l.name)}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">${statusBadges.join('')}</div>
+        </div>
+        <div class="profile-card-desc">${escapeHtml(l.description || 'Sem notas')}</div>
+        <div class="launcher-card-paths">
+          <div class="launcher-path-row">
+            <span class="launcher-path-label">🚀 Script/Exe:</span>
+            <span class="launcher-path-val" title="${escapeHtml(l.resolvedExe || l.launcherExe)}">${escapeHtml(l.launcherExe || '—')}</span>
+          </div>
+          <div class="launcher-path-row">
+            <span class="launcher-path-label">📂 Pasta:</span>
+            <span class="launcher-path-val" title="${escapeHtml(l.launcherDir)}">${escapeHtml(l.launcherDir || '—')}</span>
+          </div>
+          <div class="launcher-path-row">
+            <span class="launcher-path-label">💾 Saves:</span>
+            <span class="launcher-path-val" title="${escapeHtml(l.gameSaveDir)}">${escapeHtml(l.gameSaveDir || 'Não configurada')}</span>
+          </div>
+          ${l.launcherArgs ? `
+            <div class="launcher-path-row">
+              <span class="launcher-path-label">⚙️ Args:</span>
+              <span class="launcher-path-val" title="${escapeHtml(l.launcherArgs)}">${escapeHtml(l.launcherArgs)}</span>
+            </div>
+          ` : ''}
+        </div>
+        <div class="profile-card-stats">
+          <span>${escapeHtml(saveStateText)}</span>
+          <span>🕒 ${l.lastUsedAt ? `Usado: ${formatDate(l.lastUsedAt)}` : 'Nunca iniciado'}</span>
+        </div>
+        <div class="profile-card-actions">
+          <button class="icon-btn" data-launcher-action="edit" data-id="${escapeHtml(l.id)}" title="Editar launcher">✏️ Editar</button>
+          <button class="icon-btn" data-launcher-action="clone" data-id="${escapeHtml(l.id)}" title="Clonar launcher">🧬 Clonar</button>
+          <button class="icon-btn" data-launcher-action="open" data-id="${escapeHtml(l.id)}" title="Abrir pasta do launcher no Explorer">📂</button>
+          <button class="icon-btn danger" data-launcher-action="delete" data-id="${escapeHtml(l.id)}" title="Excluir launcher" style="margin-left:auto;">🗑️</button>
+        </div>
+      </div>
+    `;
+  }).join('');
 }
 
 function renderProfilesGrid() {
@@ -420,6 +536,17 @@ function renderSettingsForm() {
     lBadge.textContent = 'Pendente';
   }
 
+  const settingsBanner = document.getElementById('settingsLauncherBanner');
+  if (settingsBanner) {
+    if (launcherStatus.selectedLauncherName) {
+      document.getElementById('settingsLauncherBannerTitle').textContent =
+        `Editando o launcher selecionado: ${launcherStatus.selectedLauncherName}`;
+      settingsBanner.classList.remove('hidden');
+    } else {
+      settingsBanner.classList.add('hidden');
+    }
+  }
+
   populateLauncherDropdown(launcherStatus.detectedExecutables || [], config.launcherExe);
 }
 
@@ -462,6 +589,67 @@ function renderLogs() {
       </div>
     </div>
   `).join('');
+}
+
+// ========================
+// LAUNCHER MODAL
+// ========================
+function renderLauncherColorPicker(activeColor) {
+  const wrap = document.getElementById('lmColorPicker');
+  wrap.innerHTML = COLORS.map((c) => `
+    <button type="button" class="color-swatch ${c === activeColor ? 'active' : ''}" data-color="${c}" style="background:${c}"></button>
+  `).join('');
+}
+
+function populateLmLauncherDropdown(executables, currentValue = '') {
+  const select = document.getElementById('lmLauncherExeSelect');
+  if (!executables || executables.length === 0) {
+    select.classList.add('hidden');
+    select.innerHTML = '';
+    return;
+  }
+  select.classList.remove('hidden');
+  select.innerHTML = '<option value="">— Detectados na pasta —</option>' +
+    executables.map((e) => `<option value="${escapeHtml(e.relPath)}" ${e.relPath === currentValue ? 'selected' : ''}>${escapeHtml(e.relPath)}</option>`).join('');
+}
+
+function openCreateLauncherModal() {
+  document.getElementById('launcherModalTitle').textContent = 'Novo Launcher / Build';
+  document.getElementById('lmLauncherId').value = '';
+  document.getElementById('lmName').value = '';
+  document.getElementById('lmDescription').value = '';
+  document.getElementById('lmLauncherDir').value = '';
+  document.getElementById('lmLauncherExe').value = '';
+  document.getElementById('lmLauncherArgs').value = '';
+  document.getElementById('lmGameSaveDir').value = appState?.config?.gameSaveDir || '';
+  populateLmLauncherDropdown([], '');
+  document.getElementById('lmSubmitBtn').textContent = 'Criar e Selecionar Launcher';
+  renderLauncherColorPicker(COLORS[((appState?.launchers?.length || 0) + 1) % COLORS.length]);
+  openModal('launcherModal');
+}
+
+async function openEditLauncherModal(launcherId) {
+  const launcher = (appState?.launchers || []).find((l) => l.id === launcherId);
+  if (!launcher) return;
+  document.getElementById('launcherModalTitle').textContent = `Editar Launcher — ${launcher.name}`;
+  document.getElementById('lmLauncherId').value = launcher.id;
+  document.getElementById('lmName').value = launcher.name;
+  document.getElementById('lmDescription').value = launcher.description || '';
+  document.getElementById('lmLauncherDir').value = launcher.launcherDir || '';
+  document.getElementById('lmLauncherExe').value = launcher.launcherExe || '';
+  document.getElementById('lmLauncherArgs').value = launcher.launcherArgs || '';
+  document.getElementById('lmGameSaveDir').value = launcher.gameSaveDir || '';
+  document.getElementById('lmSubmitBtn').textContent = 'Salvar Alterações';
+  renderLauncherColorPicker(launcher.color || COLORS[1]);
+  populateLmLauncherDropdown([], launcher.launcherExe || '');
+  openModal('launcherModal');
+
+  if (launcher.launcherDir) {
+    const scan = await api('/api/scan-launcher', { method: 'POST', body: { dir: launcher.launcherDir } });
+    if (scan && scan.executables) {
+      populateLmLauncherDropdown(scan.executables, launcher.launcherExe || '');
+    }
+  }
 }
 
 // ========================
@@ -535,11 +723,16 @@ async function triggerProfileAction(mode, profileId, extraBody = {}) {
     ? `/api/profiles/${encodeURIComponent(profileId)}/play`
     : `/api/profiles/${encodeURIComponent(profileId)}/switch`;
 
+  const payload = { ...extraBody };
+  if (selectedLauncherId && !payload.launcherId) {
+    payload.launcherId = selectedLauncherId;
+  }
+
   const loadingMsg = mode === 'play'
     ? 'Validando saves, criando backup e iniciando o Launcher...'
     : 'Aplicando perfil e criando backup de segurança...';
 
-  const res = await api(endpoint, { method: 'POST', body: extraBody, loadingMsg });
+  const res = await api(endpoint, { method: 'POST', body: payload, loadingMsg });
   if (!res) return;
 
   if (res.requiresConfirmation) {
@@ -733,6 +926,188 @@ function wireEvents() {
   });
 
   document.getElementById('btnGoToSettings').addEventListener('click', () => switchTab('settings'));
+  document.getElementById('btnSettingsGoLaunchers').addEventListener('click', () => switchTab('launchers'));
+
+  // Launchers / Builds
+  document.getElementById('btnNewLauncher').addEventListener('click', openCreateLauncherModal);
+  document.getElementById('btnHeroManageLaunchers').addEventListener('click', () => switchTab('launchers'));
+
+  document.getElementById('heroLauncherSelect').addEventListener('change', async (e) => {
+    const id = e.target.value;
+    if (!id) return;
+    const res = await api(`/api/launchers/${encodeURIComponent(id)}/select`, {
+      method: 'POST',
+      body: {},
+      loadingMsg: 'Alternando launcher ativo...'
+    });
+    if (res && res.launcher) {
+      showToast(`🚀 Launcher ativo: ${res.launcher.name}`, res.launcher.launcherExe || res.launcher.launcherDir);
+    }
+  });
+
+  document.getElementById('lmColorPicker').addEventListener('click', (e) => {
+    const btn = e.target.closest('.color-swatch');
+    if (!btn) return;
+    document.querySelectorAll('#lmColorPicker .color-swatch').forEach((s) => s.classList.remove('active'));
+    btn.classList.add('active');
+  });
+
+  document.getElementById('btnPickLmLauncherDir').addEventListener('click', async () => {
+    const res = await api('/api/pick-folder', {
+      method: 'POST',
+      body: {
+        title: 'Selecione a pasta do Launcher / Build',
+        initialDir: document.getElementById('lmLauncherDir').value || appState?.config?.launcherDir || ''
+      }
+    });
+    if (res && res.path) {
+      document.getElementById('lmLauncherDir').value = res.path;
+      const scan = await api('/api/scan-launcher', { method: 'POST', body: { dir: res.path } });
+      if (scan && scan.executables) {
+        populateLmLauncherDropdown(scan.executables, scan.executables[0]?.relPath || '');
+        if (scan.executables.length > 0) {
+          document.getElementById('lmLauncherExe').value = scan.executables[0].relPath;
+        }
+      }
+    }
+  });
+
+  document.getElementById('lmLauncherExeSelect').addEventListener('change', (e) => {
+    if (e.target.value) {
+      document.getElementById('lmLauncherExe').value = e.target.value;
+    }
+  });
+
+  document.getElementById('btnPickLmLauncherFile').addEventListener('click', async () => {
+    const res = await api('/api/pick-file', {
+      method: 'POST',
+      body: {
+        title: 'Selecione o executável ou script do Launcher (.cmd / .exe)',
+        initialDir: document.getElementById('lmLauncherDir').value || appState?.config?.launcherDir || ''
+      }
+    });
+    if (res && res.path) {
+      document.getElementById('lmLauncherExe').value = res.path;
+      if (!document.getElementById('lmLauncherDir').value.trim()) {
+        const idx = Math.max(res.path.lastIndexOf('\\'), res.path.lastIndexOf('/'));
+        if (idx > 0) document.getElementById('lmLauncherDir').value = res.path.slice(0, idx);
+      }
+    }
+  });
+
+  document.getElementById('btnPickLmGameSaveDir').addEventListener('click', async () => {
+    const res = await api('/api/pick-folder', {
+      method: 'POST',
+      body: {
+        title: 'Selecione a pasta de saves desta Build',
+        initialDir: document.getElementById('lmGameSaveDir').value || appState?.config?.gameSaveDir || ''
+      }
+    });
+    if (res && res.path) {
+      document.getElementById('lmGameSaveDir').value = res.path;
+    }
+  });
+
+  document.getElementById('launcherForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const editId = document.getElementById('lmLauncherId').value;
+    const payload = {
+      name: document.getElementById('lmName').value.trim(),
+      description: document.getElementById('lmDescription').value.trim(),
+      color: document.querySelector('#lmColorPicker .color-swatch.active')?.dataset.color || COLORS[1],
+      launcherDir: document.getElementById('lmLauncherDir').value.trim(),
+      launcherExe: document.getElementById('lmLauncherExe').value.trim(),
+      launcherArgs: document.getElementById('lmLauncherArgs').value.trim(),
+      gameSaveDir: document.getElementById('lmGameSaveDir').value.trim()
+    };
+
+    if (editId) {
+      const res = await api(`/api/launchers/${encodeURIComponent(editId)}`, {
+        method: 'PUT',
+        body: payload,
+        loadingMsg: 'Salvando launcher...'
+      });
+      if (res) {
+        closeModal('launcherModal');
+        showToast('Launcher atualizado!', `"${res.launcher.name}" salvo com sucesso.`);
+      }
+      return;
+    }
+
+    const res = await api('/api/launchers', {
+      method: 'POST',
+      body: { ...payload, selectAfterCreate: true },
+      loadingMsg: 'Validando e criando launcher...'
+    });
+    if (res) {
+      closeModal('launcherModal');
+      showToast(`🚀 Launcher "${res.launcher.name}" criado!`, 'Selecionado como launcher ativo.');
+    }
+  });
+
+  document.getElementById('launchersGrid').addEventListener('click', async (e) => {
+    const actionBtn = e.target.closest('[data-launcher-action]');
+    if (actionBtn) {
+      e.stopPropagation();
+      const action = actionBtn.dataset.launcherAction;
+      const id = actionBtn.dataset.id;
+      const launcher = (appState?.launchers || []).find((l) => l.id === id);
+      if (!launcher) return;
+
+      if (action === 'edit') {
+        openEditLauncherModal(id);
+      } else if (action === 'clone') {
+        const res = await api(`/api/launchers/${encodeURIComponent(id)}/duplicate`, {
+          method: 'POST',
+          body: {},
+          loadingMsg: `Clonando "${launcher.name}"...`
+        });
+        if (res) {
+          showToast('Launcher clonado!', `Criado "${res.launcher.name}".`);
+        }
+      } else if (action === 'open') {
+        if (launcher.launcherDir) {
+          api('/api/open-explorer', { method: 'POST', body: { path: launcher.launcherDir } });
+        }
+      } else if (action === 'delete') {
+        openConfirmationModal({
+          title: `Excluir o launcher "${launcher.name}"?`,
+          description: 'Isso remove apenas o atalho/configuração deste launcher do SaveSwitcher. Nenhum arquivo da build ou save será apagado do computador.',
+          options: [
+            {
+              id: 'confirm_delete_launcher',
+              label: `Sim, remover "${launcher.name}" da lista`,
+              description: 'Seus arquivos da build e seus perfis de save continuam intactos.',
+              recommended: true
+            }
+          ]
+        }, async () => {
+          const res = await api(`/api/launchers/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            loadingMsg: `Removendo "${launcher.name}"...`
+          });
+          if (res) {
+            showToast('Launcher removido', `"${launcher.name}" foi removido da lista.`);
+          }
+        });
+      }
+      return;
+    }
+
+    const card = e.target.closest('.launcher-card');
+    if (card) {
+      const id = card.dataset.launcherId;
+      if (id === selectedLauncherId) return;
+      const res = await api(`/api/launchers/${encodeURIComponent(id)}/select`, {
+        method: 'POST',
+        body: {},
+        loadingMsg: 'Alternando launcher ativo...'
+      });
+      if (res && res.launcher) {
+        showToast(`🚀 Launcher ativo: ${res.launcher.name}`, res.launcher.launcherExe || res.launcher.launcherDir);
+      }
+    }
+  });
 
   // Fechar modais
   document.querySelectorAll('[data-close-modal]').forEach((btn) => {

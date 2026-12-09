@@ -17,6 +17,35 @@ pub struct ActiveSession {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LauncherProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub game_save_dir: String,
+    #[serde(default)]
+    pub launcher_dir: String,
+    #[serde(default)]
+    pub launcher_exe: String,
+    #[serde(default)]
+    pub launcher_args: String,
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub active_session: Option<ActiveSession>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -40,6 +69,10 @@ pub struct AppConfig {
     pub selected_profile_id: Option<String>,
     #[serde(default)]
     pub active_session: Option<ActiveSession>,
+    #[serde(default)]
+    pub launchers: Vec<LauncherProfile>,
+    #[serde(default)]
+    pub selected_launcher_id: Option<String>,
 }
 
 fn default_version() -> u32 {
@@ -69,6 +102,8 @@ impl Default for AppConfig {
             active_profile_id: None,
             selected_profile_id: None,
             active_session: None,
+            launchers: Vec::new(),
+            selected_launcher_id: None,
         }
     }
 }

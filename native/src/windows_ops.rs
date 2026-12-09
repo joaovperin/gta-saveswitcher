@@ -148,7 +148,7 @@ pub fn find_executables_in_dir(dir_path: &str) -> Vec<DetectedExecutable> {
     let score = |item: &DetectedExecutable| -> i32 {
         let lower = item.name.to_lowercase();
         let mut s = 0;
-        if lower == "series-x.cmd" || lower == "series-s.cmd" {
+        if lower == "series-x.cmd" || lower == "series-s.cmd" || lower == "play.cmd" {
             s += 65;
         }
         if lower.contains("launcher") {

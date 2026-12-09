@@ -76,21 +76,18 @@ class SaveSwitcher {
     }
   }
 
-  /**
-   * Resolve o caminho completo do executável do launcher a partir da configuração.
-   */
-  resolveLauncherExePath(config = null) {
-    const cfg = config || this.store.getConfig();
-    if (cfg.launcherExe) {
-      if (path.isAbsolute(cfg.launcherExe)) {
-        return cfg.launcherExe;
+  resolveLauncherExeFromParts(launcherDir = '', launcherExe = '') {
+    if (launcherExe && String(launcherExe).trim()) {
+      const exe = String(launcherExe).trim();
+      if (path.isAbsolute(exe)) {
+        return exe;
       }
-      if (cfg.launcherDir) {
-        return path.join(cfg.launcherDir, cfg.launcherExe);
+      if (launcherDir && String(launcherDir).trim()) {
+        return path.join(String(launcherDir).trim(), exe);
       }
     }
-    if (cfg.launcherDir && fs.existsSync(cfg.launcherDir)) {
-      const found = findExecutablesInDir(cfg.launcherDir);
+    if (launcherDir && String(launcherDir).trim() && fs.existsSync(launcherDir)) {
+      const found = findExecutablesInDir(launcherDir);
       if (found.length === 1) {
         return found[0].fullPath;
       }
@@ -99,10 +96,364 @@ class SaveSwitcher {
   }
 
   /**
+   * Resolve o caminho completo do executável do launcher a partir da configuração.
+   */
+  resolveLauncherExePath(config = null) {
+    const cfg = config || this.store.getConfig();
+    return this.resolveLauncherExeFromParts(cfg.launcherDir, cfg.launcherExe);
+  }
+
+  syncSelectedLauncherToTopLevel(cfg) {
+    const launchers = Array.isArray(cfg.launchers) ? cfg.launchers : [];
+    if (launchers.length === 0) {
+      cfg.launchers = [];
+      cfg.selectedLauncherId = null;
+      return cfg;
+    }
+    let selected = launchers.find((l) => l.id === cfg.selectedLauncherId) || launchers[0];
+    cfg.selectedLauncherId = selected.id;
+    cfg.gameSaveDir = selected.gameSaveDir || '';
+    cfg.launcherDir = selected.launcherDir || '';
+    cfg.launcherExe = selected.launcherExe || '';
+    cfg.launcherArgs = selected.launcherArgs || '';
+    cfg.activeProfileId = selected.activeProfileId || null;
+    cfg.activeSession = selected.activeSession || null;
+    return cfg;
+  }
+
+  syncTopLevelSessionToLaunchers(cfg) {
+    const launchers = Array.isArray(cfg.launchers) ? cfg.launchers : [];
+    if (launchers.length === 0) return cfg;
+    const normGameDir = normalizeWinPath(cfg.gameSaveDir || '');
+    for (const l of launchers) {
+      const isSel = cfg.selectedLauncherId === l.id;
+      const sameDir = normGameDir && normalizeWinPath(l.gameSaveDir || '') === normGameDir;
+      if (isSel || sameDir) {
+        l.activeProfileId = cfg.activeProfileId || null;
+        l.activeSession = cfg.activeSession || null;
+      }
+    }
+    return cfg;
+  }
+
+  validateLauncherPaths({ launcherDir = '', launcherExe = '', gameSaveDir = '', autoDetectExe = true }) {
+    let normSaveDir = '';
+    if (String(gameSaveDir || '').trim()) {
+      normSaveDir = assertSafeGameSavePath(String(gameSaveDir).trim(), this.store.dataDir);
+    }
+
+    let normLauncherDir = '';
+    if (String(launcherDir || '').trim()) {
+      const resolved = path.resolve(String(launcherDir).trim());
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        throw new AppError({
+          code: 'ERR_INVALID_LAUNCHER_DIR',
+          title: 'Pasta do Launcher inválida',
+          message: `A pasta "${resolved}" não existe ou não é um diretório válido.`,
+          suggestion: 'Use o botão "Procurar Pasta" para escolher a pasta onde o launcher está instalado.'
+        });
+      }
+      normLauncherDir = resolved;
+    }
+
+    let normLauncherExe = '';
+    const exeTrimmed = String(launcherExe || '').trim();
+    if (exeTrimmed) {
+      const full = path.isAbsolute(exeTrimmed)
+        ? exeTrimmed
+        : (normLauncherDir ? path.join(normLauncherDir, exeTrimmed) : exeTrimmed);
+      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+        throw new AppError({
+          code: 'ERR_LAUNCHER_NOT_FOUND',
+          title: 'Executável do Launcher não encontrado',
+          message: `O arquivo "${full}" não foi encontrado.`,
+          suggestion: 'Selecione um arquivo .cmd, .bat, .exe ou .lnk válido dentro da pasta do launcher.'
+        });
+      }
+      normLauncherExe = path.isAbsolute(exeTrimmed) && normLauncherDir && isSameOrSubpath(full, normLauncherDir)
+        ? path.relative(normLauncherDir, full)
+        : exeTrimmed;
+      if (!normLauncherDir) {
+        normLauncherDir = path.dirname(full);
+      }
+    } else if (autoDetectExe && normLauncherDir) {
+      const detected = findExecutablesInDir(normLauncherDir);
+      if (detected.length > 0) {
+        normLauncherExe = detected[0].relPath;
+      }
+    }
+
+    return { launcherDir: normLauncherDir, launcherExe: normLauncherExe, gameSaveDir: normSaveDir };
+  }
+
+  createLauncher({
+    name,
+    description = '',
+    color = '',
+    gameSaveDir = undefined,
+    launcherDir = '',
+    launcherExe = '',
+    launcherArgs = '',
+    selectAfterCreate = true
+  } = {}) {
+    const cfg = this.store.getConfig();
+    const launchers = Array.isArray(cfg.launchers) ? [...cfg.launchers] : [];
+
+    const cleanName = String(name || '').trim();
+    if (!cleanName || cleanName.length > 60) {
+      throw new AppError({
+        code: 'ERR_INVALID_LAUNCHER_NAME',
+        title: 'Nome do Launcher inválido',
+        message: 'Informe um nome entre 1 e 60 caracteres para identificar esta build/launcher.',
+        suggestion: 'Preencha o campo "Nome do Launcher".'
+      });
+    }
+
+    const dup = launchers.find((l) => l.name.toLowerCase() === cleanName.toLowerCase());
+    if (dup) {
+      throw new AppError({
+        code: 'ERR_DUPLICATE_LAUNCHER',
+        title: 'Já existe um launcher com este nome',
+        message: `Já existe um launcher chamado "${dup.name}".`,
+        suggestion: 'Escolha outro nome para diferenciar suas builds.'
+      });
+    }
+
+    if (!String(launcherDir || '').trim() && !String(launcherExe || '').trim()) {
+      throw new AppError({
+        code: 'ERR_INVALID_LAUNCHER_DIR',
+        title: 'Pasta ou executável do Launcher obrigatório',
+        message: 'Informe a pasta do launcher ou escolha diretamente o arquivo .cmd / .exe.',
+        suggestion: 'Clique em "Procurar Pasta" ou "Escolher arquivo" para apontar o launcher.'
+      });
+    }
+
+    const saveDirInput = gameSaveDir === undefined ? (cfg.gameSaveDir || '') : gameSaveDir;
+    const validated = this.validateLauncherPaths({
+      launcherDir,
+      launcherExe,
+      gameSaveDir: saveDirInput,
+      autoDetectExe: true
+    });
+
+    const normNewSave = normalizeWinPath(validated.gameSaveDir);
+    let inheritedActiveProfile = null;
+    let inheritedSession = null;
+    if (normNewSave) {
+      const same = launchers.find((l) => normalizeWinPath(l.gameSaveDir || '') === normNewSave);
+      if (same) {
+        inheritedActiveProfile = same.activeProfileId || null;
+        inheritedSession = same.activeSession || null;
+      } else if (normalizeWinPath(cfg.gameSaveDir || '') === normNewSave) {
+        inheritedActiveProfile = cfg.activeProfileId || null;
+        inheritedSession = cfg.activeSession || null;
+      }
+    }
+
+    const now = new Date().toISOString();
+    const id = `${slugify(cleanName)}-${crypto.randomBytes(3).toString('hex')}`;
+    const launcher = {
+      id,
+      name: cleanName,
+      description: String(description || '').trim(),
+      color: (color && String(color).trim()) || PROFILE_COLORS[launchers.length % PROFILE_COLORS.length],
+      gameSaveDir: validated.gameSaveDir,
+      launcherDir: validated.launcherDir,
+      launcherExe: validated.launcherExe,
+      launcherArgs: String(launcherArgs || '').trim(),
+      activeProfileId: inheritedActiveProfile,
+      activeSession: inheritedSession,
+      createdAt: now,
+      updatedAt: now,
+      lastUsedAt: null
+    };
+
+    const shouldSelect = selectAfterCreate !== false || launchers.length === 0;
+    launchers.push(launcher);
+    cfg.launchers = launchers;
+    if (shouldSelect) {
+      cfg.selectedLauncherId = id;
+      this.syncSelectedLauncherToTopLevel(cfg);
+    }
+    this.store.saveConfig(cfg);
+    this.logger.info('LAUNCHER_CREATED', `Launcher "${launcher.name}" criado.`, {
+      launcherId: launcher.id,
+      launcherDir: launcher.launcherDir,
+      launcherExe: launcher.launcherExe,
+      gameSaveDir: launcher.gameSaveDir
+    });
+    return launcher;
+  }
+
+  updateLauncher(launcherId, input = {}) {
+    const cfg = this.store.getConfig();
+    const launchers = Array.isArray(cfg.launchers) ? [...cfg.launchers] : [];
+    const idx = launchers.findIndex((l) => l.id === launcherId);
+    if (idx === -1) {
+      throw new AppError({
+        code: 'ERR_LAUNCHER_PROFILE_NOT_FOUND',
+        title: 'Launcher não encontrado',
+        message: `O perfil de launcher "${launcherId}" não foi encontrado.`,
+        statusCode: 404
+      });
+    }
+
+    const next = { ...launchers[idx] };
+    if (input.name !== undefined) {
+      const cleanName = String(input.name).trim();
+      if (!cleanName || cleanName.length > 60) {
+        throw new AppError({
+          code: 'ERR_INVALID_LAUNCHER_NAME',
+          title: 'Nome do Launcher inválido',
+          message: 'O nome deve ter entre 1 e 60 caracteres.'
+        });
+      }
+      const dup = launchers.find((l) => l.id !== launcherId && l.name.toLowerCase() === cleanName.toLowerCase());
+      if (dup) {
+        throw new AppError({
+          code: 'ERR_DUPLICATE_LAUNCHER',
+          title: 'Nome já utilizado',
+          message: `Outro launcher já se chama "${dup.name}".`
+        });
+      }
+      next.name = cleanName;
+    }
+    if (input.description !== undefined) {
+      next.description = String(input.description || '').trim();
+    }
+    if (input.color !== undefined && String(input.color).trim()) {
+      next.color = String(input.color).trim();
+    }
+    if (input.launcherArgs !== undefined) {
+      next.launcherArgs = String(input.launcherArgs || '').trim();
+    }
+
+    const dirRaw = input.launcherDir !== undefined ? input.launcherDir : next.launcherDir;
+    const exeSent = input.launcherExe !== undefined;
+    const exeRaw = exeSent
+      ? input.launcherExe
+      : (input.launcherDir !== undefined && normalizeWinPath(dirRaw) !== normalizeWinPath(next.launcherDir) ? '' : next.launcherExe);
+    const saveRaw = input.gameSaveDir !== undefined ? input.gameSaveDir : next.gameSaveDir;
+
+    const oldSaveNorm = normalizeWinPath(next.gameSaveDir || '');
+    const validated = this.validateLauncherPaths({
+      launcherDir: dirRaw,
+      launcherExe: exeRaw,
+      gameSaveDir: saveRaw,
+      autoDetectExe: !exeSent
+    });
+
+    next.launcherDir = validated.launcherDir;
+    next.launcherExe = validated.launcherExe;
+    next.gameSaveDir = validated.gameSaveDir;
+
+    const newSaveNorm = normalizeWinPath(next.gameSaveDir || '');
+    if (oldSaveNorm !== newSaveNorm) {
+      const same = newSaveNorm
+        ? launchers.find((l) => l.id !== launcherId && normalizeWinPath(l.gameSaveDir || '') === newSaveNorm)
+        : null;
+      next.activeProfileId = same ? (same.activeProfileId || null) : null;
+      next.activeSession = same ? (same.activeSession || null) : null;
+    }
+
+    next.updatedAt = new Date().toISOString();
+    launchers[idx] = next;
+    cfg.launchers = launchers;
+    if (cfg.selectedLauncherId === launcherId) {
+      this.syncSelectedLauncherToTopLevel(cfg);
+    }
+    this.store.saveConfig(cfg);
+    this.logger.info('LAUNCHER_UPDATED', `Launcher "${next.name}" atualizado.`, { launcherId });
+    return next;
+  }
+
+  duplicateLauncher(launcherId, newName = '') {
+    const cfg = this.store.getConfig();
+    const launchers = Array.isArray(cfg.launchers) ? cfg.launchers : [];
+    const src = launchers.find((l) => l.id === launcherId);
+    if (!src) {
+      throw new AppError({
+        code: 'ERR_LAUNCHER_PROFILE_NOT_FOUND',
+        title: 'Launcher não encontrado',
+        message: `O perfil de launcher "${launcherId}" não foi encontrado.`,
+        statusCode: 404
+      });
+    }
+    let candidate = (newName && String(newName).trim()) || `${src.name} (Cópia)`;
+    let suffix = 2;
+    while (launchers.some((l) => l.name.toLowerCase() === candidate.toLowerCase())) {
+      candidate = `${src.name} (Cópia ${suffix})`;
+      suffix += 1;
+    }
+    return this.createLauncher({
+      name: candidate,
+      description: src.description,
+      gameSaveDir: src.gameSaveDir,
+      launcherDir: src.launcherDir,
+      launcherExe: src.launcherExe,
+      launcherArgs: src.launcherArgs,
+      selectAfterCreate: false
+    });
+  }
+
+  selectLauncher(launcherId) {
+    const cfg = this.store.getConfig();
+    const launchers = Array.isArray(cfg.launchers) ? cfg.launchers : [];
+    const found = launchers.find((l) => l.id === launcherId);
+    if (!found) {
+      throw new AppError({
+        code: 'ERR_LAUNCHER_PROFILE_NOT_FOUND',
+        title: 'Launcher não encontrado',
+        message: `O perfil de launcher "${launcherId}" não foi encontrado.`,
+        statusCode: 404
+      });
+    }
+    cfg.selectedLauncherId = found.id;
+    this.syncSelectedLauncherToTopLevel(cfg);
+    this.store.saveConfig(cfg);
+    this.logger.info('LAUNCHER_SELECTED', `Launcher selecionado: "${found.name}".`, {
+      launcherId: found.id,
+      launcherExe: found.launcherExe,
+      gameSaveDir: found.gameSaveDir
+    });
+    return found;
+  }
+
+  deleteLauncher(launcherId) {
+    const cfg = this.store.getConfig();
+    const launchers = Array.isArray(cfg.launchers) ? [...cfg.launchers] : [];
+    const idx = launchers.findIndex((l) => l.id === launcherId);
+    if (idx === -1) {
+      throw new AppError({
+        code: 'ERR_LAUNCHER_PROFILE_NOT_FOUND',
+        title: 'Launcher não encontrado',
+        message: `O perfil de launcher "${launcherId}" não foi encontrado.`,
+        statusCode: 404
+      });
+    }
+    const [removed] = launchers.splice(idx, 1);
+    cfg.launchers = launchers;
+    if (cfg.selectedLauncherId === launcherId) {
+      if (launchers.length > 0) {
+        cfg.selectedLauncherId = launchers[0].id;
+        this.syncSelectedLauncherToTopLevel(cfg);
+      } else {
+        cfg.selectedLauncherId = null;
+      }
+    }
+    this.store.saveConfig(cfg);
+    this.logger.info('LAUNCHER_DELETED', `Launcher "${removed.name}" excluído.`, { launcherId });
+    return removed;
+  }
+
+  /**
    * Retorna estado completo do aplicativo para a interface.
    */
   getState() {
     const config = this.store.getConfig();
+    if (Array.isArray(config.launchers) && config.launchers.length > 0) {
+      this.syncSelectedLauncherToTopLevel(config);
+    }
     const rawProfiles = this.store.listProfilesRaw();
     const backups = this.store.listBackupsRaw();
 
@@ -135,6 +486,41 @@ class SaveSwitcher {
       ? findExecutablesInDir(config.launcherDir)
       : [];
     const resolvedLauncherExe = this.resolveLauncherExePath(config);
+    const rawLaunchers = Array.isArray(config.launchers) ? config.launchers : [];
+    const selectedLauncherObj = rawLaunchers.find((l) => l.id === config.selectedLauncherId) || null;
+
+    const launchers = rawLaunchers.map((l) => {
+      const lResolved = this.resolveLauncherExeFromParts(l.launcherDir, l.launcherExe);
+      const lSaveConfigured = Boolean(l.gameSaveDir && String(l.gameSaveDir).trim());
+      let lSaveExists = false;
+      let lSaveType = 'unconfigured';
+      let lLinkedProfileName = null;
+      if (lSaveConfigured) {
+        const info = inspectPath(l.gameSaveDir);
+        lSaveExists = info.exists;
+        lSaveType = info.type;
+        if (info.type === 'junction' && info.target) {
+          const normTarget = normalizeWinPath(info.target);
+          for (const p of rawProfiles) {
+            if (normalizeWinPath(this.store.getProfileSaveDir(p.id)) === normTarget) {
+              lLinkedProfileName = p.name;
+              break;
+            }
+          }
+        }
+      }
+      return {
+        ...l,
+        isSelected: config.selectedLauncherId === l.id,
+        resolvedExe: lResolved,
+        exeExists: Boolean(lResolved && fs.existsSync(lResolved)),
+        dirExists: Boolean(l.launcherDir && fs.existsSync(l.launcherDir)),
+        gameSaveConfigured: lSaveConfigured,
+        gameSaveExists: lSaveExists,
+        gameSaveType: lSaveType,
+        linkedProfileName: lLinkedProfileName
+      };
+    });
 
     return {
       dataDir: this.store.dataDir,
@@ -142,7 +528,11 @@ class SaveSwitcher {
       backupsDir: this.store.backupsDir,
       logsFile: this.logger.logFile,
       config,
+      selectedLauncherId: config.selectedLauncherId || null,
+      launchers,
       launcherStatus: {
+        selectedLauncherId: config.selectedLauncherId || null,
+        selectedLauncherName: selectedLauncherObj ? selectedLauncherObj.name : null,
         dirConfigured: Boolean(config.launcherDir),
         dirExists: Boolean(config.launcherDir && fs.existsSync(config.launcherDir)),
         resolvedExe: resolvedLauncherExe,
@@ -351,6 +741,48 @@ class SaveSwitcher {
       } else {
         this.store.requireProfile(input.selectedProfileId);
         next.selectedProfileId = input.selectedProfileId;
+      }
+    }
+
+    if (input.selectedLauncherId !== undefined) {
+      if (input.selectedLauncherId === null || input.selectedLauncherId === '') {
+        next.selectedLauncherId = null;
+      } else {
+        const launchers = Array.isArray(next.launchers) ? next.launchers : [];
+        if (!launchers.some((l) => l.id === input.selectedLauncherId)) {
+          throw new AppError({
+            code: 'ERR_LAUNCHER_PROFILE_NOT_FOUND',
+            title: 'Launcher não encontrado',
+            message: `O perfil de launcher "${input.selectedLauncherId}" não foi encontrado.`,
+            statusCode: 404
+          });
+        }
+        next.selectedLauncherId = input.selectedLauncherId;
+        this.syncSelectedLauncherToTopLevel(next);
+      }
+    }
+
+    const touchedLauncherFields =
+      typeof input.gameSaveDir === 'string' ||
+      typeof input.launcherDir === 'string' ||
+      typeof input.launcherExe === 'string' ||
+      typeof input.launcherArgs === 'string';
+
+    if (touchedLauncherFields && next.selectedLauncherId && Array.isArray(next.launchers)) {
+      const sel = next.launchers.find((l) => l.id === next.selectedLauncherId);
+      if (sel) {
+        const oldSaveNorm = normalizeWinPath(sel.gameSaveDir || '');
+        sel.gameSaveDir = next.gameSaveDir;
+        sel.launcherDir = next.launcherDir;
+        sel.launcherExe = next.launcherExe;
+        sel.launcherArgs = next.launcherArgs;
+        sel.updatedAt = new Date().toISOString();
+        if (oldSaveNorm !== normalizeWinPath(sel.gameSaveDir || '')) {
+          sel.activeProfileId = null;
+          sel.activeSession = null;
+          next.activeProfileId = null;
+          next.activeSession = null;
+        }
       }
     }
 
@@ -648,28 +1080,47 @@ class SaveSwitcher {
         });
       }
 
-      // Se a pasta do jogo for um Junction apontando para este perfil, remove APENAS o link primeiro
-      if (config.gameSaveDir) {
-        const gameInfo = inspectPath(config.gameSaveDir);
+      // Se alguma pasta de save configurada (global ou de qualquer launcher) for um Junction apontando para este perfil, remove APENAS o link primeiro
+      const saveDirsToCheck = [];
+      if (config.gameSaveDir) saveDirsToCheck.push(config.gameSaveDir);
+      for (const l of (config.launchers || [])) {
+        if (l.gameSaveDir && !saveDirsToCheck.some((d) => normalizeWinPath(d) === normalizeWinPath(l.gameSaveDir))) {
+          saveDirsToCheck.push(l.gameSaveDir);
+        }
+      }
+      for (const dirStr of saveDirsToCheck) {
+        const gameInfo = inspectPath(dirStr);
         if (gameInfo.type === 'junction' && gameInfo.target &&
             normalizeWinPath(gameInfo.target) === normalizeWinPath(profileSaveDir)) {
-          removeJunctionOnly(config.gameSaveDir);
+          removeJunctionOnly(dirStr);
         }
       }
 
       removeRealDirectory(profileRoot);
 
-      const updates = {};
-      if (config.activeProfileId === profileId) {
-        updates.activeProfileId = null;
-        updates.activeSession = null;
+      const nextCfg = this.store.getConfig();
+      let changed = false;
+      if (nextCfg.activeProfileId === profileId) {
+        nextCfg.activeProfileId = null;
+        nextCfg.activeSession = null;
+        changed = true;
       }
-      if (config.selectedProfileId === profileId) {
+      if (Array.isArray(nextCfg.launchers)) {
+        for (const l of nextCfg.launchers) {
+          if (l.activeProfileId === profileId) {
+            l.activeProfileId = null;
+            l.activeSession = null;
+            changed = true;
+          }
+        }
+      }
+      if (nextCfg.selectedProfileId === profileId) {
         const remaining = this.store.listProfilesRaw();
-        updates.selectedProfileId = remaining.length > 0 ? remaining[0].id : null;
+        nextCfg.selectedProfileId = remaining.length > 0 ? remaining[0].id : null;
+        changed = true;
       }
-      if (Object.keys(updates).length > 0) {
-        this.store.updateConfig(updates);
+      if (changed) {
+        this.store.saveConfig(nextCfg);
       }
 
       this.logger.info('PROFILE_DELETED', `Perfil "${profile.name}" excluído.`, {
@@ -1343,15 +1794,16 @@ class SaveSwitcher {
       });
 
       const updatedFp = buildDirectoryFingerprint(gameSaveDir);
-      this.store.updateConfig({
-        activeSession: {
-          profileId: profile.id,
-          profileName: profile.name,
-          appliedAt: new Date().toISOString(),
-          mode: 'copy',
-          fingerprint: updatedFp
-        }
-      });
+      const nextCfg = this.store.getConfig();
+      nextCfg.activeSession = {
+        profileId: profile.id,
+        profileName: profile.name,
+        appliedAt: new Date().toISOString(),
+        mode: 'copy',
+        fingerprint: updatedFp
+      };
+      this.syncTopLevelSessionToLaunchers(nextCfg);
+      this.store.saveConfig(nextCfg);
 
       this.logger.info('SESSION_SYNCED', `Progresso sincronizado com sucesso para "${profile.name}".`, {
         profileId: profile.id,
@@ -1371,11 +1823,32 @@ class SaveSwitcher {
     });
   }
 
+  applyRequestedLauncherOverride(options = {}) {
+    const lid = options && typeof options.launcherId === 'string' ? options.launcherId.trim() : '';
+    if (!lid) return;
+    const cfg = this.store.getConfig();
+    if (cfg.selectedLauncherId !== lid) {
+      const launchers = Array.isArray(cfg.launchers) ? cfg.launchers : [];
+      if (!launchers.some((l) => l.id === lid)) {
+        throw new AppError({
+          code: 'ERR_LAUNCHER_PROFILE_NOT_FOUND',
+          title: 'Launcher selecionado não encontrado',
+          message: `O perfil de launcher "${lid}" não existe mais.`,
+          statusCode: 404
+        });
+      }
+      cfg.selectedLauncherId = lid;
+      this.syncSelectedLauncherToTopLevel(cfg);
+      this.store.saveConfig(cfg);
+    }
+  }
+
   /**
    * Troca/aplica o perfil selecionado na pasta de saves do jogo.
    */
   async switchProfile(profileId, options = {}) {
     return this.withLock('trocar o perfil de save', async () => {
+      this.applyRequestedLauncherOverride(options);
       return this.switchProfileUnlocked(profileId, options);
     });
   }
@@ -1385,6 +1858,7 @@ class SaveSwitcher {
    */
   async playProfile(profileId, options = {}) {
     return this.withLock('iniciar o jogo com o perfil selecionado', async () => {
+      this.applyRequestedLauncherOverride(options);
       const config = this.store.getConfig();
       const launcherExePath = this.resolveLauncherExePath(config);
 
@@ -1395,8 +1869,8 @@ class SaveSwitcher {
           title: 'Launcher não configurado ou não encontrado',
           message: launcherExePath
             ? `O executável do launcher ("${launcherExePath}") não foi encontrado.`
-            : 'Você ainda não apontou a pasta/executável do Launcher nas Configurações.',
-          suggestion: 'Vá na aba "Configurações", selecione a pasta do Launcher e o arquivo .exe, salve e clique em Jogar novamente. (Se quiser apenas trocar o save sem abrir o jogo, use o botão "Aplicar Save".)'
+            : 'Você ainda não apontou a pasta/executável do Launcher nas Configurações ou na aba Launchers.',
+          suggestion: 'Vá na aba "Launchers" ou "Configurações", selecione a pasta do Launcher e o arquivo .cmd/.exe, salve e clique em Jogar novamente. (Se quiser apenas trocar o save sem abrir o jogo, use o botão "Aplicar Save".)'
         });
       }
 
@@ -1409,9 +1883,19 @@ class SaveSwitcher {
         return switchResult;
       }
 
-      const launched = this.launcherRunner(launcherExePath, config.launcherDir, config.launcherArgs || '');
-      switchResult.steps.push(`Launcher iniciado: ${path.basename(launcherExePath)}`);
-      this.logger.info('GAME_LAUNCHED', `Launcher iniciado com o perfil "${switchResult.profile.name}".`, {
+      const freshCfg = this.store.getConfig();
+      const launched = this.launcherRunner(launcherExePath, freshCfg.launcherDir, freshCfg.launcherArgs || '');
+      let launcherLabel = path.basename(launcherExePath);
+      if (freshCfg.selectedLauncherId && Array.isArray(freshCfg.launchers)) {
+        const sel = freshCfg.launchers.find((l) => l.id === freshCfg.selectedLauncherId);
+        if (sel) {
+          sel.lastUsedAt = new Date().toISOString();
+          launcherLabel = `${sel.name} (${path.basename(launcherExePath)})`;
+          this.store.saveConfig(freshCfg);
+        }
+      }
+      switchResult.steps.push(`Launcher iniciado: ${launcherLabel}`);
+      this.logger.info('GAME_LAUNCHED', `Launcher iniciado (${launcherLabel}) com o perfil "${switchResult.profile.name}".`, {
         profileId: switchResult.profile.id,
         executable: launcherExePath,
         pid: launched.pid
@@ -1627,17 +2111,18 @@ class SaveSwitcher {
     targetProfile.updatedAt = nowIso;
     this.store.saveProfileMeta(targetProfile);
 
-    this.store.updateConfig({
-      activeProfileId: targetProfile.id,
-      selectedProfileId: targetProfile.id,
-      activeSession: {
-        profileId: targetProfile.id,
-        profileName: targetProfile.name,
-        appliedAt: nowIso,
-        mode: config.switchMode,
-        fingerprint: sessionFingerprint
-      }
-    });
+    const nextCfg = this.store.getConfig();
+    nextCfg.activeProfileId = targetProfile.id;
+    nextCfg.selectedProfileId = targetProfile.id;
+    nextCfg.activeSession = {
+      profileId: targetProfile.id,
+      profileName: targetProfile.name,
+      appliedAt: nowIso,
+      mode: config.switchMode,
+      fingerprint: sessionFingerprint
+    };
+    this.syncTopLevelSessionToLaunchers(nextCfg);
+    this.store.saveConfig(nextCfg);
 
     this.logger.info('PROFILE_SWITCHED', `Perfil "${targetProfile.name}" ativado (${config.switchMode}).`, {
       profileId: targetProfile.id,

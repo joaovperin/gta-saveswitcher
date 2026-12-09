@@ -17,7 +17,9 @@ const DEFAULT_CONFIG = {
   maxAutoBackups: 25,
   activeProfileId: null,
   selectedProfileId: null,
-  activeSession: null // { profileId, profileName, appliedAt, mode, fingerprint }
+  activeSession: null, // { profileId, profileName, appliedAt, mode, fingerprint }
+  launchers: [],
+  selectedLauncherId: null
 };
 
 class AppStore {

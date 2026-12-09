@@ -223,6 +223,11 @@ fn handle_api(
             Ok((201, res))
         }
 
+        ("POST", "/api/launchers") => {
+            let launcher = switcher.create_launcher(&body)?;
+            Ok((201, json!({ "ok": true, "launcher": launcher, "state": switcher.get_state()? })))
+        }
+
         ("POST", "/api/sync-session") => {
             let mut res = switcher.sync_current_session(&body)?;
             if let Some(obj) = res.as_object_mut() {
@@ -285,6 +290,34 @@ fn handle_api(
                     obj.insert("state".into(), switcher.get_state()?);
                 }
                 return Ok((if action == "duplicate" { 201 } else { 200 }, res));
+            }
+
+            if segs.len() == 3 && segs[0] == "api" && segs[1] == "launchers" {
+                let id = url_decode(segs[2]);
+                if method == "PUT" {
+                    let launcher = switcher.update_launcher(&id, &body)?;
+                    return Ok((200, json!({ "ok": true, "launcher": launcher, "state": switcher.get_state()? })));
+                }
+                if method == "DELETE" {
+                    let deleted = switcher.delete_launcher(&id)?;
+                    return Ok((200, json!({ "ok": true, "deletedLauncher": deleted, "state": switcher.get_state()? })));
+                }
+            }
+
+            if segs.len() == 4 && segs[0] == "api" && segs[1] == "launchers" && method == "POST" {
+                let id = url_decode(segs[2]);
+                let action = segs[3];
+                return match action {
+                    "select" => {
+                        let launcher = switcher.select_launcher(&id)?;
+                        Ok((200, json!({ "ok": true, "launcher": launcher, "state": switcher.get_state()? })))
+                    }
+                    "duplicate" => {
+                        let launcher = switcher.duplicate_launcher(&id, body.get("name").and_then(|v| v.as_str()))?;
+                        Ok((201, json!({ "ok": true, "launcher": launcher, "state": switcher.get_state()? })))
+                    }
+                    _ => Err(AppError::new("ERR_NOT_FOUND", "Rota não encontrada", path).with_status(404)),
+                };
             }
 
             if segs.len() == 4 && segs[0] == "api" && segs[1] == "backups" && segs[3] == "restore" && method == "POST" {

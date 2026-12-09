@@ -481,6 +481,45 @@ body {
   flex-direction: column;
   gap: 9px;
   align-items: stretch;
+  min-width: 240px;
+}
+
+.hero-launcher-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hero-launcher-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  color: var(--vice-cyan);
+  font-weight: 700;
+}
+
+.hero-launcher-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.hero-launcher-row select {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  background: rgba(16, 14, 29, 0.9);
+  border-color: rgba(0, 229, 255, 0.35);
+}
+
+.hero-launcher-row select:focus {
+  border-color: var(--vice-pink);
+}
+
+.hero-launcher-row .btn {
+  padding: 7px 10px;
 }
 
 .hero-subactions {
@@ -1204,4 +1243,78 @@ select:focus {
   padding: 34px 20px;
   text-align: center;
   color: var(--text-muted);
+}
+
+/* LAUNCHERS GRID */
+.launchers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(335px, 1fr));
+  gap: 14px;
+}
+
+.launcher-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  cursor: pointer;
+  transition: all 0.16s ease;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.launcher-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: var(--card-accent, var(--vice-cyan));
+}
+
+.launcher-card:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border-strong);
+  transform: translateY(-2px);
+}
+
+.launcher-card.selected {
+  border-color: var(--vice-cyan);
+  box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.4), 0 10px 24px rgba(0, 0, 0, 0.35);
+}
+
+.launcher-card-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-size: 0.79rem;
+}
+
+.launcher-path-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.launcher-path-label {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.launcher-path-val {
+  color: var(--text);
+  font-family: Consolas, 'Cascadia Code', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

@@ -211,7 +211,7 @@ function findExecutablesInDir(dirPath) {
   const priorityScore = (item) => {
     const lower = item.name.toLowerCase();
     let score = 0;
-    if (lower === 'series-x.cmd' || lower === 'series-s.cmd') score += 65;
+    if (lower === 'series-x.cmd' || lower === 'series-s.cmd' || lower === 'play.cmd') score += 65;
     if (lower.includes('launcher')) score += 50;
     if (lower.includes('gta')) score += 40;
     if (lower.includes('rockstar')) score += 35;
