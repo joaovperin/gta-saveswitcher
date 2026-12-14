@@ -13,6 +13,144 @@ const PROFILE_COLORS: [&str; 6] = [
     "#ff2e93", "#00e5ff", "#ff9f1c", "#9b5de5", "#00f5a0", "#ff595e",
 ];
 
+const TRUEKEYS_MAIN_DLL: &str = "amd_fidelityfx_loader_xbox.dll";
+const TRUEKEYS_ORIG_DLL: &str = "amd_fidelityfx_loader_xbox_original.dll";
+const TRUEKEYS_STASHED_DLL: &str = "amd_fidelityfx_loader_xbox_truekeys.dll";
+const TRUEKEYS_EXPORT_MARKER: &[u8] = b"truekeys_dll_main";
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        if let Some(pos) = haystack[i..=limit].iter().position(|&b| b == first) {
+            let idx = i + pos;
+            if &haystack[idx..idx + needle.len()] == needle {
+                return true;
+            }
+            i = idx + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_truekeys_dll(path: &Path) -> bool {
+    match fs::read(path) {
+        Ok(bytes) => contains_subslice(&bytes, TRUEKEYS_EXPORT_MARKER),
+        Err(_) => false,
+    }
+}
+
+fn resolve_game_dir_for_launcher(launcher_dir: &str) -> Option<PathBuf> {
+    let trimmed = launcher_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = Path::new(trimmed);
+    if !base.is_dir() {
+        return None;
+    }
+
+    // 1) GimzzyLarp: game-dir.txt
+    let game_dir_txt = base.join("game-dir.txt");
+    if let Ok(content) = fs::read_to_string(&game_dir_txt) {
+        if let Some(first_line) = content
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(|l| l.trim().trim_matches('"'))
+            .find(|l| !l.is_empty())
+        {
+            let p = PathBuf::from(first_line);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+
+    // 2) CNF larp: options.ini (game_dir = ...)
+    let options_ini = base.join("options.ini");
+    if let Ok(content) = fs::read_to_string(&options_ini) {
+        for raw_line in content.trim_start_matches('\u{feff}').lines() {
+            let clean = raw_line.split([';', '#']).next().unwrap_or("").trim();
+            if let Some((k, v)) = clean.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("game_dir") {
+                    let val = v.trim().trim_matches('"');
+                    if !val.is_empty() {
+                        let p = PathBuf::from(val);
+                        if p.is_dir() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) Launcher dir itself is the game dir
+    if base.join("game_scarlett_master.exe").is_file() || base.join(TRUEKEYS_MAIN_DLL).is_file() {
+        return Some(base.to_path_buf());
+    }
+
+    // 4) Fallback: immediate sibling directory containing game_scarlett_master.exe
+    if let Some(parent) = base.parent() {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let candidate = entry.path();
+                if candidate.is_dir() && candidate.join("game_scarlett_master.exe").is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn inspect_truekeys_in_game_dir(game_dir: Option<&Path>, disable_on_play: bool) -> Value {
+    let Some(dir) = game_dir else {
+        return json!({
+            "gameDir": Value::Null,
+            "installed": false,
+            "state": "not_installed",
+            "disableOnPlay": disable_on_play
+        });
+    };
+
+    let main_dll = dir.join(TRUEKEYS_MAIN_DLL);
+    let orig_dll = dir.join(TRUEKEYS_ORIG_DLL);
+    let stashed_dll = dir.join(TRUEKEYS_STASHED_DLL);
+
+    let main_exists = main_dll.is_file();
+    let orig_exists = orig_dll.is_file();
+    let stashed_exists = stashed_dll.is_file();
+
+    let main_is_tk = main_exists && is_truekeys_dll(&main_dll);
+    let orig_is_tk = orig_exists && is_truekeys_dll(&orig_dll);
+    let stashed_is_tk = stashed_exists && is_truekeys_dll(&stashed_dll);
+
+    let (state, installed) = if main_is_tk && orig_exists && !orig_is_tk {
+        ("enabled", true)
+    } else if main_exists && !main_is_tk && stashed_is_tk {
+        ("disabled", true)
+    } else if !main_is_tk && !orig_exists && !stashed_exists {
+        ("not_installed", false)
+    } else {
+        ("unknown", main_is_tk || stashed_is_tk)
+    };
+
+    json!({
+        "gameDir": dir.to_string_lossy(),
+        "installed": installed,
+        "state": state,
+        "disableOnPlay": disable_on_play
+    })
+}
+
 pub struct SaveSwitcher {
     pub store: AppStore,
     pub logger: Logger,
@@ -72,6 +210,7 @@ impl SaveSwitcher {
         cfg.launcher_dir = selected.launcher_dir;
         cfg.launcher_exe = selected.launcher_exe;
         cfg.launcher_args = selected.launcher_args;
+        cfg.disable_true_keys = selected.disable_true_keys;
         cfg.active_profile_id = selected.active_profile_id;
         cfg.active_session = selected.active_session;
     }
@@ -226,6 +365,10 @@ impl SaveSwitcher {
             .unwrap_or("")
             .trim()
             .to_string();
+        let disable_true_keys = input
+            .get("disableTrueKeys")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let game_save_dir_raw = match input.get("gameSaveDir").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
             None => cfg.game_save_dir.clone(),
@@ -275,6 +418,7 @@ impl SaveSwitcher {
             launcher_dir: norm_dir,
             launcher_exe: norm_exe,
             launcher_args,
+            disable_true_keys,
             active_profile_id: inherited_active_profile,
             active_session: inherited_session,
             created_at: now.clone(),
@@ -357,6 +501,9 @@ impl SaveSwitcher {
         if let Some(args) = input.get("launcherArgs").and_then(|v| v.as_str()) {
             next.launcher_args = args.trim().to_string();
         }
+        if let Some(dtk) = input.get("disableTrueKeys").and_then(|v| v.as_bool()) {
+            next.disable_true_keys = dtk;
+        }
 
         let new_dir_raw = input
             .get("launcherDir")
@@ -411,7 +558,10 @@ impl SaveSwitcher {
         if cfg.selected_launcher_id.as_deref() == Some(launcher_id) {
             Self::sync_selected_launcher_to_top_level(&mut cfg);
         }
-        self.store.save_config(&cfg)?;
+        let saved = self.store.save_config(&cfg)?;
+        if cfg.selected_launcher_id.as_deref() == Some(launcher_id) && input.get("disableTrueKeys").is_some() {
+            let _ = self.apply_truekeys_preference(&saved, saved.disable_true_keys, false, false);
+        }
         self.logger.info(
             "LAUNCHER_UPDATED",
             &format!("Launcher \"{}\" atualizado.", next.name),
@@ -463,6 +613,7 @@ impl SaveSwitcher {
             "launcherDir": src.launcher_dir,
             "launcherExe": src.launcher_exe,
             "launcherArgs": src.launcher_args,
+            "disableTrueKeys": src.disable_true_keys,
             "selectAfterCreate": false
         }))
     }
@@ -652,6 +803,7 @@ impl SaveSwitcher {
                 "launcherDir": l.launcher_dir,
                 "launcherExe": l.launcher_exe,
                 "launcherArgs": l.launcher_args,
+                "disableTrueKeys": l.disable_true_keys,
                 "activeProfileId": l.active_profile_id,
                 "createdAt": l.created_at,
                 "updatedAt": l.updated_at,
@@ -687,7 +839,11 @@ impl SaveSwitcher {
             })
             .collect();
 
+        let game_dir_opt = resolve_game_dir_for_launcher(&config.launcher_dir);
+        let true_keys_status = inspect_truekeys_in_game_dir(game_dir_opt.as_deref(), config.disable_true_keys);
+
         Ok(json!({
+            "appVersion": env!("CARGO_PKG_VERSION"),
             "dataDir": self.store.data_dir.to_string_lossy(),
             "profilesDir": self.store.profiles_dir.to_string_lossy(),
             "backupsDir": self.store.backups_dir.to_string_lossy(),
@@ -704,6 +860,7 @@ impl SaveSwitcher {
                 "exeExists": !resolved_exe.is_empty() && Path::new(&resolved_exe).exists(),
                 "detectedExecutables": detected_exes
             },
+            "trueKeysStatus": true_keys_status,
             "gameSaveStatus": game_status,
             "profiles": profiles_json,
             "backups": backups_json
@@ -898,6 +1055,9 @@ impl SaveSwitcher {
         if let Some(args) = input.get("launcherArgs").and_then(|v| v.as_str()) {
             next.launcher_args = args.trim().to_string();
         }
+        if let Some(dtk) = input.get("disableTrueKeys").and_then(|v| v.as_bool()) {
+            next.disable_true_keys = dtk;
+        }
 
         if let Some(mode) = input.get("switchMode").and_then(|v| v.as_str()) {
             if mode == "junction" || mode == "copy" {
@@ -953,7 +1113,8 @@ impl SaveSwitcher {
         let touched_launcher_fields = input.get("gameSaveDir").is_some()
             || input.get("launcherDir").is_some()
             || input.get("launcherExe").is_some()
-            || input.get("launcherArgs").is_some();
+            || input.get("launcherArgs").is_some()
+            || input.get("disableTrueKeys").is_some();
 
         if touched_launcher_fields {
             if let Some(ref sel_id) = next.selected_launcher_id {
@@ -963,6 +1124,7 @@ impl SaveSwitcher {
                     l.launcher_dir = next.launcher_dir.clone();
                     l.launcher_exe = next.launcher_exe.clone();
                     l.launcher_args = next.launcher_args.clone();
+                    l.disable_true_keys = next.disable_true_keys;
                     l.updated_at = Utc::now().to_rfc3339();
                     if old_save_norm != normalize_win_path(&l.game_save_dir) {
                         l.active_profile_id = None;
@@ -975,6 +1137,9 @@ impl SaveSwitcher {
         }
 
         let saved = self.store.save_config(&next)?;
+        if input.get("disableTrueKeys").is_some() {
+            let _ = self.apply_truekeys_preference(&saved, saved.disable_true_keys, false, false);
+        }
         self.logger.info(
             "SETTINGS_UPDATED",
             "Configurações atualizadas com sucesso.",
@@ -2023,6 +2188,122 @@ impl SaveSwitcher {
         self.switch_profile_unlocked(profile_id, input, "PRE_SWITCH")
     }
 
+    fn apply_truekeys_preference(
+        &self,
+        cfg: &AppConfig,
+        disable_true_keys: bool,
+        ignore_running: bool,
+        fail_if_running: bool,
+    ) -> Result<Option<String>, AppError> {
+        let Some(game_dir) = resolve_game_dir_for_launcher(&cfg.launcher_dir) else {
+            return Ok(None);
+        };
+        let status = inspect_truekeys_in_game_dir(Some(&game_dir), disable_true_keys);
+        let state = status.get("state").and_then(|v| v.as_str()).unwrap_or("not_installed");
+
+        let main_dll = game_dir.join(TRUEKEYS_MAIN_DLL);
+        let orig_dll = game_dir.join(TRUEKEYS_ORIG_DLL);
+        let stashed_dll = game_dir.join(TRUEKEYS_STASHED_DLL);
+
+        match (state, disable_true_keys) {
+            ("enabled", true) => {
+                if !ignore_running {
+                    let running = detect_running_game_processes(&self.resolve_launcher_exe(cfg));
+                    if !running.is_empty() {
+                        if fail_if_running {
+                            return Err(AppError::new(
+                                "ERR_GAME_RUNNING",
+                                "Feche o jogo para alternar o TrueKeys",
+                                format!("Processo(s) em execução: {}. Não é possível desabilitar o TrueKeys com o jogo aberto.", running.join(", ")),
+                            )
+                            .with_status(409)
+                            .with_suggestion("Feche o GTA VI / larp primeiro e tente novamente."));
+                        }
+                        return Ok(None);
+                    }
+                }
+                if stashed_dll.exists() {
+                    return Err(AppError::new(
+                        "ERR_TRUEKEYS_STATE",
+                        "Conflito de arquivos do TrueKeys",
+                        format!("O arquivo \"{}\" já existe na pasta do jogo.", stashed_dll.to_string_lossy()),
+                    )
+                    .with_suggestion("Verifique os arquivos amd_fidelityfx_loader_xbox*.dll na pasta do jogo."));
+                }
+                fs::rename(&main_dll, &stashed_dll).map_err(|e| {
+                    AppError::from_io(e, "pausar a DLL do TrueKeys", Some(&main_dll.to_string_lossy()))
+                })?;
+                if let Err(e) = fs::rename(&orig_dll, &main_dll) {
+                    let _ = fs::rename(&stashed_dll, &main_dll);
+                    return Err(AppError::from_io(
+                        e,
+                        "restaurar a DLL original do jogo para desabilitar o TrueKeys",
+                        Some(&orig_dll.to_string_lossy()),
+                    ));
+                }
+                self.logger.info(
+                    "TRUEKEYS_DISABLED",
+                    "TrueKeys desabilitado para modo Controle (DLL original restaurada temporariamente).",
+                    Some(json!({ "gameDir": game_dir.to_string_lossy() })),
+                );
+                Ok(Some("🎮 TrueKeys desabilitado para iniciar no modo Controle".into()))
+            }
+            ("disabled", false) => {
+                if !ignore_running {
+                    let running = detect_running_game_processes(&self.resolve_launcher_exe(cfg));
+                    if !running.is_empty() {
+                        if fail_if_running {
+                            return Err(AppError::new(
+                                "ERR_GAME_RUNNING",
+                                "Feche o jogo para alternar o TrueKeys",
+                                format!("Processo(s) em execução: {}. Não é possível reativar o TrueKeys com o jogo aberto.", running.join(", ")),
+                            )
+                            .with_status(409)
+                            .with_suggestion("Feche o GTA VI / larp primeiro e tente novamente."));
+                        }
+                        return Ok(None);
+                    }
+                }
+                if orig_dll.exists() {
+                    return Err(AppError::new(
+                        "ERR_TRUEKEYS_STATE",
+                        "Conflito de arquivos do TrueKeys",
+                        format!("O arquivo \"{}\" já existe na pasta do jogo.", orig_dll.to_string_lossy()),
+                    )
+                    .with_suggestion("Verifique os arquivos amd_fidelityfx_loader_xbox*.dll na pasta do jogo."));
+                }
+                fs::rename(&main_dll, &orig_dll).map_err(|e| {
+                    AppError::from_io(e, "guardar a DLL original do jogo", Some(&main_dll.to_string_lossy()))
+                })?;
+                if let Err(e) = fs::rename(&stashed_dll, &main_dll) {
+                    let _ = fs::rename(&orig_dll, &main_dll);
+                    return Err(AppError::from_io(
+                        e,
+                        "reativar a DLL do TrueKeys",
+                        Some(&stashed_dll.to_string_lossy()),
+                    ));
+                }
+                self.logger.info(
+                    "TRUEKEYS_ENABLED",
+                    "TrueKeys reativado para modo Teclado/Mouse.",
+                    Some(json!({ "gameDir": game_dir.to_string_lossy() })),
+                );
+                Ok(Some("⌨️ TrueKeys ativado (modo Teclado/Mouse)".into()))
+            }
+            ("disabled", true) => Ok(Some("🎮 TrueKeys mantido desabilitado (modo Controle)".into())),
+            ("enabled", false) => Ok(Some("⌨️ TrueKeys ativo (modo Teclado/Mouse)".into())),
+            ("unknown", _) => {
+                self.logger.warn(
+                    "TRUEKEYS_UNKNOWN_STATE",
+                    "Estado incomum dos arquivos do TrueKeys na pasta do jogo; nenhuma DLL foi alterada.",
+                    Some(json!({ "gameDir": game_dir.to_string_lossy() })),
+                );
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn play_profile(&self, profile_id: &str, input: &Value) -> Result<Value, AppError> {
         let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.apply_requested_launcher_override(input)?;
@@ -2051,6 +2332,20 @@ impl SaveSwitcher {
         }
 
         cfg = self.store.get_config();
+        let effective_disable_true_keys = input
+            .get("disableTrueKeys")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(cfg.disable_true_keys);
+        let ignore_running = input
+            .get("ignoreRunningCheck")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some(tk_step) = self.apply_truekeys_preference(&cfg, effective_disable_true_keys, ignore_running, true)? {
+            if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                steps.push(json!(tk_step));
+            }
+        }
+
         let launched = launch_executable(&launcher_exe, &cfg.launcher_dir, &cfg.launcher_args)?;
         let exe_name = Path::new(&launcher_exe)
             .file_name()

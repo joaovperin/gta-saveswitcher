@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { version: APP_VERSION } = require('../package.json');
 const { AppStore } = require('./store');
 const { Logger } = require('./logger');
 const { AppError, translateSystemError } = require('./errors');
@@ -39,6 +40,132 @@ const PROFILE_COLORS = [
   '#00f5a0', // Miami Mint
   '#ff595e'  // Coral Red
 ];
+
+const TRUEKEYS_MAIN_DLL = 'amd_fidelityfx_loader_xbox.dll';
+const TRUEKEYS_ORIG_DLL = 'amd_fidelityfx_loader_xbox_original.dll';
+const TRUEKEYS_STASHED_DLL = 'amd_fidelityfx_loader_xbox_truekeys.dll';
+const TRUEKEYS_EXPORT_MARKER = Buffer.from('truekeys_dll_main', 'ascii');
+
+function isTrueKeysDll(filePath) {
+  try {
+    const buf = fs.readFileSync(filePath);
+    return buf.includes(TRUEKEYS_EXPORT_MARKER);
+  } catch {
+    return false;
+  }
+}
+
+function resolveGameDirForLauncher(launcherDir) {
+  const trimmed = String(launcherDir || '').trim();
+  if (!trimmed || !fs.existsSync(trimmed)) return null;
+  try {
+    if (!fs.statSync(trimmed).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  // 1) GimzzyLarp: game-dir.txt
+  const gameDirTxt = path.join(trimmed, 'game-dir.txt');
+  if (fs.existsSync(gameDirTxt)) {
+    try {
+      const content = fs.readFileSync(gameDirTxt, 'utf8').replace(/^\uFEFF/, '');
+      const firstLine = content
+        .split(/\r?\n/)
+        .map((l) => l.trim().replace(/^"|"$/g, ''))
+        .find((l) => l.length > 0);
+      if (firstLine && fs.existsSync(firstLine) && fs.statSync(firstLine).isDirectory()) {
+        return firstLine;
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 2) CNF larp: options.ini (game_dir = ...)
+  const optionsIni = path.join(trimmed, 'options.ini');
+  if (fs.existsSync(optionsIni)) {
+    try {
+      const content = fs.readFileSync(optionsIni, 'utf8').replace(/^\uFEFF/, '');
+      for (const rawLine of content.split(/\r?\n/)) {
+        const clean = rawLine.split(/[;#]/)[0].trim();
+        const eqIdx = clean.indexOf('=');
+        if (eqIdx > 0) {
+          const k = clean.slice(0, eqIdx).trim().toLowerCase();
+          const v = clean.slice(eqIdx + 1).trim().replace(/^"|"$/g, '');
+          if (k === 'game_dir' && v && fs.existsSync(v) && fs.statSync(v).isDirectory()) {
+            return v;
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 3) Launcher dir itself is the game dir
+  if (
+    fs.existsSync(path.join(trimmed, 'game_scarlett_master.exe')) ||
+    fs.existsSync(path.join(trimmed, TRUEKEYS_MAIN_DLL))
+  ) {
+    return trimmed;
+  }
+
+  // 4) Sibling folder containing game_scarlett_master.exe
+  const parent = path.dirname(trimmed);
+  if (parent && parent !== trimmed && fs.existsSync(parent)) {
+    try {
+      for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(parent, entry.name);
+        if (fs.existsSync(path.join(candidate, 'game_scarlett_master.exe'))) {
+          return candidate;
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  return null;
+}
+
+function inspectTrueKeysInGameDir(gameDir, disableOnPlay = false) {
+  if (!gameDir) {
+    return {
+      gameDir: null,
+      installed: false,
+      state: 'not_installed',
+      disableOnPlay: Boolean(disableOnPlay)
+    };
+  }
+
+  const mainDll = path.join(gameDir, TRUEKEYS_MAIN_DLL);
+  const origDll = path.join(gameDir, TRUEKEYS_ORIG_DLL);
+  const stashedDll = path.join(gameDir, TRUEKEYS_STASHED_DLL);
+
+  const mainExists = fs.existsSync(mainDll);
+  const origExists = fs.existsSync(origDll);
+  const stashedExists = fs.existsSync(stashedDll);
+
+  const mainIsTk = mainExists && isTrueKeysDll(mainDll);
+  const origIsTk = origExists && isTrueKeysDll(origDll);
+  const stashedIsTk = stashedExists && isTrueKeysDll(stashedDll);
+
+  let state = 'unknown';
+  let installed = mainIsTk || stashedIsTk;
+
+  if (mainIsTk && origExists && !origIsTk) {
+    state = 'enabled';
+    installed = true;
+  } else if (mainExists && !mainIsTk && stashedIsTk) {
+    state = 'disabled';
+    installed = true;
+  } else if (!mainIsTk && !origExists && !stashedExists) {
+    state = 'not_installed';
+    installed = false;
+  }
+
+  return {
+    gameDir,
+    installed,
+    state,
+    disableOnPlay: Boolean(disableOnPlay)
+  };
+}
 
 class SaveSwitcher {
   /**
@@ -116,6 +243,7 @@ class SaveSwitcher {
     cfg.launcherDir = selected.launcherDir || '';
     cfg.launcherExe = selected.launcherExe || '';
     cfg.launcherArgs = selected.launcherArgs || '';
+    cfg.disableTrueKeys = Boolean(selected.disableTrueKeys);
     cfg.activeProfileId = selected.activeProfileId || null;
     cfg.activeSession = selected.activeSession || null;
     return cfg;
@@ -194,6 +322,7 @@ class SaveSwitcher {
     launcherDir = '',
     launcherExe = '',
     launcherArgs = '',
+    disableTrueKeys = false,
     selectAfterCreate = true
   } = {}) {
     const cfg = this.store.getConfig();
@@ -261,6 +390,7 @@ class SaveSwitcher {
       launcherDir: validated.launcherDir,
       launcherExe: validated.launcherExe,
       launcherArgs: String(launcherArgs || '').trim(),
+      disableTrueKeys: Boolean(disableTrueKeys),
       activeProfileId: inheritedActiveProfile,
       activeSession: inheritedSession,
       createdAt: now,
@@ -327,6 +457,9 @@ class SaveSwitcher {
     if (input.launcherArgs !== undefined) {
       next.launcherArgs = String(input.launcherArgs || '').trim();
     }
+    if (typeof input.disableTrueKeys === 'boolean') {
+      next.disableTrueKeys = input.disableTrueKeys;
+    }
 
     const dirRaw = input.launcherDir !== undefined ? input.launcherDir : next.launcherDir;
     const exeSent = input.launcherExe !== undefined;
@@ -362,7 +495,12 @@ class SaveSwitcher {
     if (cfg.selectedLauncherId === launcherId) {
       this.syncSelectedLauncherToTopLevel(cfg);
     }
-    this.store.saveConfig(cfg);
+    const saved = this.store.saveConfig(cfg);
+    if (cfg.selectedLauncherId === launcherId && typeof input.disableTrueKeys === 'boolean') {
+      try {
+        this.applyTrueKeysPreference(saved, saved.disableTrueKeys, { ignoreRunningCheck: false, failIfRunning: false });
+      } catch { /* ignore */ }
+    }
     this.logger.info('LAUNCHER_UPDATED', `Launcher "${next.name}" atualizado.`, { launcherId });
     return next;
   }
@@ -392,6 +530,7 @@ class SaveSwitcher {
       launcherDir: src.launcherDir,
       launcherExe: src.launcherExe,
       launcherArgs: src.launcherArgs,
+      disableTrueKeys: Boolean(src.disableTrueKeys),
       selectAfterCreate: false
     });
   }
@@ -511,6 +650,7 @@ class SaveSwitcher {
       }
       return {
         ...l,
+        disableTrueKeys: Boolean(l.disableTrueKeys),
         isSelected: config.selectedLauncherId === l.id,
         resolvedExe: lResolved,
         exeExists: Boolean(lResolved && fs.existsSync(lResolved)),
@@ -523,6 +663,7 @@ class SaveSwitcher {
     });
 
     return {
+      appVersion: APP_VERSION,
       dataDir: this.store.dataDir,
       profilesDir: this.store.profilesDir,
       backupsDir: this.store.backupsDir,
@@ -539,6 +680,10 @@ class SaveSwitcher {
         exeExists: Boolean(resolvedLauncherExe && fs.existsSync(resolvedLauncherExe)),
         detectedExecutables: launcherExecutables
       },
+      trueKeysStatus: inspectTrueKeysInGameDir(
+        resolveGameDirForLauncher(config.launcherDir),
+        Boolean(config.disableTrueKeys)
+      ),
       gameSaveStatus,
       profiles,
       backups: backups.map((b) => ({
@@ -726,6 +871,10 @@ class SaveSwitcher {
       next.disableAds = input.disableAds;
     }
 
+    if (typeof input.disableTrueKeys === 'boolean') {
+      next.disableTrueKeys = input.disableTrueKeys;
+    }
+
     if (input.maxAutoBackups !== undefined) {
       const num = Number(input.maxAutoBackups);
       if (!Number.isFinite(num) || num < 3 || num > 200) {
@@ -770,7 +919,8 @@ class SaveSwitcher {
       typeof input.gameSaveDir === 'string' ||
       typeof input.launcherDir === 'string' ||
       typeof input.launcherExe === 'string' ||
-      typeof input.launcherArgs === 'string';
+      typeof input.launcherArgs === 'string' ||
+      typeof input.disableTrueKeys === 'boolean';
 
     if (touchedLauncherFields && next.selectedLauncherId && Array.isArray(next.launchers)) {
       const sel = next.launchers.find((l) => l.id === next.selectedLauncherId);
@@ -780,6 +930,7 @@ class SaveSwitcher {
         sel.launcherDir = next.launcherDir;
         sel.launcherExe = next.launcherExe;
         sel.launcherArgs = next.launcherArgs;
+        sel.disableTrueKeys = Boolean(next.disableTrueKeys);
         sel.updatedAt = new Date().toISOString();
         if (oldSaveNorm !== normalizeWinPath(sel.gameSaveDir || '')) {
           sel.activeProfileId = null;
@@ -791,6 +942,11 @@ class SaveSwitcher {
     }
 
     const saved = this.store.saveConfig(next);
+    if (typeof input.disableTrueKeys === 'boolean') {
+      try {
+        this.applyTrueKeysPreference(saved, saved.disableTrueKeys, { ignoreRunningCheck: false, failIfRunning: false });
+      } catch { /* ignore */ }
+    }
     this.logger.info('SETTINGS_UPDATED', 'Configurações atualizadas com sucesso.', {
       gameSaveDir: saved.gameSaveDir,
       launcherDir: saved.launcherDir,
@@ -1857,6 +2013,100 @@ class SaveSwitcher {
     });
   }
 
+  applyTrueKeysPreference(cfg, disableTrueKeys, { ignoreRunningCheck = false, failIfRunning = true, runningProcesses = null } = {}) {
+    const gameDir = resolveGameDirForLauncher(cfg.launcherDir);
+    if (!gameDir) return null;
+
+    const status = inspectTrueKeysInGameDir(gameDir, disableTrueKeys);
+    const mainDll = path.join(gameDir, TRUEKEYS_MAIN_DLL);
+    const origDll = path.join(gameDir, TRUEKEYS_ORIG_DLL);
+    const stashedDll = path.join(gameDir, TRUEKEYS_STASHED_DLL);
+
+    const resolveRunning = () => {
+      if (ignoreRunningCheck) return [];
+      if (Array.isArray(runningProcesses)) return runningProcesses;
+      const detected = this.processDetector(this.resolveLauncherExePath(cfg));
+      return Array.isArray(detected) ? detected : [];
+    };
+
+    if (status.state === 'enabled' && disableTrueKeys) {
+      const running = resolveRunning();
+      if (running.length > 0) {
+        if (failIfRunning) {
+          throw new AppError({
+            code: 'ERR_GAME_RUNNING',
+            title: 'Feche o jogo para alternar o TrueKeys',
+            message: `Processo(s) em execução: ${running.join(', ')}. Não é possível desabilitar o TrueKeys com o jogo aberto.`,
+            suggestion: 'Feche o GTA VI / larp primeiro e tente novamente.',
+            statusCode: 409
+          });
+        }
+        return null;
+      }
+      if (fs.existsSync(stashedDll)) {
+        throw new AppError({
+          code: 'ERR_TRUEKEYS_STATE',
+          title: 'Conflito de arquivos do TrueKeys',
+          message: `O arquivo "${stashedDll}" já existe na pasta do jogo.`,
+          suggestion: 'Verifique os arquivos amd_fidelityfx_loader_xbox*.dll na pasta do jogo.'
+        });
+      }
+      fs.renameSync(mainDll, stashedDll);
+      try {
+        fs.renameSync(origDll, mainDll);
+      } catch (err) {
+        try { fs.renameSync(stashedDll, mainDll); } catch { /* ignore */ }
+        throw translateSystemError(err, 'restaurar a DLL original do jogo para desabilitar o TrueKeys', { path: origDll });
+      }
+      this.logger.info('TRUEKEYS_DISABLED', 'TrueKeys desabilitado para modo Controle (DLL original restaurada temporariamente).', { gameDir });
+      return '🎮 TrueKeys desabilitado para iniciar no modo Controle';
+    }
+
+    if (status.state === 'disabled' && !disableTrueKeys) {
+      const running = resolveRunning();
+      if (running.length > 0) {
+        if (failIfRunning) {
+          throw new AppError({
+            code: 'ERR_GAME_RUNNING',
+            title: 'Feche o jogo para alternar o TrueKeys',
+            message: `Processo(s) em execução: ${running.join(', ')}. Não é possível reativar o TrueKeys com o jogo aberto.`,
+            suggestion: 'Feche o GTA VI / larp primeiro e tente novamente.',
+            statusCode: 409
+          });
+        }
+        return null;
+      }
+      if (fs.existsSync(origDll)) {
+        throw new AppError({
+          code: 'ERR_TRUEKEYS_STATE',
+          title: 'Conflito de arquivos do TrueKeys',
+          message: `O arquivo "${origDll}" já existe na pasta do jogo.`,
+          suggestion: 'Verifique os arquivos amd_fidelityfx_loader_xbox*.dll na pasta do jogo.'
+        });
+      }
+      fs.renameSync(mainDll, origDll);
+      try {
+        fs.renameSync(stashedDll, mainDll);
+      } catch (err) {
+        try { fs.renameSync(origDll, mainDll); } catch { /* ignore */ }
+        throw translateSystemError(err, 'reativar a DLL do TrueKeys', { path: stashedDll });
+      }
+      this.logger.info('TRUEKEYS_ENABLED', 'TrueKeys reativado para modo Teclado/Mouse.', { gameDir });
+      return '⌨️ TrueKeys ativado (modo Teclado/Mouse)';
+    }
+
+    if (status.state === 'disabled' && disableTrueKeys) {
+      return '🎮 TrueKeys mantido desabilitado (modo Controle)';
+    }
+    if (status.state === 'enabled' && !disableTrueKeys) {
+      return '⌨️ TrueKeys ativo (modo Teclado/Mouse)';
+    }
+    if (status.state === 'unknown') {
+      this.logger.warn('TRUEKEYS_UNKNOWN_STATE', 'Estado incomum dos arquivos do TrueKeys na pasta do jogo; nenhuma DLL foi alterada.', { gameDir });
+    }
+    return null;
+  }
+
   /**
    * Troca o perfil selecionado e inicia o Launcher do GTA VI!
    */
@@ -1888,6 +2138,22 @@ class SaveSwitcher {
       }
 
       const freshCfg = this.store.getConfig();
+      const effectiveDisableTrueKeys =
+        typeof options.disableTrueKeys === 'boolean'
+          ? options.disableTrueKeys
+          : Boolean(freshCfg.disableTrueKeys);
+      const runningProcesses = options.ignoreRunningCheck
+        ? []
+        : await this.processDetector(launcherExePath);
+      const tkStep = this.applyTrueKeysPreference(freshCfg, effectiveDisableTrueKeys, {
+        ignoreRunningCheck: Boolean(options.ignoreRunningCheck),
+        failIfRunning: true,
+        runningProcesses
+      });
+      if (tkStep) {
+        switchResult.steps.push(tkStep);
+      }
+
       const launched = this.launcherRunner(launcherExePath, freshCfg.launcherDir, freshCfg.launcherArgs || '');
       let launcherLabel = path.basename(launcherExePath);
       if (freshCfg.selectedLauncherId && Array.isArray(freshCfg.launchers)) {

@@ -33,6 +33,8 @@ pub struct LauncherProfile {
     #[serde(default)]
     pub launcher_args: String,
     #[serde(default)]
+    pub disable_true_keys: bool,
+    #[serde(default)]
     pub active_profile_id: Option<String>,
     #[serde(default)]
     pub active_session: Option<ActiveSession>,
@@ -57,6 +59,8 @@ pub struct AppConfig {
     pub launcher_exe: String,
     #[serde(default)]
     pub launcher_args: String,
+    #[serde(default)]
+    pub disable_true_keys: bool,
     #[serde(default = "default_switch_mode")]
     pub switch_mode: String,
     #[serde(default = "default_true")]
@@ -98,6 +102,7 @@ impl Default for AppConfig {
             launcher_dir: String::new(),
             launcher_exe: String::new(),
             launcher_args: String::new(),
+            disable_true_keys: false,
             switch_mode: "junction".into(),
             auto_backup_before_play: true,
             max_auto_backups: 25,

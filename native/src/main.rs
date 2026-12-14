@@ -169,7 +169,12 @@ fn handle_api(
     };
 
     let result: Result<(u16, Value), AppError> = (|| match (method, path) {
-        ("GET", "/api/ping") => Ok((200, json!({ "ok": true, "app": "gta6-saveswitcher", "native": true }))),
+        ("GET", "/api/ping") => Ok((200, json!({
+            "ok": true,
+            "app": "gta6-saveswitcher",
+            "version": env!("CARGO_PKG_VERSION"),
+            "native": true
+        }))),
         ("POST", "/api/heartbeat") | ("POST", "/api/window-closed") => Ok((200, json!({ "ok": true }))),
 
         ("GET", "/api/state") => Ok((200, json!({ "ok": true, "state": switcher.get_state()? }))),
@@ -363,7 +368,7 @@ fn main() {
 
     let event_loop = EventLoop::new();
     let mut wb = WindowBuilder::new()
-        .with_title("GTA VI SaveSwitcher")
+        .with_title(format!("GTA VI SaveSwitcher v{}", env!("CARGO_PKG_VERSION")))
         .with_inner_size(LogicalSize::new(1220.0, 810.0))
         .with_min_inner_size(LogicalSize::new(900.0, 620.0))
         .with_theme(Some(Theme::Dark));

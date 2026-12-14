@@ -171,6 +171,16 @@ function renderAll() {
 
   selectedLauncherId = appState.selectedLauncherId || config.selectedLauncherId || (launchers[0] ? launchers[0].id : null);
 
+  // Versão do SaveSwitcher
+  if (appState.appVersion) {
+    const versionTag = `v${appState.appVersion}`;
+    const sidebarVer = document.getElementById('sidebarAppVersion');
+    if (sidebarVer) sidebarVer.textContent = versionTag;
+    const secretSummary = document.getElementById('secretSettingsSummary');
+    if (secretSummary) secretSummary.textContent = `${versionTag} • Opções internas`;
+    document.title = `GTA VI SaveSwitcher ${versionTag}`;
+  }
+
   // Sidebar counters & mode
   document.getElementById('navProfileCount').textContent = profiles.length;
   document.getElementById('navLauncherCount').textContent = launchers.length;
@@ -185,6 +195,7 @@ function renderAll() {
   renderStatusStrip();
   renderHero();
   renderHeroLauncherPicker();
+  renderHeroTrueKeysToggle();
   renderProfilesGrid();
   renderLaunchersGrid();
   renderBackups();
@@ -323,6 +334,35 @@ function renderHeroLauncherPicker() {
   }).join('');
 }
 
+function renderHeroTrueKeysToggle() {
+  const wrap = document.getElementById('heroTrueKeysToggle');
+  const input = document.getElementById('heroEnableTrueKeys');
+  const label = document.getElementById('heroTrueKeysLabel');
+  const hint = document.getElementById('heroTrueKeysHint');
+  if (!wrap || !input || !appState) return;
+
+  const tk = appState.trueKeysStatus || { installed: false, state: 'not_installed', disableOnPlay: false };
+  const disableOnPlay = Boolean(appState.config?.disableTrueKeys);
+  const shouldShow = Boolean(tk.installed || disableOnPlay);
+  wrap.classList.toggle('hidden', !shouldShow);
+  if (!shouldShow) return;
+
+  const enabled = !disableOnPlay;
+  input.checked = enabled;
+  wrap.classList.toggle('is-disabled-mode', !enabled);
+  if (enabled) {
+    label.textContent = '⌨️ TrueKeys: ATIVO';
+    hint.textContent = tk.state === 'disabled'
+      ? 'Será reativado ao clicar em Jogar'
+      : 'Teclado/Mouse nativos (desligue p/ controle)';
+  } else {
+    label.textContent = '🎮 TrueKeys: DESATIVADO';
+    hint.textContent = tk.state === 'enabled'
+      ? 'Será desativado ao clicar em Jogar'
+      : 'Modo Controle ativo (DualSense/Xbox)';
+  }
+}
+
 function renderLaunchersGrid() {
   const grid = document.getElementById('launchersGrid');
   if (!grid || !appState) return;
@@ -347,6 +387,9 @@ function renderLaunchersGrid() {
       statusBadges.push('<span class="badge badge-success">Pronto</span>');
     } else {
       statusBadges.push('<span class="badge badge-warning">⚠️ Exe ausente</span>');
+    }
+    if (l.disableTrueKeys) {
+      statusBadges.push('<span class="badge badge-warning">🎮 Sem TrueKeys</span>');
     }
 
     let saveStateText = 'Não configurada';
@@ -498,6 +541,10 @@ function renderSettingsForm() {
   document.getElementById('cfgLauncherDir').value = config.launcherDir || '';
   document.getElementById('cfgLauncherExe').value = config.launcherExe || '';
   document.getElementById('cfgLauncherArgs').value = config.launcherArgs || '';
+  const cfgDisableTrueKeysEl = document.getElementById('cfgDisableTrueKeys');
+  if (cfgDisableTrueKeysEl) {
+    cfgDisableTrueKeysEl.checked = Boolean(config.disableTrueKeys);
+  }
   document.getElementById('cfgAutoBackup').checked = Boolean(config.autoBackupBeforePlay);
   document.getElementById('cfgMaxBackups').value = config.maxAutoBackups || 25;
   document.getElementById('cfgDataDir').textContent = dataDir;
@@ -626,6 +673,8 @@ function openCreateLauncherModal() {
   document.getElementById('lmLauncherDir').value = '';
   document.getElementById('lmLauncherExe').value = '';
   document.getElementById('lmLauncherArgs').value = '';
+  const lmTkNew = document.getElementById('lmDisableTrueKeys');
+  if (lmTkNew) lmTkNew.checked = false;
   document.getElementById('lmGameSaveDir').value = appState?.config?.gameSaveDir || '';
   populateLmLauncherDropdown([], '');
   document.getElementById('lmSubmitBtn').textContent = 'Criar e Selecionar Launcher';
@@ -643,6 +692,8 @@ async function openEditLauncherModal(launcherId) {
   document.getElementById('lmLauncherDir').value = launcher.launcherDir || '';
   document.getElementById('lmLauncherExe').value = launcher.launcherExe || '';
   document.getElementById('lmLauncherArgs').value = launcher.launcherArgs || '';
+  const lmTkEdit = document.getElementById('lmDisableTrueKeys');
+  if (lmTkEdit) lmTkEdit.checked = Boolean(launcher.disableTrueKeys);
   document.getElementById('lmGameSaveDir').value = launcher.gameSaveDir || '';
   document.getElementById('lmSubmitBtn').textContent = 'Salvar Alterações';
   renderLauncherColorPicker(launcher.color || COLORS[1]);
@@ -950,6 +1001,33 @@ function wireEvents() {
     }
   });
 
+  document.getElementById('heroEnableTrueKeys')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const disableTrueKeys = !enabled;
+    const res = await api('/api/settings', {
+      method: 'POST',
+      body: { disableTrueKeys }
+    });
+    if (res) {
+      const tkState = res.state?.trueKeysStatus?.state;
+      if (disableTrueKeys) {
+        showToast(
+          '🎮 TrueKeys desativado (Modo Controle)',
+          tkState === 'disabled'
+            ? 'DLL original restaurada. Pode jogar com o controle normalmente.'
+            : 'Será aplicado automaticamente ao clicar em Jogar (feche o jogo se estiver aberto).'
+        );
+      } else {
+        showToast(
+          '⌨️ TrueKeys ativado (Teclado/Mouse)',
+          tkState === 'enabled'
+            ? 'TrueKeys pronto para iniciar com o jogo.'
+            : 'Será reativado automaticamente ao clicar em Jogar.'
+        );
+      }
+    }
+  });
+
   document.getElementById('lmColorPicker').addEventListener('click', (e) => {
     const btn = e.target.closest('.color-swatch');
     if (!btn) return;
@@ -1023,6 +1101,7 @@ function wireEvents() {
       launcherDir: document.getElementById('lmLauncherDir').value.trim(),
       launcherExe: document.getElementById('lmLauncherExe').value.trim(),
       launcherArgs: document.getElementById('lmLauncherArgs').value.trim(),
+      disableTrueKeys: Boolean(document.getElementById('lmDisableTrueKeys')?.checked),
       gameSaveDir: document.getElementById('lmGameSaveDir').value.trim()
     };
 
@@ -1418,6 +1497,7 @@ function wireEvents() {
       launcherDir: document.getElementById('cfgLauncherDir').value.trim(),
       launcherExe: document.getElementById('cfgLauncherExe').value.trim(),
       launcherArgs: document.getElementById('cfgLauncherArgs').value.trim(),
+      disableTrueKeys: Boolean(document.getElementById('cfgDisableTrueKeys')?.checked),
       switchMode: document.querySelector('input[name="switchMode"]:checked')?.value || 'junction',
       autoBackupBeforePlay: document.getElementById('cfgAutoBackup').checked,
       maxAutoBackups: Number(document.getElementById('cfgMaxBackups').value) || 25,

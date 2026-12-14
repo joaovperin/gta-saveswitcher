@@ -12,6 +12,7 @@ const DEFAULT_CONFIG = {
   launcherDir: '',
   launcherExe: '',
   launcherArgs: '',
+  disableTrueKeys: false,
   switchMode: 'junction', // 'junction' | 'copy'
   autoBackupBeforePlay: true,
   maxAutoBackups: 25,

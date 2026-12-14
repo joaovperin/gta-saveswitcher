@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { version: APP_VERSION } = require('../package.json');
 const { SaveSwitcher } = require('./switcher');
 const { AppError, translateSystemError } = require('./errors');
 const {
@@ -163,7 +164,7 @@ function createServer(switcher, options = {}) {
     try {
       // --- Heartbeat & Ping ---
       if (method === 'GET' && pathname === '/api/ping') {
-        return sendJson(res, 200, { ok: true, app: 'gta6-saveswitcher', version: '1.0.0' });
+        return sendJson(res, 200, { ok: true, app: 'gta6-saveswitcher', version: APP_VERSION });
       }
 
       if (method === 'POST' && pathname === '/api/heartbeat') {

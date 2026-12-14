@@ -326,13 +326,16 @@ test('Servidor HTTP responde corretamente a /api/ping, /api/state e erros estrut
   });
 
   try {
+    const pkgVersion = require('../package.json').version;
     const ping = await request('GET', '/api/ping');
     assert.equal(ping.status, 200);
     assert.equal(ping.body.app, 'gta6-saveswitcher');
+    assert.equal(ping.body.version, pkgVersion);
 
     const state = await request('GET', '/api/state');
     assert.equal(state.status, 200);
     assert.equal(state.body.ok, true);
+    assert.equal(state.body.state.appVersion, pkgVersion);
     assert.equal(state.body.state.dataDir, sb.dataDir);
 
     // Erro estruturado ao enviar pasta perigosa
@@ -499,6 +502,100 @@ test('Executa script .ps1 em caminho com espaços passando parâmetros corretame
     assert.match(out, /SeriesS=False/);
     assert.match(out, /Resolution=2560x1440/);
     assert.ok(out.toLowerCase().includes(spacedRoot.toLowerCase()));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('TrueKeys: detecta via game-dir.txt, desabilita para modo Controle e reativa no Play sem corromper DLLs', async () => {
+  const sb = makeTempSandbox();
+  try {
+    const gameDir = path.join(sb.root, 'GTA6.Xbox');
+    const launcherDir = path.join(sb.root, 'GimzzyLarpV4.8');
+    fs.mkdirSync(gameDir, { recursive: true });
+    fs.mkdirSync(launcherDir, { recursive: true });
+
+    const origBytes = Buffer.from('ORIGINAL_FFX_LOADER_BINARY');
+    const tkBytes = Buffer.from('FAKE_PE_HEADER_truekeys_dll_main_PAYLOAD');
+    const mainDll = path.join(gameDir, 'amd_fidelityfx_loader_xbox.dll');
+    const origDll = path.join(gameDir, 'amd_fidelityfx_loader_xbox_original.dll');
+    const stashedDll = path.join(gameDir, 'amd_fidelityfx_loader_xbox_truekeys.dll');
+
+    fs.writeFileSync(path.join(gameDir, 'game_scarlett_master.exe'), 'exe');
+    fs.writeFileSync(mainDll, tkBytes);
+    fs.writeFileSync(origDll, origBytes);
+    fs.writeFileSync(path.join(launcherDir, 'game-dir.txt'), `${gameDir}\r\n`, 'utf8');
+    fs.writeFileSync(path.join(launcherDir, 'play.cmd'), '@echo off\r\n', 'utf8');
+
+    const launchedCalls = [];
+    const switcher = new SaveSwitcher({
+      dataDir: sb.dataDir,
+      processDetector: async () => [],
+      launcherRunner: (exe, dir, args) => {
+        launchedCalls.push({ exe, dir, args });
+        return { pid: 7777, executable: exe, cwd: dir };
+      }
+    });
+
+    switcher.updateSettings({ switchMode: 'copy' });
+    const profile = (await switcher.createProfile({
+      name: 'ControleTest',
+      sourceMode: 'import',
+      sourceDir: sb.importA
+    })).profile;
+
+    const launcherMnk = switcher.createLauncher({
+      name: 'Gizzmo Teclado',
+      launcherDir,
+      gameSaveDir: sb.gameSaveDir,
+      disableTrueKeys: false
+    });
+    const launcherPad = switcher.createLauncher({
+      name: 'Gizzmo Controle',
+      launcherDir,
+      gameSaveDir: sb.gameSaveDir,
+      disableTrueKeys: true,
+      selectAfterCreate: false
+    });
+
+    // Estado inicial: TrueKeys instalado e ativo
+    let state = switcher.getState();
+    assert.equal(state.trueKeysStatus.installed, true);
+    assert.equal(state.trueKeysStatus.state, 'enabled');
+    assert.equal(state.trueKeysStatus.disableOnPlay, false);
+
+    // Dar Play com launcherPad (disableTrueKeys: true) -> restaura DLL original e guarda TrueKeys
+    const resPad = await switcher.playProfile(profile.id, { launcherId: launcherPad.id });
+    assert.equal(resPad.requiresConfirmation, false);
+    assert.equal(fs.readFileSync(mainDll).equals(origBytes), true);
+    assert.equal(fs.existsSync(origDll), false);
+    assert.equal(fs.readFileSync(stashedDll).equals(tkBytes), true);
+    assert.ok(resPad.steps.some((s) => s.includes('TrueKeys desabilitado')));
+
+    state = switcher.getState();
+    assert.equal(state.trueKeysStatus.installed, true);
+    assert.equal(state.trueKeysStatus.state, 'disabled');
+    assert.equal(state.trueKeysStatus.disableOnPlay, true);
+
+    // Dar Play com launcherMnk (disableTrueKeys: false) -> reativa TrueKeys e restaura _original
+    const resMnk = await switcher.playProfile(profile.id, { launcherId: launcherMnk.id });
+    assert.equal(resMnk.requiresConfirmation, false);
+    assert.equal(fs.readFileSync(mainDll).equals(tkBytes), true);
+    assert.equal(fs.readFileSync(origDll).equals(origBytes), true);
+    assert.equal(fs.existsSync(stashedDll), false);
+    assert.ok(resMnk.steps.some((s) => s.includes('TrueKeys ativado')));
+
+    state = switcher.getState();
+    assert.equal(state.trueKeysStatus.state, 'enabled');
+    assert.equal(state.trueKeysStatus.disableOnPlay, false);
+
+    // Alternar via updateSettings aplica imediatamente quando o jogo não está rodando
+    switcher.updateSettings({ disableTrueKeys: true });
+    assert.equal(switcher.getState().trueKeysStatus.state, 'disabled');
+    assert.equal(fs.readFileSync(mainDll).equals(origBytes), true);
+    switcher.updateSettings({ disableTrueKeys: false });
+    assert.equal(switcher.getState().trueKeysStatus.state, 'enabled');
+    assert.equal(fs.readFileSync(mainDll).equals(tkBytes), true);
   } finally {
     sb.cleanup();
   }

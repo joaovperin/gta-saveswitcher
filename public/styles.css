@@ -89,9 +89,27 @@ body {
   box-shadow: 0 6px 20px rgba(255, 46, 147, 0.35);
 }
 
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .brand-text h1 {
   font-size: 1.08rem;
   font-weight: 800;
+  letter-spacing: 0.2px;
+}
+
+.brand-version {
+  font-size: 0.68rem !important;
+  font-weight: 700;
+  color: var(--vice-cyan);
+  background: rgba(0, 229, 255, 0.12);
+  border: 1px solid rgba(0, 229, 255, 0.35);
+  border-radius: 999px;
+  padding: 1px 7px;
+  line-height: 1.4;
   letter-spacing: 0.2px;
 }
 
@@ -517,6 +535,89 @@ body {
   font-weight: 600;
   background: rgba(16, 14, 29, 0.9);
   border-color: rgba(0, 229, 255, 0.35);
+}
+
+.hero-truekeys-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(0, 229, 255, 0.28);
+  background: rgba(16, 14, 29, 0.78);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.hero-truekeys-toggle:hover {
+  border-color: rgba(0, 229, 255, 0.55);
+  background: rgba(24, 20, 44, 0.92);
+}
+
+.hero-truekeys-toggle.is-disabled-mode {
+  border-color: rgba(255, 159, 28, 0.45);
+  background: rgba(42, 26, 16, 0.55);
+}
+
+.hero-truekeys-toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.hero-truekeys-toggle .tk-switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(255, 159, 28, 0.42);
+  border: 1px solid rgba(255, 159, 28, 0.7);
+  flex-shrink: 0;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.hero-truekeys-toggle .tk-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.18s ease;
+}
+
+.hero-truekeys-toggle input:checked + .tk-switch {
+  background: rgba(0, 245, 160, 0.35);
+  border-color: rgba(0, 245, 160, 0.85);
+}
+
+.hero-truekeys-toggle input:checked + .tk-switch::after {
+  transform: translateX(16px);
+}
+
+.hero-truekeys-toggle .tk-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.hero-truekeys-toggle .tk-text strong {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.hero-truekeys-toggle .tk-text small {
+  font-size: 0.71rem;
+  color: var(--text-muted);
+  line-height: 1.2;
 }
 
 .hero-launcher-row select:focus {

@@ -33,3 +33,7 @@ Tudo fica organizado no seu `%APPDATA%`:
 ```bash
 cargo build --release --manifest-path native/Cargo.toml
 ```
+
+## Versionamento (Releases)
+
+A versão atual do SaveSwitcher fica sincronizada em `package.json`, `native/Cargo.toml` e no fallback da interface (`public/index.html`). A cada nova release, incremente o último dígito (**patch**, ex.: `1.0.6` → `1.0.7`).
