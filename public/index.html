@@ -16,7 +16,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>SaveSwitcher</h1>
-            <span class="brand-version" id="sidebarAppVersion" title="Versão do GTA VI SaveSwitcher">v1.0.6</span>
+            <span class="brand-version" id="sidebarAppVersion" title="Versão do GTA VI SaveSwitcher">v1.0.8</span>
           </div>
           <span>GTA VI Edition</span>
         </div>
@@ -173,14 +173,19 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btnHeroManageLaunchers" title="Adicionar ou gerenciar launchers">＋</button>
                 </div>
               </div>
-              <label class="hero-truekeys-toggle hidden" id="heroTrueKeysToggle" title="Desligue para iniciar sem o TrueKeys e jogar no controle (DualSense/Xbox)">
-                <input type="checkbox" id="heroEnableTrueKeys" checked />
-                <span class="tk-switch" aria-hidden="true"></span>
-                <span class="tk-text">
-                  <strong id="heroTrueKeysLabel">⌨️ TrueKeys: ATIVO</strong>
-                  <small id="heroTrueKeysHint">Desligue para usar controle</small>
-                </span>
-              </label>
+              <div class="hero-truekeys-row hidden" id="heroTrueKeysRow">
+                <label class="hero-truekeys-toggle" id="heroTrueKeysToggle" title="Desligue para iniciar sem o TrueKeys e jogar no controle (DualSense/Xbox)">
+                  <input type="checkbox" id="heroEnableTrueKeys" checked />
+                  <span class="tk-switch" aria-hidden="true"></span>
+                  <span class="tk-text">
+                    <strong id="heroTrueKeysLabel">⌨️ TrueKeys: ATIVO</strong>
+                    <small id="heroTrueKeysHint">Desligue para usar controle</small>
+                  </span>
+                </label>
+                <button type="button" class="btn btn-secondary btn-sm hero-ini-btn hidden" id="btnHeroOpenTrueKeysIni" title="Abrir arquivo de bindings truekeys.ini">
+                  📝 .ini
+                </button>
+              </div>
               <button class="btn btn-play" id="btnPlaySelected">
                 <span class="play-triangle">▶</span>
                 <span>JOGAR</span>
@@ -320,10 +325,15 @@
             <label class="field-label mt-12">Argumentos extras (opcional)</label>
             <input type="text" id="cfgLauncherArgs" placeholder="Ex: -Intro ou deixe em branco" />
 
-            <label class="checkbox-row mt-12">
-              <input type="checkbox" id="cfgDisableTrueKeys" />
-              <span>🎮 Iniciar sem TrueKeys (desabilita temporariamente o TrueKeys ao dar Play para usar controle)</span>
-            </label>
+            <div class="settings-truekeys-row mt-12">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfgDisableTrueKeys" />
+                <span>🎮 Iniciar sem TrueKeys (desabilita temporariamente o TrueKeys ao dar Play para usar controle)</span>
+              </label>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSettingsOpenTrueKeysIni" title="Abrir truekeys.ini no editor padrão">
+                📝 Abrir truekeys.ini
+              </button>
+            </div>
           </div>
 
           <!-- Modo de Troca -->
@@ -391,7 +401,7 @@
 
           <!-- Opção discreta / escondida no rodapé das Configurações -->
           <details class="secret-settings card-full" id="secretSettings">
-            <summary id="secretSettingsSummary">v1.0.6 • Opções internas</summary>
+            <summary id="secretSettingsSummary">v1.0.8 • Opções internas</summary>
             <div class="secret-settings-body">
               <label class="checkbox-row">
                 <input type="checkbox" id="cfgDisableAds" />
@@ -524,6 +534,11 @@
 
         <label class="field-label mt-12">Cor de destaque</label>
         <div class="color-picker" id="pmColorPicker"></div>
+
+        <label class="checkbox-row mt-12">
+          <input type="checkbox" id="pmDisableTrueKeys" />
+          <span>🎮 Iniciar sem TrueKeys neste perfil (modo Controle)</span>
+        </label>
 
         <!-- Seção de origem (apenas ao criar) -->
         <div id="pmSourceSection">

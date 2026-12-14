@@ -132,6 +132,29 @@ function openInExplorer(targetPath) {
 }
 
 /**
+ * Abre um arquivo com o aplicativo padrão do Windows (ex.: truekeys.ini).
+ */
+function openFileDefault(targetPath) {
+  if (!targetPath || !fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+    throw new AppError({
+      code: 'ERR_FILE_NOT_FOUND',
+      title: 'Arquivo não encontrado',
+      message: `O arquivo "${targetPath}" não existe no computador.`,
+      suggestion: 'Verifique se o arquivo existe no local esperado.',
+      statusCode: 404
+    });
+  }
+  const safePath = path.resolve(targetPath).replace(/"/g, '');
+  const child = spawn('cmd.exe', ['/c', `start "" "${safePath}"`], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    windowsVerbatimArguments: true
+  });
+  child.unref();
+}
+
+/**
  * Verifica se processos potencialmente conflitantes (ex: GTA VI ou o próprio executável do launcher)
  * estão rodando no momento.
  * @param {string} [launcherExePath]
@@ -321,6 +344,7 @@ module.exports = {
   pickFolderDialog,
   pickFileDialog,
   openInExplorer,
+  openFileDefault,
   detectRunningGameProcesses,
   findExecutablesInDir,
   launchExecutable

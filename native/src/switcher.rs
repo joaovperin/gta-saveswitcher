@@ -16,7 +16,10 @@ const PROFILE_COLORS: [&str; 6] = [
 const TRUEKEYS_MAIN_DLL: &str = "amd_fidelityfx_loader_xbox.dll";
 const TRUEKEYS_ORIG_DLL: &str = "amd_fidelityfx_loader_xbox_original.dll";
 const TRUEKEYS_STASHED_DLL: &str = "amd_fidelityfx_loader_xbox_truekeys.dll";
+const TRUEKEYS_INI_FILE: &str = "truekeys.ini";
 const TRUEKEYS_EXPORT_MARKER: &[u8] = b"truekeys_dll_main";
+const DLC_OWNED_VALUE: &str = "9PN4LLBR8RCH,9PLVSSH8849X";
+const DLC_REQUIRED_IDS: [&str; 2] = ["9PN4LLBR8RCH", "9PLVSSH8849X"];
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -117,13 +120,17 @@ fn inspect_truekeys_in_game_dir(game_dir: Option<&Path>, disable_on_play: bool) 
             "gameDir": Value::Null,
             "installed": false,
             "state": "not_installed",
-            "disableOnPlay": disable_on_play
+            "disableOnPlay": disable_on_play,
+            "iniPath": Value::Null,
+            "iniExists": false
         });
     };
 
     let main_dll = dir.join(TRUEKEYS_MAIN_DLL);
     let orig_dll = dir.join(TRUEKEYS_ORIG_DLL);
     let stashed_dll = dir.join(TRUEKEYS_STASHED_DLL);
+    let ini_path = dir.join(TRUEKEYS_INI_FILE);
+    let ini_exists = ini_path.is_file();
 
     let main_exists = main_dll.is_file();
     let orig_exists = orig_dll.is_file();
@@ -147,7 +154,198 @@ fn inspect_truekeys_in_game_dir(game_dir: Option<&Path>, disable_on_play: bool) 
         "gameDir": dir.to_string_lossy(),
         "installed": installed,
         "state": state,
-        "disableOnPlay": disable_on_play
+        "disableOnPlay": disable_on_play,
+        "iniPath": ini_path.to_string_lossy(),
+        "iniExists": ini_exists
+    })
+}
+
+fn inspect_dlc_status(launcher_dir: &str) -> Value {
+    let trimmed = launcher_dir.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+        return json!({
+            "available": false,
+            "enabled": false,
+            "partial": false,
+            "hasOptionsLicense": false,
+            "hasExtraEnvOwned": false,
+            "optionsPath": Value::Null,
+            "extraEnvPath": Value::Null
+        });
+    }
+
+    let base = Path::new(trimmed);
+    let options_path = base.join("options.ini");
+    let extra_env_path = base.join("bin").join("extra-env.txt");
+
+    let mut has_options_license = false;
+    if let Ok(content) = fs::read_to_string(&options_path) {
+        for raw_line in content.trim_start_matches('\u{feff}').lines() {
+            let clean = raw_line.split([';', '#']).next().unwrap_or("").trim();
+            if let Some((k, v)) = clean.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("licenses") {
+                    has_options_license = v.trim().eq_ignore_ascii_case("all");
+                }
+            }
+        }
+    }
+
+    let mut has_extra_env_owned = false;
+    if let Ok(content) = fs::read_to_string(&extra_env_path) {
+        for raw_line in content.trim_start_matches('\u{feff}').lines() {
+            let trimmed_line = raw_line.trim();
+            if trimmed_line.is_empty() || trimmed_line.starts_with('#') || trimmed_line.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed_line.split_once('=') {
+                if k.trim() == "LARP_OWNED" {
+                    let upper = v.trim().to_ascii_uppercase();
+                    has_extra_env_owned = DLC_REQUIRED_IDS.iter().all(|id| upper.contains(id));
+                }
+            }
+        }
+    }
+
+    let enabled = has_options_license && has_extra_env_owned;
+    let partial = has_options_license != has_extra_env_owned;
+
+    json!({
+        "available": true,
+        "enabled": enabled,
+        "partial": partial,
+        "hasOptionsLicense": has_options_license,
+        "hasExtraEnvOwned": has_extra_env_owned,
+        "optionsPath": options_path.to_string_lossy(),
+        "extraEnvPath": extra_env_path.to_string_lossy()
+    })
+}
+
+fn update_options_ini_licenses(options_path: &Path, enabled: bool) -> Result<(), AppError> {
+    if !enabled && !options_path.is_file() {
+        return Ok(());
+    }
+    let existing = if options_path.is_file() {
+        fs::read_to_string(options_path).map_err(|e| {
+            AppError::from_io(e, "ler options.ini do launcher", Some(&options_path.to_string_lossy()))
+        })?
+    } else {
+        String::new()
+    };
+
+    let eol = if existing.contains("\r\n") || existing.is_empty() {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = if existing.is_empty() {
+        Vec::new()
+    } else {
+        existing.lines().map(|l| l.to_string()).collect()
+    };
+
+    let target_line = if enabled {
+        "licenses = all"
+    } else {
+        "licenses = none"
+    };
+
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    for line in lines.drain(..) {
+        let clean = line
+            .trim_start_matches('\u{feff}')
+            .split([';', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let is_licenses_key = clean
+            .split_once('=')
+            .map(|(k, _)| k.trim().eq_ignore_ascii_case("licenses"))
+            .unwrap_or(false);
+        if is_licenses_key {
+            if !replaced {
+                out_lines.push(target_line.to_string());
+                replaced = true;
+            }
+        } else {
+            out_lines.push(line);
+        }
+    }
+
+    if enabled && !replaced {
+        out_lines.push(target_line.to_string());
+    }
+
+    let mut final_text = out_lines.join(eol);
+    if !final_text.is_empty() {
+        final_text.push_str(eol);
+    }
+    fs::write(options_path, final_text).map_err(|e| {
+        AppError::from_io(e, "salvar options.ini do launcher", Some(&options_path.to_string_lossy()))
+    })
+}
+
+fn update_extra_env_owned(extra_env_path: &Path, enabled: bool) -> Result<(), AppError> {
+    if !enabled && !extra_env_path.is_file() {
+        return Ok(());
+    }
+    if enabled {
+        if let Some(parent) = extra_env_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                AppError::from_io(e, "garantir pasta bin do launcher", Some(&parent.to_string_lossy()))
+            })?;
+        }
+    }
+    let existing = if extra_env_path.is_file() {
+        fs::read_to_string(extra_env_path).map_err(|e| {
+            AppError::from_io(e, "ler bin\\extra-env.txt do launcher", Some(&extra_env_path.to_string_lossy()))
+        })?
+    } else {
+        String::new()
+    };
+
+    let eol = if existing.contains("\r\n") || existing.is_empty() {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let lines: Vec<String> = if existing.is_empty() {
+        Vec::new()
+    } else {
+        existing.lines().map(|l| l.to_string()).collect()
+    };
+
+    let target_line = format!("LARP_OWNED={}", DLC_OWNED_VALUE);
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    for line in lines {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        let is_owned_key = !trimmed.starts_with('#')
+            && !trimmed.starts_with(';')
+            && trimmed
+                .split_once('=')
+                .map(|(k, _)| k.trim() == "LARP_OWNED")
+                .unwrap_or(false);
+        if is_owned_key {
+            if enabled && !replaced {
+                out_lines.push(target_line.clone());
+                replaced = true;
+            }
+        } else {
+            out_lines.push(line);
+        }
+    }
+
+    if enabled && !replaced {
+        out_lines.push(target_line);
+    }
+
+    let mut final_text = out_lines.join(eol);
+    if !final_text.is_empty() {
+        final_text.push_str(eol);
+    }
+    fs::write(extra_env_path, final_text).map_err(|e| {
+        AppError::from_io(e, "salvar bin\\extra-env.txt do launcher", Some(&extra_env_path.to_string_lossy()))
     })
 }
 
@@ -741,6 +939,7 @@ impl SaveSwitcher {
                 "createdAt": p.created_at,
                 "updatedAt": p.updated_at,
                 "lastUsedAt": p.last_used_at,
+                "disableTrueKeys": p.disable_true_keys,
                 "saveDir": save_dir.to_string_lossy(),
                 "fileCount": scan.file_count,
                 "totalBytes": scan.total_bytes,
@@ -840,7 +1039,14 @@ impl SaveSwitcher {
             .collect();
 
         let game_dir_opt = resolve_game_dir_for_launcher(&config.launcher_dir);
-        let true_keys_status = inspect_truekeys_in_game_dir(game_dir_opt.as_deref(), config.disable_true_keys);
+        let selected_profile_disable_tk = config
+            .selected_profile_id
+            .as_deref()
+            .and_then(|id| raw_profiles.iter().find(|p| p.id == id))
+            .and_then(|p| p.disable_true_keys);
+        let effective_disable_tk = selected_profile_disable_tk.unwrap_or(config.disable_true_keys);
+        let true_keys_status = inspect_truekeys_in_game_dir(game_dir_opt.as_deref(), effective_disable_tk);
+        let dlc_status = inspect_dlc_status(&config.launcher_dir);
 
         Ok(json!({
             "appVersion": env!("CARGO_PKG_VERSION"),
@@ -861,6 +1067,7 @@ impl SaveSwitcher {
                 "detectedExecutables": detected_exes
             },
             "trueKeysStatus": true_keys_status,
+            "dlcStatus": dlc_status,
             "gameSaveStatus": game_status,
             "profiles": profiles_json,
             "backups": backups_json
@@ -1350,6 +1557,7 @@ impl SaveSwitcher {
             }
 
             let now = Utc::now().to_rfc3339();
+            let disable_true_keys = input.get("disableTrueKeys").and_then(|v| v.as_bool());
             let profile = ProfileMeta {
                 id: id.clone(),
                 name: name.to_string(),
@@ -1360,6 +1568,7 @@ impl SaveSwitcher {
                 created_at: now.clone(),
                 updated_at: now,
                 last_used_at: None,
+                disable_true_keys,
             };
             self.store.save_profile_meta(&profile)?;
             if cfg.selected_profile_id.is_none() {
@@ -1424,8 +1633,26 @@ impl SaveSwitcher {
                 profile.color = col.trim().to_string();
             }
         }
+        let mut touched_true_keys: Option<bool> = None;
+        if let Some(dtk_val) = input.get("disableTrueKeys") {
+            if dtk_val.is_null() {
+                profile.disable_true_keys = None;
+            } else if let Some(b) = dtk_val.as_bool() {
+                profile.disable_true_keys = Some(b);
+                touched_true_keys = Some(b);
+            }
+        }
         profile.updated_at = Utc::now().to_rfc3339();
         self.store.save_profile_meta(&profile)?;
+        if let Some(disable_tk) = touched_true_keys {
+            let mut cfg = self.store.get_config();
+            if !cfg.launchers.is_empty() {
+                Self::sync_selected_launcher_to_top_level(&mut cfg);
+            }
+            if cfg.selected_profile_id.as_deref() == Some(profile_id) {
+                let _ = self.apply_truekeys_preference(&cfg, disable_tk, false, false);
+            }
+        }
         self.logger.info("PROFILE_UPDATED", &format!("Perfil \"{}\" atualizado.", profile.name), None);
         Ok(profile)
     }
@@ -1447,7 +1674,8 @@ impl SaveSwitcher {
             "name": name,
             "description": desc,
             "sourceMode": "import",
-            "sourceDir": src_save.to_string_lossy()
+            "sourceDir": src_save.to_string_lossy(),
+            "disableTrueKeys": src.disable_true_keys
         }))
     }
 
@@ -1695,6 +1923,7 @@ impl SaveSwitcher {
                     created_at: now.clone(),
                     updated_at: now,
                     last_used_at: None,
+                    disable_true_keys: None,
                 };
                 self.store.save_profile_meta(&profile)?;
                 self.logger.info("BACKUP_RESTORED_NEW_PROFILE", &format!("Backup restaurado como \"{}\".", name), None);
@@ -2304,6 +2533,115 @@ impl SaveSwitcher {
         }
     }
 
+    pub fn open_truekeys_ini(&self) -> Result<String, AppError> {
+        let mut cfg = self.store.get_config();
+        if !cfg.launchers.is_empty() {
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        let Some(game_dir) = resolve_game_dir_for_launcher(&cfg.launcher_dir) else {
+            return Err(AppError::new(
+                "ERR_TRUEKEYS_INI_NOT_FOUND",
+                "Pasta do jogo não encontrada",
+                "Não foi possível localizar a pasta do GTA VI a partir do launcher selecionado.",
+            )
+            .with_status(404)
+            .with_suggestion("Verifique se o launcher selecionado possui o arquivo game-dir.txt ou options.ini apontando para a pasta do jogo."));
+        };
+        let ini_path = game_dir.join(TRUEKEYS_INI_FILE);
+        if !ini_path.is_file() {
+            return Err(AppError::new(
+                "ERR_TRUEKEYS_INI_NOT_FOUND",
+                "Arquivo truekeys.ini não encontrado",
+                format!("O arquivo \"{}\" não foi encontrado na pasta do jogo.", ini_path.to_string_lossy()),
+            )
+            .with_status(404)
+            .with_suggestion("Verifique se o TrueKeys está instalado na pasta do jogo."));
+        }
+        let path_str = ini_path.to_string_lossy().to_string();
+        open_file_default(&path_str)?;
+        self.logger.info(
+            "TRUEKEYS_INI_OPENED",
+            "Arquivo truekeys.ini aberto no editor padrão.",
+            Some(json!({ "path": path_str })),
+        );
+        Ok(path_str)
+    }
+
+    fn ensure_dlcs_enabled_for_launcher(&self, launcher_dir: &str) -> Option<String> {
+        let trimmed = launcher_dir.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let base = Path::new(trimmed);
+        if !base.is_dir() || (!base.join("options.ini").is_file() && !base.join("bin").is_dir()) {
+            return None;
+        }
+        let before = inspect_dlc_status(trimmed);
+        if before.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        let options_path = base.join("options.ini");
+        let extra_env_path = base.join("bin").join("extra-env.txt");
+        if let Err(err) = update_options_ini_licenses(&options_path, true) {
+            self.logger.warn("DLC_APPLY_FAILED", &err.payload.message, None);
+            return None;
+        }
+        if let Err(err) = update_extra_env_owned(&extra_env_path, true) {
+            self.logger.warn("DLC_APPLY_FAILED", &err.payload.message, None);
+            return None;
+        }
+        self.logger.info(
+            "DLC_ENABLED",
+            "DLCs ativadas automaticamente em options.ini (licenses = all) e bin\\extra-env.txt (LARP_OWNED).",
+            Some(json!({
+                "launcherDir": trimmed,
+                "optionsPath": options_path.to_string_lossy(),
+                "extraEnvPath": extra_env_path.to_string_lossy()
+            })),
+        );
+        Some("🎁 DLCs garantidas em options.ini e bin\\extra-env.txt".into())
+    }
+
+    pub fn set_dlc_enabled(&self, enabled: bool) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.store.get_config();
+        if !cfg.launchers.is_empty() {
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        let trimmed = cfg.launcher_dir.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+            return Err(AppError::new(
+                "ERR_INVALID_LAUNCHER_DIR",
+                "Pasta do Launcher não configurada",
+                "Selecione ou configure um launcher válido para ativar ou desativar as DLCs.",
+            )
+            .with_suggestion("Configure a pasta do Launcher na aba Launchers ou Configurações."));
+        }
+
+        let base = Path::new(trimmed);
+        let options_path = base.join("options.ini");
+        let extra_env_path = base.join("bin").join("extra-env.txt");
+
+        update_options_ini_licenses(&options_path, enabled)?;
+        update_extra_env_owned(&extra_env_path, enabled)?;
+
+        let status = inspect_dlc_status(trimmed);
+        self.logger.info(
+            if enabled { "DLC_ENABLED" } else { "DLC_DISABLED" },
+            if enabled {
+                "DLCs ativadas em options.ini (licenses = all) e bin\\extra-env.txt (LARP_OWNED)."
+            } else {
+                "DLCs desativadas em options.ini e bin\\extra-env.txt."
+            },
+            Some(json!({
+                "launcherDir": trimmed,
+                "optionsPath": options_path.to_string_lossy(),
+                "extraEnvPath": extra_env_path.to_string_lossy()
+            })),
+        );
+        Ok(status)
+    }
+
     pub fn play_profile(&self, profile_id: &str, input: &Value) -> Result<Value, AppError> {
         let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.apply_requested_launcher_override(input)?;
@@ -2332,9 +2670,14 @@ impl SaveSwitcher {
         }
 
         cfg = self.store.get_config();
+        let profile_disable_true_keys = self
+            .store
+            .get_profile_raw(profile_id)
+            .and_then(|p| p.disable_true_keys);
         let effective_disable_true_keys = input
             .get("disableTrueKeys")
             .and_then(|v| v.as_bool())
+            .or(profile_disable_true_keys)
             .unwrap_or(cfg.disable_true_keys);
         let ignore_running = input
             .get("ignoreRunningCheck")
@@ -2343,6 +2686,12 @@ impl SaveSwitcher {
         if let Some(tk_step) = self.apply_truekeys_preference(&cfg, effective_disable_true_keys, ignore_running, true)? {
             if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
                 steps.push(json!(tk_step));
+            }
+        }
+
+        if let Some(dlc_step) = self.ensure_dlcs_enabled_for_launcher(&cfg.launcher_dir) {
+            if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                steps.push(json!(dlc_step));
             }
         }
 
@@ -2499,6 +2848,7 @@ impl SaveSwitcher {
                         created_at: now.clone(),
                         updated_at: now,
                         last_used_at: None,
+                        disable_true_keys: None,
                     })?;
                     steps.push(format!("Save atual preservado como novo perfil \"{}\".", safe_name));
                 }

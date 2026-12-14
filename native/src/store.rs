@@ -133,6 +133,8 @@ pub struct ProfileMeta {
     pub updated_at: String,
     #[serde(default)]
     pub last_used_at: Option<String>,
+    #[serde(default)]
+    pub disable_true_keys: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

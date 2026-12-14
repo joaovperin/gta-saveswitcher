@@ -221,6 +221,17 @@ function createServer(switcher, options = {}) {
         return sendJson(res, 200, { ok: true });
       }
 
+      if (method === 'POST' && pathname === '/api/open-truekeys-ini') {
+        const iniPath = switcher.openTrueKeysIni();
+        return sendJson(res, 200, { ok: true, path: iniPath });
+      }
+
+      if (method === 'POST' && pathname === '/api/dlc') {
+        const body = await readJsonBody(req);
+        const dlcStatus = switcher.setDlcEnabled(Boolean(body.enabled));
+        return sendJson(res, 200, { ok: true, dlcStatus, state: switcher.getState() });
+      }
+
       if (method === 'POST' && pathname === '/api/preview-folder') {
         const body = await readJsonBody(req);
         const preview = switcher.previewSaveFolder(body.path);

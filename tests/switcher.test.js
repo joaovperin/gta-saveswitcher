@@ -596,6 +596,90 @@ test('TrueKeys: detecta via game-dir.txt, desabilita para modo Controle e reativ
     switcher.updateSettings({ disableTrueKeys: false });
     assert.equal(switcher.getState().trueKeysStatus.state, 'enabled');
     assert.equal(fs.readFileSync(mainDll).equals(tkBytes), true);
+
+    // Salvar preferência de TrueKeys por perfil tem precedência sobre o launcher
+    const profilePad = (await switcher.createProfile({
+      name: 'Perfil Controle',
+      sourceMode: 'import',
+      sourceDir: sb.importB,
+      disableTrueKeys: true
+    })).profile;
+    switcher.updateProfile(profile.id, { disableTrueKeys: false });
+
+    // Mesmo usando launcherMnk (disableTrueKeys: false), profilePad desabilita TrueKeys!
+    await switcher.playProfile(profilePad.id, { launcherId: launcherMnk.id });
+    assert.equal(switcher.getState().trueKeysStatus.state, 'disabled');
+    assert.equal(fs.readFileSync(mainDll).equals(origBytes), true);
+
+    // E usando profile (disableTrueKeys: false) mesmo no launcherPad, reativa TrueKeys!
+    await switcher.playProfile(profile.id, { launcherId: launcherPad.id });
+    assert.equal(switcher.getState().trueKeysStatus.state, 'enabled');
+    assert.equal(fs.readFileSync(mainDll).equals(tkBytes), true);
+
+    // Clonar perfil preserva disableTrueKeys
+    const clonedPad = (await switcher.duplicateProfile(profilePad.id)).profile;
+    assert.equal(clonedPad.disableTrueKeys, true);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('DLCs: aplica automaticamente licenses = all no options.ini e LARP_OWNED no bin\\extra-env.txt ao dar Play', async () => {
+  const sb = makeTempSandbox();
+  try {
+    const launcherDir = path.join(sb.root, 'GimzzyLarpV4.8');
+    const binDir = path.join(launcherDir, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(launcherDir, 'play.cmd'), '@echo off\r\n', 'utf8');
+    fs.writeFileSync(
+      path.join(launcherDir, 'options.ini'),
+      '; Header comment\r\nframe_rate = 60\r\nkeyboard = on\r\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(binDir, 'extra-env.txt'),
+      '# Extra switches\r\nLARP_SLFG_MATRICES=1\r\n',
+      'utf8'
+    );
+
+    const switcher = new SaveSwitcher({
+      dataDir: sb.dataDir,
+      processDetector: async () => [],
+      launcherRunner: (exe, dir) => ({ pid: 9999, executable: exe, cwd: dir })
+    });
+    switcher.updateSettings({ switchMode: 'copy' });
+    const profile = (await switcher.createProfile({
+      name: 'DlcTest',
+      sourceMode: 'import',
+      sourceDir: sb.importA
+    })).profile;
+    switcher.createLauncher({
+      name: 'Gizzmo v4.8',
+      launcherDir,
+      gameSaveDir: sb.gameSaveDir
+    });
+
+    // Inicialmente ausente nos dois arquivos
+    let state = switcher.getState();
+    assert.equal(state.dlcStatus.available, true);
+    assert.equal(state.dlcStatus.enabled, false);
+
+    // Dar Play aplica fixo automaticamente sem perder linhas existentes
+    const playRes = await switcher.playProfile(profile.id);
+    assert.equal(playRes.requiresConfirmation, false);
+    assert.ok(playRes.steps.some((s) => s.includes('DLCs garantidas')));
+
+    state = switcher.getState();
+    assert.equal(state.dlcStatus.enabled, true);
+    assert.equal(state.dlcStatus.hasOptionsLicense, true);
+    assert.equal(state.dlcStatus.hasExtraEnvOwned, true);
+
+    const optAfterOn = fs.readFileSync(path.join(launcherDir, 'options.ini'), 'utf8');
+    const envAfterOn = fs.readFileSync(path.join(binDir, 'extra-env.txt'), 'utf8');
+    assert.match(optAfterOn, /frame_rate = 60/);
+    assert.match(optAfterOn, /licenses = all/);
+    assert.match(envAfterOn, /LARP_SLFG_MATRICES=1/);
+    assert.match(envAfterOn, /LARP_OWNED=9PN4LLBR8RCH,9PLVSSH8849X/);
   } finally {
     sb.cleanup();
   }

@@ -335,17 +335,26 @@ function renderHeroLauncherPicker() {
 }
 
 function renderHeroTrueKeysToggle() {
+  const row = document.getElementById('heroTrueKeysRow');
   const wrap = document.getElementById('heroTrueKeysToggle');
   const input = document.getElementById('heroEnableTrueKeys');
   const label = document.getElementById('heroTrueKeysLabel');
   const hint = document.getElementById('heroTrueKeysHint');
-  if (!wrap || !input || !appState) return;
+  const iniBtn = document.getElementById('btnHeroOpenTrueKeysIni');
+  if (!row || !wrap || !input || !appState) return;
 
-  const tk = appState.trueKeysStatus || { installed: false, state: 'not_installed', disableOnPlay: false };
-  const disableOnPlay = Boolean(appState.config?.disableTrueKeys);
-  const shouldShow = Boolean(tk.installed || disableOnPlay);
-  wrap.classList.toggle('hidden', !shouldShow);
+  const tk = appState.trueKeysStatus || { installed: false, state: 'not_installed', disableOnPlay: false, iniExists: false };
+  const selectedProfile = (appState.profiles || []).find((p) => p.id === selectedProfileId);
+  const disableOnPlay = typeof selectedProfile?.disableTrueKeys === 'boolean'
+    ? selectedProfile.disableTrueKeys
+    : Boolean(appState.config?.disableTrueKeys);
+  const shouldShow = Boolean(tk.installed || tk.iniExists || disableOnPlay);
+  row.classList.toggle('hidden', !shouldShow);
   if (!shouldShow) return;
+
+  if (iniBtn) {
+    iniBtn.classList.toggle('hidden', !tk.iniExists);
+  }
 
   const enabled = !disableOnPlay;
   input.checked = enabled;
@@ -354,12 +363,12 @@ function renderHeroTrueKeysToggle() {
     label.textContent = '⌨️ TrueKeys: ATIVO';
     hint.textContent = tk.state === 'disabled'
       ? 'Será reativado ao clicar em Jogar'
-      : 'Teclado/Mouse nativos (desligue p/ controle)';
+      : 'Salvo neste perfil (desligue p/ controle)';
   } else {
     label.textContent = '🎮 TrueKeys: DESATIVADO';
     hint.textContent = tk.state === 'enabled'
       ? 'Será desativado ao clicar em Jogar'
-      : 'Modo Controle ativo (DualSense/Xbox)';
+      : 'Salvo neste perfil (Modo Controle)';
   }
 }
 
@@ -467,12 +476,17 @@ function renderProfilesGrid() {
       : p.isActive
         ? '<span class="badge badge-cyan">✓ Ativo</span>'
         : '';
+    const tkBadge = p.disableTrueKeys === true
+      ? '<span class="badge badge-warning">🎮 Controle</span>'
+      : p.disableTrueKeys === false
+        ? '<span class="badge badge-neutral">⌨️ TrueKeys</span>'
+        : '';
 
     return `
       <div class="profile-card ${isSelected ? 'selected' : ''}" data-profile-id="${escapeHtml(p.id)}" style="--card-accent: ${escapeHtml(p.color || COLORS[0])}">
         <div class="profile-card-top">
           <div class="profile-card-title">${escapeHtml(p.name)}</div>
-          ${statusBadge}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">${statusBadge}${tkBadge}</div>
         </div>
         <div class="profile-card-desc">${escapeHtml(p.description || 'Sem notas')}</div>
         <div class="profile-card-stats">
@@ -544,6 +558,10 @@ function renderSettingsForm() {
   const cfgDisableTrueKeysEl = document.getElementById('cfgDisableTrueKeys');
   if (cfgDisableTrueKeysEl) {
     cfgDisableTrueKeysEl.checked = Boolean(config.disableTrueKeys);
+  }
+  const cfgOpenIniBtn = document.getElementById('btnSettingsOpenTrueKeysIni');
+  if (cfgOpenIniBtn) {
+    cfgOpenIniBtn.classList.toggle('hidden', !appState.trueKeysStatus?.iniExists);
   }
   document.getElementById('cfgAutoBackup').checked = Boolean(config.autoBackupBeforePlay);
   document.getElementById('cfgMaxBackups').value = config.maxAutoBackups || 25;
@@ -723,6 +741,8 @@ function openCreateProfileModal() {
   document.getElementById('pmProfileId').value = '';
   document.getElementById('pmName').value = '';
   document.getElementById('pmDescription').value = '';
+  const pmTkNew = document.getElementById('pmDisableTrueKeys');
+  if (pmTkNew) pmTkNew.checked = Boolean(appState?.config?.disableTrueKeys);
   document.getElementById('pmSourceDir').value = '';
   document.getElementById('pmSourcePreview').classList.add('hidden');
   document.getElementById('pmSourceSection').classList.remove('hidden');
@@ -740,6 +760,12 @@ function openEditProfileModal(profileId) {
   document.getElementById('pmProfileId').value = profile.id;
   document.getElementById('pmName').value = profile.name;
   document.getElementById('pmDescription').value = profile.description || '';
+  const pmTkEdit = document.getElementById('pmDisableTrueKeys');
+  if (pmTkEdit) {
+    pmTkEdit.checked = typeof profile.disableTrueKeys === 'boolean'
+      ? profile.disableTrueKeys
+      : Boolean(appState?.config?.disableTrueKeys);
+  }
   document.getElementById('pmSourceSection').classList.add('hidden');
   document.getElementById('pmSubmitBtn').textContent = 'Salvar Alterações';
   renderColorPicker(profile.color || COLORS[0]);
@@ -1004,29 +1030,45 @@ function wireEvents() {
   document.getElementById('heroEnableTrueKeys')?.addEventListener('change', async (e) => {
     const enabled = Boolean(e.target.checked);
     const disableTrueKeys = !enabled;
-    const res = await api('/api/settings', {
-      method: 'POST',
-      body: { disableTrueKeys }
-    });
+    const selectedProfile = (appState?.profiles || []).find((p) => p.id === selectedProfileId);
+    const res = selectedProfile
+      ? await api(`/api/profiles/${encodeURIComponent(selectedProfile.id)}`, {
+          method: 'PUT',
+          body: { disableTrueKeys }
+        })
+      : await api('/api/settings', {
+          method: 'POST',
+          body: { disableTrueKeys }
+        });
     if (res) {
       const tkState = res.state?.trueKeysStatus?.state;
+      const scopeLabel = selectedProfile ? `Salvo no perfil "${selectedProfile.name}". ` : '';
       if (disableTrueKeys) {
         showToast(
           '🎮 TrueKeys desativado (Modo Controle)',
-          tkState === 'disabled'
+          scopeLabel + (tkState === 'disabled'
             ? 'DLL original restaurada. Pode jogar com o controle normalmente.'
-            : 'Será aplicado automaticamente ao clicar em Jogar (feche o jogo se estiver aberto).'
+            : 'Será aplicado automaticamente ao clicar em Jogar (feche o jogo se estiver aberto).')
         );
       } else {
         showToast(
           '⌨️ TrueKeys ativado (Teclado/Mouse)',
-          tkState === 'enabled'
+          scopeLabel + (tkState === 'enabled'
             ? 'TrueKeys pronto para iniciar com o jogo.'
-            : 'Será reativado automaticamente ao clicar em Jogar.'
+            : 'Será reativado automaticamente ao clicar em Jogar.')
         );
       }
     }
   });
+
+  const openTrueKeysIni = async () => {
+    const res = await api('/api/open-truekeys-ini', { method: 'POST', body: {} });
+    if (res && res.path) {
+      showToast('📝 truekeys.ini aberto', res.path);
+    }
+  };
+  document.getElementById('btnHeroOpenTrueKeysIni')?.addEventListener('click', openTrueKeysIni);
+  document.getElementById('btnSettingsOpenTrueKeysIni')?.addEventListener('click', openTrueKeysIni);
 
   document.getElementById('lmColorPicker').addEventListener('click', (e) => {
     const btn = e.target.closest('.color-swatch');
@@ -1251,11 +1293,12 @@ function wireEvents() {
     const name = document.getElementById('pmName').value.trim();
     const description = document.getElementById('pmDescription').value.trim();
     const color = document.querySelector('#pmColorPicker .color-swatch.active')?.dataset.color || COLORS[0];
+    const disableTrueKeys = Boolean(document.getElementById('pmDisableTrueKeys')?.checked);
 
     if (editId) {
       const res = await api(`/api/profiles/${encodeURIComponent(editId)}`, {
         method: 'PUT',
-        body: { name, description, color },
+        body: { name, description, color, disableTrueKeys },
         loadingMsg: 'Salvando perfil...'
       });
       if (res) {
@@ -1270,7 +1313,7 @@ function wireEvents() {
 
     const res = await api('/api/profiles', {
       method: 'POST',
-      body: { name, description, color, sourceMode, sourceDir },
+      body: { name, description, color, sourceMode, sourceDir, disableTrueKeys },
       loadingMsg: 'Copiando arquivos de save para o AppData...'
     });
     if (res) {
@@ -1336,6 +1379,7 @@ function wireEvents() {
     if (card) {
       selectedProfileId = card.dataset.profileId;
       renderHero();
+      renderHeroTrueKeysToggle();
       renderProfilesGrid();
       api('/api/settings', { method: 'POST', body: { selectedProfileId } });
     }

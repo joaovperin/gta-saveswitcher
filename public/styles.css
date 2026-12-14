@@ -537,6 +537,32 @@ body {
   border-color: rgba(0, 229, 255, 0.35);
 }
 
+.hero-truekeys-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.hero-truekeys-row .hero-truekeys-toggle {
+  flex: 1;
+  min-width: 0;
+}
+
+.hero-ini-btn {
+  padding: 0 10px;
+  white-space: nowrap;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.settings-truekeys-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .hero-truekeys-toggle {
   display: flex;
   align-items: center;

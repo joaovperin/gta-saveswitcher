@@ -207,6 +207,17 @@ fn handle_api(
             Ok((200, json!({ "ok": true })))
         }
 
+        ("POST", "/api/open-truekeys-ini") => {
+            let path = switcher.open_truekeys_ini()?;
+            Ok((200, json!({ "ok": true, "path": path })))
+        }
+
+        ("POST", "/api/dlc") => {
+            let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dlc_status = switcher.set_dlc_enabled(enabled)?;
+            Ok((200, json!({ "ok": true, "dlcStatus": dlc_status, "state": switcher.get_state()? })))
+        }
+
         ("POST", "/api/preview-folder") => {
             let p = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let preview = switcher.preview_save_folder(p)?;

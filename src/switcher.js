@@ -29,7 +29,8 @@ const {
 const {
   detectRunningGameProcesses,
   findExecutablesInDir,
-  launchExecutable
+  launchExecutable,
+  openFileDefault
 } = require('./windows-dialogs');
 
 const PROFILE_COLORS = [
@@ -44,7 +45,10 @@ const PROFILE_COLORS = [
 const TRUEKEYS_MAIN_DLL = 'amd_fidelityfx_loader_xbox.dll';
 const TRUEKEYS_ORIG_DLL = 'amd_fidelityfx_loader_xbox_original.dll';
 const TRUEKEYS_STASHED_DLL = 'amd_fidelityfx_loader_xbox_truekeys.dll';
+const TRUEKEYS_INI_FILE = 'truekeys.ini';
 const TRUEKEYS_EXPORT_MARKER = Buffer.from('truekeys_dll_main', 'ascii');
+const DLC_OWNED_VALUE = '9PN4LLBR8RCH,9PLVSSH8849X';
+const DLC_REQUIRED_IDS = ['9PN4LLBR8RCH', '9PLVSSH8849X'];
 
 function isTrueKeysDll(filePath) {
   try {
@@ -129,13 +133,17 @@ function inspectTrueKeysInGameDir(gameDir, disableOnPlay = false) {
       gameDir: null,
       installed: false,
       state: 'not_installed',
-      disableOnPlay: Boolean(disableOnPlay)
+      disableOnPlay: Boolean(disableOnPlay),
+      iniPath: null,
+      iniExists: false
     };
   }
 
   const mainDll = path.join(gameDir, TRUEKEYS_MAIN_DLL);
   const origDll = path.join(gameDir, TRUEKEYS_ORIG_DLL);
   const stashedDll = path.join(gameDir, TRUEKEYS_STASHED_DLL);
+  const iniPath = path.join(gameDir, TRUEKEYS_INI_FILE);
+  const iniExists = fs.existsSync(iniPath);
 
   const mainExists = fs.existsSync(mainDll);
   const origExists = fs.existsSync(origDll);
@@ -163,8 +171,143 @@ function inspectTrueKeysInGameDir(gameDir, disableOnPlay = false) {
     gameDir,
     installed,
     state,
-    disableOnPlay: Boolean(disableOnPlay)
+    disableOnPlay: Boolean(disableOnPlay),
+    iniPath,
+    iniExists
   };
+}
+
+function inspectDlcStatus(launcherDir) {
+  const trimmed = String(launcherDir || '').trim();
+  if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
+    return {
+      available: false,
+      enabled: false,
+      partial: false,
+      hasOptionsLicense: false,
+      hasExtraEnvOwned: false,
+      optionsPath: null,
+      extraEnvPath: null
+    };
+  }
+
+  const optionsPath = path.join(trimmed, 'options.ini');
+  const extraEnvPath = path.join(trimmed, 'bin', 'extra-env.txt');
+
+  let hasOptionsLicense = false;
+  if (fs.existsSync(optionsPath)) {
+    try {
+      const content = fs.readFileSync(optionsPath, 'utf8').replace(/^\uFEFF/, '');
+      for (const rawLine of content.split(/\r?\n/)) {
+        const clean = rawLine.split(/[;#]/)[0].trim();
+        const eqIdx = clean.indexOf('=');
+        if (eqIdx > 0) {
+          const k = clean.slice(0, eqIdx).trim().toLowerCase();
+          const v = clean.slice(eqIdx + 1).trim().toLowerCase();
+          if (k === 'licenses') {
+            hasOptionsLicense = v === 'all';
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  let hasExtraEnvOwned = false;
+  if (fs.existsSync(extraEnvPath)) {
+    try {
+      const content = fs.readFileSync(extraEnvPath, 'utf8').replace(/^\uFEFF/, '');
+      for (const rawLine of content.split(/\r?\n/)) {
+        const trimmedLine = rawLine.trim();
+        if (!trimmedLine || trimmedLine.startsWith('#') || trimmedLine.startsWith(';')) continue;
+        const eqIdx = trimmedLine.indexOf('=');
+        if (eqIdx > 0) {
+          const k = trimmedLine.slice(0, eqIdx).trim();
+          const v = trimmedLine.slice(eqIdx + 1).trim().toUpperCase();
+          if (k === 'LARP_OWNED') {
+            hasExtraEnvOwned = DLC_REQUIRED_IDS.every((id) => v.includes(id));
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  const enabled = hasOptionsLicense && hasExtraEnvOwned;
+  const partial = hasOptionsLicense !== hasExtraEnvOwned;
+
+  return {
+    available: true,
+    enabled,
+    partial,
+    hasOptionsLicense,
+    hasExtraEnvOwned,
+    optionsPath,
+    extraEnvPath
+  };
+}
+
+function updateOptionsIniLicenses(optionsPath, enabled) {
+  if (!enabled && !fs.existsSync(optionsPath)) return;
+  const existing = fs.existsSync(optionsPath) ? fs.readFileSync(optionsPath, 'utf8') : '';
+  const eol = existing.includes('\r\n') || existing.length === 0 ? '\r\n' : '\n';
+  const lines = existing.length === 0 ? [] : existing.replace(/\r?\n$/, '').split(/\r?\n/);
+  const targetLine = enabled ? 'licenses = all' : 'licenses = none';
+
+  let replaced = false;
+  const outLines = [];
+  for (const line of lines) {
+    const clean = line.replace(/^\uFEFF/, '').split(/[;#]/)[0].trim();
+    const eqIdx = clean.indexOf('=');
+    const isLicenses = eqIdx > 0 && clean.slice(0, eqIdx).trim().toLowerCase() === 'licenses';
+    if (isLicenses) {
+      if (!replaced) {
+        outLines.push(targetLine);
+        replaced = true;
+      }
+    } else {
+      outLines.push(line);
+    }
+  }
+  if (enabled && !replaced) {
+    outLines.push(targetLine);
+  }
+  const finalText = outLines.length > 0 ? outLines.join(eol) + eol : '';
+  fs.writeFileSync(optionsPath, finalText, 'utf8');
+}
+
+function updateExtraEnvOwned(extraEnvPath, enabled) {
+  if (!enabled && !fs.existsSync(extraEnvPath)) return;
+  if (enabled) {
+    fs.mkdirSync(path.dirname(extraEnvPath), { recursive: true });
+  }
+  const existing = fs.existsSync(extraEnvPath) ? fs.readFileSync(extraEnvPath, 'utf8') : '';
+  const eol = existing.includes('\r\n') || existing.length === 0 ? '\r\n' : '\n';
+  const lines = existing.length === 0 ? [] : existing.replace(/\r?\n$/, '').split(/\r?\n/);
+  const targetLine = `LARP_OWNED=${DLC_OWNED_VALUE}`;
+
+  let replaced = false;
+  const outLines = [];
+  for (const line of lines) {
+    const trimmed = line.replace(/^\uFEFF/, '').trim();
+    const eqIdx = trimmed.indexOf('=');
+    const isOwned =
+      !trimmed.startsWith('#') &&
+      !trimmed.startsWith(';') &&
+      eqIdx > 0 &&
+      trimmed.slice(0, eqIdx).trim() === 'LARP_OWNED';
+    if (isOwned) {
+      if (enabled && !replaced) {
+        outLines.push(targetLine);
+        replaced = true;
+      }
+    } else {
+      outLines.push(line);
+    }
+  }
+  if (enabled && !replaced) {
+    outLines.push(targetLine);
+  }
+  const finalText = outLines.length > 0 ? outLines.join(eol) + eol : '';
+  fs.writeFileSync(extraEnvPath, finalText, 'utf8');
 }
 
 class SaveSwitcher {
@@ -610,6 +753,7 @@ class SaveSwitcher {
       const isActive = isLinked || (gameSaveStatus.type !== 'junction' && config.activeProfileId === p.id);
       return {
         ...p,
+        disableTrueKeys: typeof p.disableTrueKeys === 'boolean' ? p.disableTrueKeys : null,
         saveDir,
         fileCount: scan.fileCount,
         totalBytes: scan.totalBytes,
@@ -682,8 +826,14 @@ class SaveSwitcher {
       },
       trueKeysStatus: inspectTrueKeysInGameDir(
         resolveGameDirForLauncher(config.launcherDir),
-        Boolean(config.disableTrueKeys)
+        (() => {
+          const selProfile = rawProfiles.find((p) => p.id === config.selectedProfileId);
+          return typeof selProfile?.disableTrueKeys === 'boolean'
+            ? selProfile.disableTrueKeys
+            : Boolean(config.disableTrueKeys);
+        })()
       ),
+      dlcStatus: inspectDlcStatus(config.launcherDir),
       gameSaveStatus,
       profiles,
       backups: backups.map((b) => ({
@@ -993,7 +1143,7 @@ class SaveSwitcher {
   /**
    * Cria um novo perfil copiando o save selecionado para %APPDATA%\GTAVISaveSwitcher\profiles\<id>\save.
    */
-  async createProfile({ name, description = '', color = '', sourceMode = 'import', sourceDir = '' }) {
+  async createProfile({ name, description = '', color = '', sourceMode = 'import', sourceDir = '', disableTrueKeys = null }) {
     return this.withLock('criar um novo perfil', async () => {
       const cleanName = String(name || '').trim();
       if (!cleanName) {
@@ -1107,7 +1257,8 @@ class SaveSwitcher {
           originalSourceDir: resolvedSource,
           createdAt: now,
           updatedAt: now,
-          lastUsedAt: null
+          lastUsedAt: null,
+          disableTrueKeys: typeof disableTrueKeys === 'boolean' ? disableTrueKeys : null
         };
 
         this.store.saveProfileMeta(profile);
@@ -1149,7 +1300,7 @@ class SaveSwitcher {
   /**
    * Atualiza metadados de um perfil existente.
    */
-  updateProfile(profileId, { name, description, color }) {
+  updateProfile(profileId, { name, description, color, disableTrueKeys }) {
     const profile = this.store.requireProfile(profileId);
     const next = { ...profile };
 
@@ -1183,9 +1334,27 @@ class SaveSwitcher {
     if (color !== undefined && color) {
       next.color = color;
     }
+    let touchedTrueKeys = null;
+    if (disableTrueKeys === null) {
+      next.disableTrueKeys = null;
+    } else if (typeof disableTrueKeys === 'boolean') {
+      next.disableTrueKeys = disableTrueKeys;
+      touchedTrueKeys = disableTrueKeys;
+    }
     next.updatedAt = new Date().toISOString();
 
     this.store.saveProfileMeta(next);
+    if (touchedTrueKeys !== null) {
+      const cfg = this.store.getConfig();
+      if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
+        this.syncSelectedLauncherToTopLevel(cfg);
+      }
+      if (cfg.selectedProfileId === profileId) {
+        try {
+          this.applyTrueKeysPreference(cfg, touchedTrueKeys, { ignoreRunningCheck: false, failIfRunning: false });
+        } catch { /* ignore */ }
+      }
+    }
     this.logger.info('PROFILE_UPDATED', `Perfil "${next.name}" atualizado.`, { profileId });
     return next;
   }
@@ -1201,7 +1370,8 @@ class SaveSwitcher {
       name: targetName,
       description: sourceProfile.description ? `Cópia de ${sourceProfile.name} — ${sourceProfile.description}` : `Clonado de ${sourceProfile.name}`,
       sourceMode: 'import',
-      sourceDir: sourceSaveDir
+      sourceDir: sourceSaveDir,
+      disableTrueKeys: typeof sourceProfile.disableTrueKeys === 'boolean' ? sourceProfile.disableTrueKeys : null
     });
   }
 
@@ -1468,7 +1638,8 @@ class SaveSwitcher {
           originalSourceDir: backupSaveDir,
           createdAt: now,
           updatedAt: now,
-          lastUsedAt: null
+          lastUsedAt: null,
+          disableTrueKeys: null
         };
         this.store.saveProfileMeta(profile);
         this.logger.info('BACKUP_RESTORED_NEW_PROFILE', `Backup restaurado como novo perfil "${name}".`, {
@@ -2107,6 +2278,99 @@ class SaveSwitcher {
     return null;
   }
 
+  openTrueKeysIni() {
+    const cfg = this.store.getConfig();
+    if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
+      this.syncSelectedLauncherToTopLevel(cfg);
+    }
+    const gameDir = resolveGameDirForLauncher(cfg.launcherDir);
+    if (!gameDir) {
+      throw new AppError({
+        code: 'ERR_TRUEKEYS_INI_NOT_FOUND',
+        title: 'Pasta do jogo não encontrada',
+        message: 'Não foi possível localizar a pasta do GTA VI a partir do launcher selecionado.',
+        suggestion: 'Verifique se o launcher selecionado possui o arquivo game-dir.txt ou options.ini apontando para a pasta do jogo.',
+        statusCode: 404
+      });
+    }
+    const iniPath = path.join(gameDir, TRUEKEYS_INI_FILE);
+    if (!fs.existsSync(iniPath) || !fs.statSync(iniPath).isFile()) {
+      throw new AppError({
+        code: 'ERR_TRUEKEYS_INI_NOT_FOUND',
+        title: 'Arquivo truekeys.ini não encontrado',
+        message: `O arquivo "${iniPath}" não foi encontrado na pasta do jogo.`,
+        suggestion: 'Verifique se o TrueKeys está instalado na pasta do jogo.',
+        statusCode: 404
+      });
+    }
+    openFileDefault(iniPath);
+    this.logger.info('TRUEKEYS_INI_OPENED', 'Arquivo truekeys.ini aberto no editor padrão.', { path: iniPath });
+    return iniPath;
+  }
+
+  ensureDlcsEnabledForLauncher(launcherDir) {
+    const trimmed = String(launcherDir || '').trim();
+    if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
+      return null;
+    }
+    const hasOptions = fs.existsSync(path.join(trimmed, 'options.ini'));
+    const hasBin = fs.existsSync(path.join(trimmed, 'bin'));
+    if (!hasOptions && !hasBin) {
+      return null;
+    }
+    const before = inspectDlcStatus(trimmed);
+    if (before.enabled) {
+      return null;
+    }
+    const optionsPath = path.join(trimmed, 'options.ini');
+    const extraEnvPath = path.join(trimmed, 'bin', 'extra-env.txt');
+    try {
+      updateOptionsIniLicenses(optionsPath, true);
+      updateExtraEnvOwned(extraEnvPath, true);
+      this.logger.info(
+        'DLC_ENABLED',
+        'DLCs ativadas automaticamente em options.ini (licenses = all) e bin\\extra-env.txt (LARP_OWNED).',
+        { launcherDir: trimmed, optionsPath, extraEnvPath }
+      );
+      return '🎁 DLCs garantidas em options.ini e bin\\extra-env.txt';
+    } catch (err) {
+      this.logger.warn('DLC_APPLY_FAILED', `Não foi possível aplicar DLCs automaticamente: ${err.message}`);
+      return null;
+    }
+  }
+
+  setDlcEnabled(enabled) {
+    const cfg = this.store.getConfig();
+    if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
+      this.syncSelectedLauncherToTopLevel(cfg);
+    }
+    const trimmed = String(cfg.launcherDir || '').trim();
+    if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
+      throw new AppError({
+        code: 'ERR_INVALID_LAUNCHER_DIR',
+        title: 'Pasta do Launcher não configurada',
+        message: 'Selecione ou configure um launcher válido para ativar ou desativar as DLCs.',
+        suggestion: 'Configure a pasta do Launcher na aba Launchers ou Configurações.'
+      });
+    }
+    const optionsPath = path.join(trimmed, 'options.ini');
+    const extraEnvPath = path.join(trimmed, 'bin', 'extra-env.txt');
+    const flag = Boolean(enabled);
+
+    updateOptionsIniLicenses(optionsPath, flag);
+    updateExtraEnvOwned(extraEnvPath, flag);
+
+    const status = inspectDlcStatus(trimmed);
+    this.logger.info(
+      flag ? 'DLC_ENABLED' : 'DLC_DISABLED',
+      flag
+        ? 'DLCs ativadas em options.ini (licenses = all) e bin\\extra-env.txt (LARP_OWNED).'
+        : 'DLCs desativadas em options.ini e bin\\extra-env.txt.',
+      { launcherDir: trimmed, optionsPath, extraEnvPath }
+    );
+    return status;
+  }
+
   /**
    * Troca o perfil selecionado e inicia o Launcher do GTA VI!
    */
@@ -2138,10 +2402,13 @@ class SaveSwitcher {
       }
 
       const freshCfg = this.store.getConfig();
+      const targetProfileMeta = this.store.getProfileRaw(profileId);
       const effectiveDisableTrueKeys =
         typeof options.disableTrueKeys === 'boolean'
           ? options.disableTrueKeys
-          : Boolean(freshCfg.disableTrueKeys);
+          : typeof targetProfileMeta?.disableTrueKeys === 'boolean'
+            ? targetProfileMeta.disableTrueKeys
+            : Boolean(freshCfg.disableTrueKeys);
       const runningProcesses = options.ignoreRunningCheck
         ? []
         : await this.processDetector(launcherExePath);
@@ -2152,6 +2419,11 @@ class SaveSwitcher {
       });
       if (tkStep) {
         switchResult.steps.push(tkStep);
+      }
+
+      const dlcStep = this.ensureDlcsEnabledForLauncher(freshCfg.launcherDir);
+      if (dlcStep) {
+        switchResult.steps.push(dlcStep);
       }
 
       const launched = this.launcherRunner(launcherExePath, freshCfg.launcherDir, freshCfg.launcherArgs || '');

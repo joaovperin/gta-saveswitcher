@@ -57,6 +57,26 @@ pub fn open_in_explorer(target_path: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+pub fn open_file_default(target_path: &str) -> Result<(), AppError> {
+    let p = Path::new(target_path);
+    if target_path.trim().is_empty() || !p.is_file() {
+        return Err(AppError::new(
+            "ERR_FILE_NOT_FOUND",
+            "Arquivo não encontrado",
+            format!("O arquivo \"{}\" não existe no computador.", target_path),
+        )
+        .with_status(404));
+    }
+    let q_path = format!("\"{}\"", p.to_string_lossy().replace('"', ""));
+    let raw_args = format!("/c start \"\" {}", q_path);
+    Command::new("cmd.exe")
+        .raw_arg(&raw_args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| AppError::from_io(e, "abrir o arquivo no editor padrão", Some(target_path)))?;
+    Ok(())
+}
+
 pub fn detect_running_game_processes(launcher_exe_path: &str) -> Vec<String> {
     let mut candidates: HashSet<String> = [
         "gta6.exe",
