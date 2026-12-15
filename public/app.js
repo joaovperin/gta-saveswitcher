@@ -9,6 +9,71 @@ let lastErrorPayload = null;
 let pendingConfirmAction = null;
 let pendingRestoreBackup = null;
 let cachedLogs = [];
+let achViewingProfileId = null;
+let achFilter = 'all';
+let achSort = 'game';
+let achSearch = '';
+let achLang = (() => {
+  try { return localStorage.getItem('gtavi_saveswitcher_ach_lang') === 'en' ? 'en' : 'pt'; } catch { return 'pt'; }
+})();
+let cachedAchievementsData = null;
+
+const ACHIEVEMENTS_CATALOG = [
+  { id: 1, score: 5, pt: ['Como no paraíso', 'Conclua a missão “Grande pescaria”.'], en: ['Like paradise', 'Complete the “Big Catch” mission.'] },
+  { id: 2, score: 20, pt: ['Paraíso perdido', 'Conclua o capítulo 1.'], en: ['Paradise lost', 'Complete Chapter 1.'] },
+  { id: 3, score: 20, pt: ['Sexo, festas e dinheiro sujo', 'Conclua o capítulo 2.'], en: ['Sex, parties and drug money', 'Complete Chapter 2.'] },
+  { id: 4, score: 20, pt: ['Vice City, bebê!', 'Conclua o capítulo 3.'], en: ['Vice City, baby!', 'Complete Chapter 3.'] },
+  { id: 5, score: 20, pt: ['Estou no topo do mundo, mãe', 'Conclua o capítulo 4.'], en: ['Top of the world, Mom', 'Complete Chapter 4.'] },
+  { id: 6, score: 50, pt: ['Saiba a hora de sair', 'Conclua a última missão.'], en: ['Know when to quit', 'Complete the final mission.'] },
+  { id: 7, score: 10, pt: ['Você confia em mim?', 'Conclua a missão “Exercício matinal”.'], en: ['Do you trust me?', 'Complete the “Morning Exercise” mission.'] },
+  { id: 8, score: 25, pt: ['Quebre a banca', 'Conclua a missão “Assalto ao cartel”.'], en: ['Break the bank', 'Complete the “Cartel Heist” mission.'] },
+  { id: 9, score: 15, pt: ['Assuntos de família', 'Conclua a missão “Brincadeiras de adulto”.'], en: ['Family matters', 'Complete the “Adult Games” mission.'] },
+  { id: 10, score: 15, pt: ['Mude o disco', 'Conclua a missão “A atração principal”.'], en: ['Change the record', 'Complete the “Main Attraction” mission.'] },
+  { id: 11, score: 25, pt: ['Preparação para o voo', 'Conclua a missão de confronto no aeroporto.'], en: ['Preflight preparation', 'Complete the airport confrontation mission.'] },
+  { id: 12, score: 25, pt: ['Tempestade de neve', 'Conclua a missão “Operação Fúria Animal”.'], en: ['Snowstorm', 'Complete the “Operation Animal Fury” mission.'] },
+  { id: 13, score: 100, pt: ['A longa estrada', 'Conclua 100% do jogo.'], en: ['The long road', 'Complete the game 100%.'] },
+  { id: 14, score: 40, pt: ['Loucos por manobras', 'Realize 250 manobras.'], en: ['Stunt enthusiasts', 'Perform 250 stunts.'] },
+  { id: 15, score: 20, pt: ['Interesses variados', 'Experimente cada tipo de atividade uma vez.'], en: ['Wide interests', 'Try every type of activity once.'] },
+  { id: 16, score: 40, pt: ['Atirador', 'Obtenha ouro em todos os desafios de tiro.'], en: ['Marksman', 'Earn gold in every shooting range challenge.'] },
+  { id: 17, score: 15, pt: ['Top Fun', 'Vença todas as corridas Top Fun.'], en: ['Top Fun', 'Win all Top Fun races.'] },
+  { id: 18, score: 20, pt: ['Dinheiro, não fama', 'Vença 20 corridas diferentes.'], en: ['Money, not fame', 'Win 20 different races.'] },
+  { id: 19, score: 10, pt: ['Pescaria certeira', 'Vença Cal na competição de pesca.'], en: ['Hooked', 'Beat Cal in the fishing competition.'] },
+  { id: 20, score: 10, pt: ['Mãos habilidosas', 'Conclua um jogo de fliperama.'], en: ['Skilled hands', 'Complete an arcade game.'] },
+  { id: 21, score: 15, pt: ['Caminho da reabilitação', 'Conclua a última missão de Andy.'], en: ['Road to rehabilitation', "Complete Andy's final mission."] },
+  { id: 22, score: 15, pt: ['Precisaremos de um barco maior', 'Conclua a última missão de Kenton.'], en: ['We need a bigger boat', "Complete Kenton's final mission."] },
+  { id: 23, score: 15, pt: ['Cavaleiro solitário', 'Conclua a última missão de Billy.'], en: ['Lone rider', "Complete Billy's final mission."] },
+  { id: 24, score: 30, pt: ['Estranhos e excêntricos', 'Conclua 8 sequências de missões de moradores de Leonida.'], en: ['Strangers and eccentrics', 'Complete 8 mission chains for Leonida residents.'] },
+  { id: 25, score: 20, pt: ['Oferta e demanda', 'Conclua a última missão de Randy.'], en: ['Supply and demand', "Complete Randy's final mission."] },
+  { id: 26, score: 15, pt: ['Girando sem parar', 'Conclua a última missão de Tyrone.'], en: ['Round and round', "Complete Tyrone's final mission."] },
+  { id: 27, score: 10, pt: ['Mais positividade', 'Medite em todos os locais de Leonida.'], en: ['More positivity', 'Meditate at every meditation spot in Leonida.'] },
+  { id: 28, score: 15, pt: ['Jogo limpo', 'Cace um animal único a pedido de Bret.'], en: ['Fair game', 'Hunt a unique animal for Bret.'] },
+  { id: 29, score: 30, pt: ['Não mexa no baralho', 'Colete 3 conjuntos de cartas colecionáveis.'], en: ['Hands off the deck', 'Collect 3 sets of collectible cards.'] },
+  { id: 30, score: 30, pt: ['Sondagem', 'Use o aplicativo WAiNK em 100 locais.'], en: ['Probing', 'Use the WAiNK app at 100 locations.'] },
+  { id: 31, score: 5, pt: ['Por último', 'Conclua 50 desafios.'], en: ['Last but not least', 'Complete 50 challenges.'] },
+  { id: 32, score: 20, pt: ['Casal quente', 'Escape de uma perseguição com 4 estrelas junto do parceiro.'], en: ['Hot couple', 'Escape a four-star wanted level with your partner.'] },
+  { id: 33, score: 20, pt: ['Terapia de compras', 'Roube 3 lojas seguidas com o parceiro sem perder o nível de procurado.'], en: ['Retail therapy', 'Rob 3 stores in a row with your partner without losing your wanted level.'] },
+  { id: 34, score: 20, pt: ['Olho treinado', 'Encontre 100 veículos.'], en: ['Sharp eye', 'Find 100 vehicles.'] },
+  { id: 35, score: 10, pt: ['Gatilho rápido', 'Elimine 5 inimigos durante uma única concentração de combate.'], en: ['Quick draw', 'Take down 5 enemies during one use of combat focus.'] },
+  { id: 36, score: 10, pt: ['Prenda-me se puder', 'Faça uma decolagem não planejada do aeroporto.'], en: ['Catch me if you can', 'Make an unplanned takeoff from the airport.'] },
+  { id: 37, score: 10, pt: ['Amigo dos tanques', 'Está quente dentro desses Rhinos.'], en: ['Tank expert', "It's hot inside those Rhinos."] },
+  { id: 38, score: 10, pt: ['Invisível', 'Roube uma joalheria sem ser detectado.'], en: ['Invisible', 'Rob a jewelry store without being detected.'] },
+  { id: 39, score: 40, pt: ['Saque máximo', 'Roube 5 cofres de bancos e escape.'], en: ['Maximum withdrawal', 'Rob 5 bank vaults and escape.'] },
+  { id: 40, score: 10, pt: ['Ataque relâmpago', 'Roube um carro-forte e escape.'], en: ['Classic blitz', 'Rob an armored van and escape.'] },
+  { id: 41, score: 20, pt: ['Estado de boas vibrações', 'Visite todos os cantos de Leonida.'], en: ['State of good vibes', 'Visit every corner of Leonida.'] },
+  { id: 42, score: 20, pt: ['Controle de pragas', 'Roube o esconderijo de cada gangue.'], en: ['Pest control', "Rob every gang's hideout."] },
+  { id: 43, score: 5, pt: ['No começo…', 'Beba um coquetel com vista para Ocean Beach.'], en: ['In the beginning…', 'Drink a cocktail overlooking Ocean Beach.'] },
+  { id: 44, score: 5, pt: ['Reforma completa', 'Saia de uma concessionária quebrando a vitrine.'], en: ['Major renovation', 'Drive out of a dealership through its window.'] },
+  { id: 45, score: 5, pt: ['Vamos jogar boliche', 'Limpe o clube de boliche dos Colts.'], en: ["Let's go bowling", "Clear the Colts' bowling club."] },
+  { id: 46, score: 5, pt: ['Recorde pessoal', 'Conjunto para dois.'], en: ['Personal best', 'A set for two.'] },
+  { id: 47, score: 5, pt: ['Julgue pelas ações', 'Decisões tomadas (boas e ruins).'], en: ['Judge by actions', 'Decisions made (good and bad).'] },
+  { id: 48, score: 5, pt: ['Foi só azar', 'Tentativa número dois.'], en: ['Just unlucky', 'Attempt number two.'] },
+  { id: 49, score: 5, pt: ['A verdade está por aí', 'O que foi isso?'], en: ['The truth is out there', 'What was that?'] },
+  { id: 50, score: 5, pt: ['Pinos de boliche', 'Atinja pedestres enquanto passa de veículo.'], en: ['Bowling pins', 'Hit pedestrians while driving past.'] },
+  { id: 51, score: 20, pt: ['Cada centavo conta', 'Ganhe $250.000 lavando notas marcadas com contatos.'], en: ['Every penny counts', 'Earn $250,000 laundering marked bills through contacts.'] },
+  { id: 52, score: 15, pt: ['Gastador', 'Gaste $100.000 em lojas.'], en: ['Big spender', 'Spend $100,000 in stores.'] },
+  { id: 53, score: 15, pt: ['Caixinhas', 'Compre todas as garagens à venda.'], en: ['Little boxes', 'Buy every garage for sale.'] },
+  { id: 54, score: 15, pt: ['Estou chegando', 'Registre 10 veículos no aplicativo Scooter Bros.'], en: ["I'll be there soon", 'Register 10 vehicles using the Scooter Bros app.'] }
+];
 
 // ========================
 // API & ERROR HANDLING
@@ -185,6 +250,13 @@ function renderAll() {
   document.getElementById('navProfileCount').textContent = profiles.length;
   document.getElementById('navLauncherCount').textContent = launchers.length;
   document.getElementById('navBackupCount').textContent = backups.length;
+  const selProfileForNav = profiles.find((p) => p.id === selectedProfileId) || profiles[0];
+  const navAchEl = document.getElementById('navAchievementsCount');
+  if (navAchEl) {
+    const u = Number(selProfileForNav?.achievementsUnlocked) || 0;
+    const t = Number(selProfileForNav?.achievementsTotal) || 54;
+    navAchEl.textContent = `${u}/${t}`;
+  }
   document.getElementById('sidebarModeValue').textContent =
     config.switchMode === 'junction' ? '🔗 Junction NTFS' : '📦 Cópia Segura';
 
@@ -196,10 +268,15 @@ function renderAll() {
   renderHero();
   renderHeroLauncherPicker();
   renderHeroTrueKeysToggle();
+  renderHeroAchievementsToggle();
   renderProfilesGrid();
   renderLaunchersGrid();
   renderBackups();
   renderSettingsForm();
+  syncAchievementsProfilePicker();
+  if (document.getElementById('tab-achievements')?.classList.contains('active')) {
+    loadAchievementsTab(achViewingProfileId || selectedProfileId);
+  }
 }
 
 function renderSetupAndStatusBanners() {
@@ -311,6 +388,11 @@ function renderHero() {
   } else {
     badges.push('<span class="badge badge-neutral">Pronto para ativar</span>');
   }
+  const achTotal = Number(profile.achievementsTotal) || 54;
+  const achUnlocked = Number(profile.achievementsUnlocked) || 0;
+  if (appState?.achievementsStatus?.installed || achUnlocked > 0) {
+    badges.push(`<span class="badge badge-gold badge-clickable" data-open-achievements="${escapeHtml(profile.id)}" title="Ver lista de achievements deste perfil">🏆 ${achUnlocked}/${achTotal}</span>`);
+  }
   document.getElementById('heroBadges').innerHTML = badges.join('');
 }
 
@@ -372,6 +454,61 @@ function renderHeroTrueKeysToggle() {
   }
 }
 
+function renderHeroAchievementsToggle() {
+  const row = document.getElementById('heroAchievementsRow');
+  const wrap = document.getElementById('heroAchievementsToggle');
+  const input = document.getElementById('heroEnableAchievements');
+  const label = document.getElementById('heroAchievementsLabel');
+  const hint = document.getElementById('heroAchievementsHint');
+  const cfgBtn = document.getElementById('btnHeroOpenAchievementsConfig');
+  const logBtn = document.getElementById('btnHeroOpenAchievementsLog');
+  if (!row || !wrap || !input || !appState) return;
+
+  const ach = appState.achievementsStatus || { installed: false, state: 'not_installed', provider: 'unknown', disableOnPlay: false, configExists: false, logExists: false };
+  const selectedProfile = (appState.profiles || []).find((p) => p.id === selectedProfileId);
+  const disableOnPlay = typeof selectedProfile?.disableAchievements === 'boolean'
+    ? selectedProfile.disableAchievements
+    : Boolean(appState.config?.disableAchievements);
+  const shouldShow = Boolean(ach.installed || ach.configExists || disableOnPlay);
+  row.classList.toggle('hidden', !shouldShow);
+  if (!shouldShow) return;
+
+  const isMeritline = ach.provider === 'meritline';
+  const modTitle = isMeritline ? 'Meritline' : 'Achievements';
+  const shortcutHint = isMeritline ? 'PS / Guide / Ctrl+Shift+F8' : 'F11 no jogo';
+  wrap.title = isMeritline
+    ? 'Liga ou desliga o Meritline Achievements (PS / Xbox Guide / Ctrl+Shift+F8) para este perfil'
+    : 'Liga ou desliga o mod Achievements (F11 no jogo) para este perfil';
+
+  if (cfgBtn) {
+    cfgBtn.classList.toggle('hidden', !(ach.installed || ach.configExists));
+    cfgBtn.textContent = isMeritline ? '🎨 temas' : '📝 .ini';
+    cfgBtn.title = isMeritline
+      ? 'Abrir pasta de temas do Meritline (settings ficam no overlay: PS / Guide / Ctrl+Shift+F8)'
+      : 'Abrir config.ini do mod Achievements';
+  }
+  if (logBtn) {
+    logBtn.classList.toggle('hidden', !ach.logExists);
+  }
+
+  const enabled = !disableOnPlay;
+  input.checked = enabled;
+  wrap.classList.toggle('is-disabled-mode', !enabled);
+  const unlocked = Number(selectedProfile?.achievementsUnlocked) || 0;
+  const total = Number(selectedProfile?.achievementsTotal) || 54;
+  if (enabled) {
+    label.textContent = `🏆 ${modTitle}: ATIVO (${unlocked}/${total})`;
+    hint.textContent = ach.state === 'disabled'
+      ? `Será reativado ao clicar em Jogar (${shortcutHint})`
+      : `${shortcutHint} • progresso isolado por perfil`;
+  } else {
+    label.textContent = `🚫 ${modTitle}: DESATIVADO`;
+    hint.textContent = ach.state === 'enabled'
+      ? 'Será pausado ao clicar em Jogar'
+      : `Salvo neste perfil (${modTitle} pausado)`;
+  }
+}
+
 function renderLaunchersGrid() {
   const grid = document.getElementById('launchersGrid');
   if (!grid || !appState) return;
@@ -399,6 +536,9 @@ function renderLaunchersGrid() {
     }
     if (l.disableTrueKeys) {
       statusBadges.push('<span class="badge badge-warning">🎮 Sem TrueKeys</span>');
+    }
+    if (l.disableAchievements) {
+      statusBadges.push('<span class="badge badge-warning">🚫 Sem Ach.</span>');
     }
 
     let saveStateText = 'Não configurada';
@@ -481,12 +621,20 @@ function renderProfilesGrid() {
       : p.disableTrueKeys === false
         ? '<span class="badge badge-neutral">⌨️ TrueKeys</span>'
         : '';
+    const achTotal = Number(p.achievementsTotal) || 54;
+    const achUnlocked = Number(p.achievementsUnlocked) || 0;
+    const achBadge = (appState?.achievementsStatus?.installed || achUnlocked > 0)
+      ? `<span class="badge badge-gold badge-clickable" data-open-achievements="${escapeHtml(p.id)}" title="Ver achievements deste perfil">🏆 ${achUnlocked}/${achTotal}</span>`
+      : '';
+    const achOffBadge = p.disableAchievements === true
+      ? '<span class="badge badge-warning">🚫 Sem Ach.</span>'
+      : '';
 
     return `
       <div class="profile-card ${isSelected ? 'selected' : ''}" data-profile-id="${escapeHtml(p.id)}" style="--card-accent: ${escapeHtml(p.color || COLORS[0])}">
         <div class="profile-card-top">
           <div class="profile-card-title">${escapeHtml(p.name)}</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">${statusBadge}${tkBadge}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">${statusBadge}${achBadge}${tkBadge}${achOffBadge}</div>
         </div>
         <div class="profile-card-desc">${escapeHtml(p.description || 'Sem notas')}</div>
         <div class="profile-card-stats">
@@ -563,6 +711,23 @@ function renderSettingsForm() {
   if (cfgOpenIniBtn) {
     cfgOpenIniBtn.classList.toggle('hidden', !appState.trueKeysStatus?.iniExists);
   }
+  const cfgDisableAchEl = document.getElementById('cfgDisableAchievements');
+  if (cfgDisableAchEl) {
+    cfgDisableAchEl.checked = Boolean(config.disableAchievements);
+  }
+  const cfgOpenAchCfgBtn = document.getElementById('btnSettingsOpenAchievementsConfig');
+  if (cfgOpenAchCfgBtn) {
+    const isMeritline = appState.achievementsStatus?.provider === 'meritline';
+    cfgOpenAchCfgBtn.classList.toggle('hidden', !(appState.achievementsStatus?.installed || appState.achievementsStatus?.configExists));
+    cfgOpenAchCfgBtn.textContent = isMeritline ? '🎨 temas' : '📝 config.ini';
+    cfgOpenAchCfgBtn.title = isMeritline
+      ? 'Abrir pasta de temas do Meritline'
+      : 'Abrir config.ini de Achievements';
+  }
+  const cfgOpenAchLogBtn = document.getElementById('btnSettingsOpenAchievementsLog');
+  if (cfgOpenAchLogBtn) {
+    cfgOpenAchLogBtn.classList.toggle('hidden', !appState.achievementsStatus?.logExists);
+  }
   document.getElementById('cfgAutoBackup').checked = Boolean(config.autoBackupBeforePlay);
   document.getElementById('cfgMaxBackups').value = config.maxAutoBackups || 25;
   document.getElementById('cfgDataDir').textContent = dataDir;
@@ -632,6 +797,218 @@ function populateLauncherDropdown(executables, currentValue = '') {
     executables.map((e) => `<option value="${escapeHtml(e.relPath)}" ${e.relPath === currentValue ? 'selected' : ''}>${escapeHtml(e.relPath)}</option>`).join('');
 }
 
+function foldText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function getTrophyTier(score) {
+  if (score >= 40) return { key: 'gold', icon: '🥇', label: achLang === 'en' ? 'Gold' : 'Ouro' };
+  if (score >= 20) return { key: 'silver', icon: '🥈', label: achLang === 'en' ? 'Silver' : 'Prata' };
+  return { key: 'bronze', icon: '🥉', label: 'Bronze' };
+}
+
+function formatUnixSeconds(ts) {
+  if (!ts || ts <= 1) return '';
+  try {
+    return new Date(ts * 1000).toLocaleString('pt-BR', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return '';
+  }
+}
+
+function syncAchievementsProfilePicker() {
+  const select = document.getElementById('achProfileSelect');
+  if (!select || !appState) return;
+  const profiles = appState.profiles || [];
+  if (profiles.length === 0) {
+    achViewingProfileId = null;
+    select.innerHTML = '<option value="">Nenhum perfil criado</option>';
+    select.disabled = true;
+    return;
+  }
+  if (!achViewingProfileId || !profiles.some((p) => p.id === achViewingProfileId)) {
+    achViewingProfileId = selectedProfileId || profiles[0].id;
+  }
+  select.disabled = false;
+  select.innerHTML = profiles.map((p) => {
+    const u = Number(p.achievementsUnlocked) || 0;
+    const t = Number(p.achievementsTotal) || 54;
+    return `<option value="${escapeHtml(p.id)}" ${p.id === achViewingProfileId ? 'selected' : ''}>${escapeHtml(p.name)} (${u}/${t})</option>`;
+  }).join('');
+}
+
+async function loadAchievementsTab(profileId = null) {
+  syncAchievementsProfilePicker();
+  const targetId = profileId || achViewingProfileId || selectedProfileId || appState?.profiles?.[0]?.id;
+  if (!targetId) {
+    cachedAchievementsData = null;
+    renderAchievementsTab();
+    return;
+  }
+  achViewingProfileId = targetId;
+  const select = document.getElementById('achProfileSelect');
+  if (select && select.value !== targetId) select.value = targetId;
+
+  const res = await api(`/api/profiles/${encodeURIComponent(targetId)}/achievements`);
+  if (res) {
+    cachedAchievementsData = res;
+    renderAchievementsTab();
+  }
+}
+
+function openAchievementsForProfile(profileId) {
+  if (profileId) {
+    achViewingProfileId = profileId;
+  }
+  switchTab('achievements');
+}
+
+function renderAchievementsTab() {
+  const listEl = document.getElementById('achList');
+  if (!listEl) return;
+
+  const langBtn = document.getElementById('btnAchToggleLang');
+  if (langBtn) {
+    langBtn.textContent = achLang === 'en' ? '🌐 EN' : '🌐 PT-BR';
+  }
+
+  if (!cachedAchievementsData) {
+    document.getElementById('achStatUnlocked').textContent = '0 / 54';
+    document.getElementById('achStatScore').textContent = '0 / 1000 G';
+    document.getElementById('achStatPercent').textContent = '0%';
+    document.getElementById('achStatTrophies').textContent = '🥇 0 • 🥈 0 • 🥉 0';
+    document.getElementById('achProgressFill').style.width = '0%';
+    document.getElementById('achPlatinumBadge')?.classList.add('hidden');
+    listEl.innerHTML = '<div class="empty-state" style="grid-column: 1 / -1;">Crie ou selecione um perfil para visualizar as conquistas.</div>';
+    return;
+  }
+
+  const entryMap = new Map();
+  for (const e of (cachedAchievementsData.entries || [])) {
+    entryMap.set(Number(e.id), e);
+  }
+  const pinnedSet = new Set((cachedAchievementsData.pinnedIds || []).map(Number));
+
+  let unlockedCount = 0;
+  let earnedScore = 0;
+  let goldCount = 0;
+  let silverCount = 0;
+  let bronzeCount = 0;
+  let lockedCount = 0;
+  let pinnedCount = 0;
+
+  const rows = ACHIEVEMENTS_CATALOG.map((item) => {
+    const entry = entryMap.get(item.id) || { id: item.id, pct: 0, unlockedAt: 0 };
+    const unlocked = entry.pct >= 100 || entry.unlockedAt > 0;
+    const pinned = pinnedSet.has(item.id);
+    const tier = getTrophyTier(item.score);
+    const [title, desc] = achLang === 'en' ? item.en : item.pt;
+    if (unlocked) {
+      unlockedCount += 1;
+      earnedScore += item.score;
+      if (tier.key === 'gold') goldCount += 1;
+      else if (tier.key === 'silver') silverCount += 1;
+      else bronzeCount += 1;
+    } else {
+      lockedCount += 1;
+    }
+    if (pinned) pinnedCount += 1;
+    return {
+      ...item,
+      title,
+      desc,
+      tier,
+      pct: unlocked ? 100 : (Number(entry.pct) || 0),
+      unlockedAt: Number(entry.unlockedAt) || 0,
+      unlocked,
+      pinned
+    };
+  });
+
+  const totalCount = ACHIEVEMENTS_CATALOG.length;
+  const pctTotal = Math.round((unlockedCount / totalCount) * 100);
+  document.getElementById('achStatUnlocked').textContent = `${unlockedCount} / ${totalCount}`;
+  document.getElementById('achStatScore').textContent = `${earnedScore} / 1000 G`;
+  document.getElementById('achStatPercent').textContent = `${pctTotal}%`;
+  document.getElementById('achStatTrophies').textContent = `🥇 ${goldCount} • 🥈 ${silverCount} • 🥉 ${bronzeCount}`;
+  document.getElementById('achProgressFill').style.width = `${pctTotal}%`;
+  document.getElementById('achPlatinumBadge')?.classList.toggle('hidden', unlockedCount < totalCount);
+
+  // Atualiza contadores nas pílulas de filtro
+  const filterCounts = { all: totalCount, unlocked: unlockedCount, locked: lockedCount, pinned: pinnedCount };
+  const filterLabels = { all: 'Todos', unlocked: 'Desbloqueados', locked: 'Bloqueados', pinned: '📌 Fixados' };
+  document.querySelectorAll('#achFilterGroup .ach-filter-btn').forEach((btn) => {
+    const f = btn.dataset.achFilter;
+    btn.classList.toggle('active', f === achFilter);
+    btn.textContent = `${filterLabels[f]} (${filterCounts[f] ?? 0})`;
+  });
+
+  const q = foldText(achSearch.trim());
+  let filtered = rows.filter((r) => {
+    if (achFilter === 'unlocked' && !r.unlocked) return false;
+    if (achFilter === 'locked' && r.unlocked) return false;
+    if (achFilter === 'pinned' && !r.pinned) return false;
+    if (q) {
+      const hay = foldText(`${r.pt[0]} ${r.pt[1]} ${r.en[0]} ${r.en[1]} #${r.id}`);
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (achSort === 'unlocked') {
+    filtered.sort((a, b) => Number(b.unlocked) - Number(a.unlocked) || (b.unlockedAt - a.unlockedAt) || (b.pct - a.pct) || (a.id - b.id));
+  } else if (achSort === 'score') {
+    filtered.sort((a, b) => (b.score - a.score) || (a.id - b.id));
+  } else if (achSort === 'name') {
+    filtered.sort((a, b) => a.title.localeCompare(b.title, achLang === 'en' ? 'en' : 'pt-BR'));
+  } else {
+    filtered.sort((a, b) => a.id - b.id);
+  }
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="empty-state" style="grid-column: 1 / -1;">Nenhuma conquista encontrada para o filtro atual.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered.map((r) => {
+    const dateStr = r.unlocked ? formatUnixSeconds(r.unlockedAt) : '';
+    const partialBar = (!r.unlocked && r.pct > 0)
+      ? `<div class="ach-partial-wrap"><div class="ach-partial-track"><div class="ach-partial-fill" style="width:${r.pct}%"></div></div><span class="ach-partial-pct">${r.pct}%</span></div>`
+      : '';
+    return `
+      <div class="ach-card ${r.unlocked ? 'is-unlocked' : 'is-locked'} tier-${r.tier.key}">
+        <div class="ach-icon-box" title="${escapeHtml(r.tier.label)}">${r.unlocked ? r.tier.icon : '🔒'}</div>
+        <div class="ach-body">
+          <div class="ach-top-row">
+            <div class="ach-title">${escapeHtml(r.title)}</div>
+            <div class="ach-right-pills">
+              <span class="ach-score-pill">${r.score} G</span>
+              <button type="button" class="ach-pin-btn ${r.pinned ? 'is-pinned' : ''}" data-ach-pin="${r.id}" title="${r.pinned ? 'Desafixar conquista' : 'Fixar conquista (sincroniza com o Meritline)'}">📌</button>
+            </div>
+          </div>
+          <div class="ach-desc">${escapeHtml(r.desc)}</div>
+          ${partialBar}
+          <div class="ach-meta-row">
+            <span>#${r.id} • ${escapeHtml(r.tier.label)}</span>
+            ${r.unlocked
+              ? `<span class="ach-unlocked-date">✓ Desbloqueado${dateStr ? ` em ${escapeHtml(dateStr)}` : ''}</span>`
+              : '<span>Bloqueado</span>'}
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
 async function loadLogs() {
   const data = await api('/api/logs?limit=200');
   if (!data) return;
@@ -693,6 +1070,8 @@ function openCreateLauncherModal() {
   document.getElementById('lmLauncherArgs').value = '';
   const lmTkNew = document.getElementById('lmDisableTrueKeys');
   if (lmTkNew) lmTkNew.checked = false;
+  const lmAchNew = document.getElementById('lmDisableAchievements');
+  if (lmAchNew) lmAchNew.checked = false;
   document.getElementById('lmGameSaveDir').value = appState?.config?.gameSaveDir || '';
   populateLmLauncherDropdown([], '');
   document.getElementById('lmSubmitBtn').textContent = 'Criar e Selecionar Launcher';
@@ -712,6 +1091,8 @@ async function openEditLauncherModal(launcherId) {
   document.getElementById('lmLauncherArgs').value = launcher.launcherArgs || '';
   const lmTkEdit = document.getElementById('lmDisableTrueKeys');
   if (lmTkEdit) lmTkEdit.checked = Boolean(launcher.disableTrueKeys);
+  const lmAchEdit = document.getElementById('lmDisableAchievements');
+  if (lmAchEdit) lmAchEdit.checked = Boolean(launcher.disableAchievements);
   document.getElementById('lmGameSaveDir').value = launcher.gameSaveDir || '';
   document.getElementById('lmSubmitBtn').textContent = 'Salvar Alterações';
   renderLauncherColorPicker(launcher.color || COLORS[1]);
@@ -743,6 +1124,8 @@ function openCreateProfileModal() {
   document.getElementById('pmDescription').value = '';
   const pmTkNew = document.getElementById('pmDisableTrueKeys');
   if (pmTkNew) pmTkNew.checked = Boolean(appState?.config?.disableTrueKeys);
+  const pmAchNew = document.getElementById('pmDisableAchievements');
+  if (pmAchNew) pmAchNew.checked = Boolean(appState?.config?.disableAchievements);
   document.getElementById('pmSourceDir').value = '';
   document.getElementById('pmSourcePreview').classList.add('hidden');
   document.getElementById('pmSourceSection').classList.remove('hidden');
@@ -765,6 +1148,12 @@ function openEditProfileModal(profileId) {
     pmTkEdit.checked = typeof profile.disableTrueKeys === 'boolean'
       ? profile.disableTrueKeys
       : Boolean(appState?.config?.disableTrueKeys);
+  }
+  const pmAchEdit = document.getElementById('pmDisableAchievements');
+  if (pmAchEdit) {
+    pmAchEdit.checked = typeof profile.disableAchievements === 'boolean'
+      ? profile.disableAchievements
+      : Boolean(appState?.config?.disableAchievements);
   }
   document.getElementById('pmSourceSection').classList.add('hidden');
   document.getElementById('pmSubmitBtn').textContent = 'Salvar Alterações';
@@ -999,6 +1388,7 @@ function switchTab(tabName) {
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabName}`));
   if (tabName === 'logs') loadLogs();
+  if (tabName === 'achievements') loadAchievementsTab(achViewingProfileId || selectedProfileId);
 }
 
 function wireEvents() {
@@ -1069,6 +1459,114 @@ function wireEvents() {
   };
   document.getElementById('btnHeroOpenTrueKeysIni')?.addEventListener('click', openTrueKeysIni);
   document.getElementById('btnSettingsOpenTrueKeysIni')?.addEventListener('click', openTrueKeysIni);
+
+  document.getElementById('heroEnableAchievements')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const disableAchievements = !enabled;
+    const selectedProfile = (appState?.profiles || []).find((p) => p.id === selectedProfileId);
+    const res = selectedProfile
+      ? await api(`/api/profiles/${encodeURIComponent(selectedProfile.id)}`, {
+          method: 'PUT',
+          body: { disableAchievements }
+        })
+      : await api('/api/settings', {
+          method: 'POST',
+          body: { disableAchievements }
+        });
+    if (res) {
+      const achState = res.state?.achievementsStatus?.state;
+      const isMeritline = res.state?.achievementsStatus?.provider === 'meritline';
+      const shortcutText = isMeritline ? 'PS / Guide / Ctrl+Shift+F8' : 'F11';
+      const scopeLabel = selectedProfile ? `Salvo no perfil "${selectedProfile.name}". ` : '';
+      if (disableAchievements) {
+        showToast(
+          '🚫 Achievements desativado',
+          scopeLabel + (achState === 'disabled'
+            ? 'Achievements.dll pausada para esta build.'
+            : 'Será pausado automaticamente ao clicar em Jogar.')
+        );
+      } else {
+        showToast(
+          isMeritline ? '🏆 Meritline Achievements ativado' : '🏆 Achievements ativado',
+          scopeLabel + (achState === 'enabled'
+            ? `Achievements.dll pronta (atalho: ${shortcutText}).`
+            : 'Será reativado automaticamente ao clicar em Jogar.')
+        );
+      }
+    }
+  });
+
+  const openAchievementsConfig = async () => {
+    const res = await api('/api/open-achievements-config', { method: 'POST', body: {} });
+    if (res && res.path) {
+      const isMeritline = appState?.achievementsStatus?.provider === 'meritline';
+      showToast(
+        isMeritline ? '🎨 Pasta de temas do Meritline aberta' : '📝 config.ini de Achievements aberto',
+        res.path
+      );
+    }
+  };
+  const openAchievementsLog = async () => {
+    const res = await api('/api/open-achievements-log', { method: 'POST', body: {} });
+    if (res && res.path) {
+      showToast('📄 achievements.log aberto', res.path);
+    }
+  };
+  document.getElementById('btnHeroOpenAchievementsConfig')?.addEventListener('click', openAchievementsConfig);
+  document.getElementById('btnSettingsOpenAchievementsConfig')?.addEventListener('click', openAchievementsConfig);
+  document.getElementById('btnHeroOpenAchievementsLog')?.addEventListener('click', openAchievementsLog);
+  document.getElementById('btnSettingsOpenAchievementsLog')?.addEventListener('click', openAchievementsLog);
+
+  // Badges clicáveis 🏆 X/54 -> abrem a aba Achievements direto no perfil
+  document.addEventListener('click', (e) => {
+    const achBadge = e.target.closest('[data-open-achievements]');
+    if (!achBadge) return;
+    e.stopPropagation();
+    openAchievementsForProfile(achBadge.dataset.openAchievements);
+  });
+
+  // Aba Achievements
+  document.getElementById('achProfileSelect')?.addEventListener('change', (e) => {
+    if (e.target.value) loadAchievementsTab(e.target.value);
+  });
+  document.getElementById('btnRefreshAchievements')?.addEventListener('click', async () => {
+    await api('/api/state');
+    await loadAchievementsTab(achViewingProfileId || selectedProfileId);
+    showToast('🏆 Achievements atualizados');
+  });
+  document.getElementById('btnAchToggleLang')?.addEventListener('click', () => {
+    achLang = achLang === 'pt' ? 'en' : 'pt';
+    try { localStorage.setItem('gtavi_saveswitcher_ach_lang', achLang); } catch { /* ignore */ }
+    renderAchievementsTab();
+  });
+  document.getElementById('achFilterGroup')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-ach-filter]');
+    if (!btn) return;
+    achFilter = btn.dataset.achFilter;
+    renderAchievementsTab();
+  });
+  document.getElementById('achSearchInput')?.addEventListener('input', (e) => {
+    achSearch = e.target.value || '';
+    renderAchievementsTab();
+  });
+  document.getElementById('achSortSelect')?.addEventListener('change', (e) => {
+    achSort = e.target.value || 'game';
+    renderAchievementsTab();
+  });
+  document.getElementById('achList')?.addEventListener('click', async (e) => {
+    const pinBtn = e.target.closest('[data-ach-pin]');
+    if (!pinBtn || !achViewingProfileId) return;
+    const id = Number.parseInt(pinBtn.dataset.achPin, 10);
+    if (!Number.isFinite(id)) return;
+    const res = await api(`/api/profiles/${encodeURIComponent(achViewingProfileId)}/achievements/pin`, {
+      method: 'POST',
+      body: { id }
+    });
+    if (res && cachedAchievementsData) {
+      cachedAchievementsData.pinnedIds = res.pinnedIds || [];
+      renderAchievementsTab();
+    }
+  });
 
   document.getElementById('lmColorPicker').addEventListener('click', (e) => {
     const btn = e.target.closest('.color-swatch');
@@ -1144,6 +1642,7 @@ function wireEvents() {
       launcherExe: document.getElementById('lmLauncherExe').value.trim(),
       launcherArgs: document.getElementById('lmLauncherArgs').value.trim(),
       disableTrueKeys: Boolean(document.getElementById('lmDisableTrueKeys')?.checked),
+      disableAchievements: Boolean(document.getElementById('lmDisableAchievements')?.checked),
       gameSaveDir: document.getElementById('lmGameSaveDir').value.trim()
     };
 
@@ -1294,11 +1793,12 @@ function wireEvents() {
     const description = document.getElementById('pmDescription').value.trim();
     const color = document.querySelector('#pmColorPicker .color-swatch.active')?.dataset.color || COLORS[0];
     const disableTrueKeys = Boolean(document.getElementById('pmDisableTrueKeys')?.checked);
+    const disableAchievements = Boolean(document.getElementById('pmDisableAchievements')?.checked);
 
     if (editId) {
       const res = await api(`/api/profiles/${encodeURIComponent(editId)}`, {
         method: 'PUT',
-        body: { name, description, color, disableTrueKeys },
+        body: { name, description, color, disableTrueKeys, disableAchievements },
         loadingMsg: 'Salvando perfil...'
       });
       if (res) {
@@ -1313,7 +1813,7 @@ function wireEvents() {
 
     const res = await api('/api/profiles', {
       method: 'POST',
-      body: { name, description, color, sourceMode, sourceDir, disableTrueKeys },
+      body: { name, description, color, sourceMode, sourceDir, disableTrueKeys, disableAchievements },
       loadingMsg: 'Copiando arquivos de save para o AppData...'
     });
     if (res) {
@@ -1380,6 +1880,7 @@ function wireEvents() {
       selectedProfileId = card.dataset.profileId;
       renderHero();
       renderHeroTrueKeysToggle();
+      renderHeroAchievementsToggle();
       renderProfilesGrid();
       api('/api/settings', { method: 'POST', body: { selectedProfileId } });
     }
@@ -1542,6 +2043,7 @@ function wireEvents() {
       launcherExe: document.getElementById('cfgLauncherExe').value.trim(),
       launcherArgs: document.getElementById('cfgLauncherArgs').value.trim(),
       disableTrueKeys: Boolean(document.getElementById('cfgDisableTrueKeys')?.checked),
+      disableAchievements: Boolean(document.getElementById('cfgDisableAchievements')?.checked),
       switchMode: document.querySelector('input[name="switchMode"]:checked')?.value || 'junction',
       autoBackupBeforePlay: document.getElementById('cfgAutoBackup').checked,
       maxAutoBackups: Number(document.getElementById('cfgMaxBackups').value) || 25,

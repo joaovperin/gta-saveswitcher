@@ -35,6 +35,8 @@ pub struct LauncherProfile {
     #[serde(default)]
     pub disable_true_keys: bool,
     #[serde(default)]
+    pub disable_achievements: bool,
+    #[serde(default)]
     pub active_profile_id: Option<String>,
     #[serde(default)]
     pub active_session: Option<ActiveSession>,
@@ -61,6 +63,8 @@ pub struct AppConfig {
     pub launcher_args: String,
     #[serde(default)]
     pub disable_true_keys: bool,
+    #[serde(default)]
+    pub disable_achievements: bool,
     #[serde(default = "default_switch_mode")]
     pub switch_mode: String,
     #[serde(default = "default_true")]
@@ -103,6 +107,7 @@ impl Default for AppConfig {
             launcher_exe: String::new(),
             launcher_args: String::new(),
             disable_true_keys: false,
+            disable_achievements: false,
             switch_mode: "junction".into(),
             auto_backup_before_play: true,
             max_auto_backups: 25,
@@ -135,6 +140,8 @@ pub struct ProfileMeta {
     pub last_used_at: Option<String>,
     #[serde(default)]
     pub disable_true_keys: Option<bool>,
+    #[serde(default)]
+    pub disable_achievements: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +248,10 @@ impl AppStore {
 
     pub fn get_profile_save_dir(&self, id: &str) -> PathBuf {
         self.get_profile_root(id).join("save")
+    }
+
+    pub fn get_profile_achievements_dir(&self, id: &str) -> PathBuf {
+        self.get_profile_root(id).join("achievements")
     }
 
     pub fn list_profiles_raw(&self) -> Result<Vec<ProfileMeta>, AppError> {

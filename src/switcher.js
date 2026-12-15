@@ -30,7 +30,8 @@ const {
   detectRunningGameProcesses,
   findExecutablesInDir,
   launchExecutable,
-  openFileDefault
+  openFileDefault,
+  openInExplorer
 } = require('./windows-dialogs');
 
 const PROFILE_COLORS = [
@@ -49,6 +50,14 @@ const TRUEKEYS_INI_FILE = 'truekeys.ini';
 const TRUEKEYS_EXPORT_MARKER = Buffer.from('truekeys_dll_main', 'ascii');
 const DLC_OWNED_VALUE = '9PN4LLBR8RCH,9PLVSSH8849X';
 const DLC_REQUIRED_IDS = ['9PN4LLBR8RCH', '9PLVSSH8849X'];
+const ACHIEVEMENTS_DLL_NAME = 'Achievements.dll';
+const ACHIEVEMENTS_DISABLED_DLL_NAME = 'Achievements.dll.disabled';
+const ACHIEVEMENTS_CONFIG_FILE = 'config.ini';
+const ACHIEVEMENTS_LOG_FILE = 'achievements.log';
+const ACHIEVEMENTS_PROGRESS_FILE = 'progress.txt';
+const ACHIEVEMENTS_PINNED_FILE = 'pinned-achievements.txt';
+const ACHIEVEMENTS_TOTAL = 54;
+const MERITLINE_MARKER = Buffer.from('meritline.invalid', 'ascii');
 
 function isTrueKeysDll(filePath) {
   try {
@@ -175,6 +184,193 @@ function inspectTrueKeysInGameDir(gameDir, disableOnPlay = false) {
     iniPath,
     iniExists
   };
+}
+
+function resolveGameAchievementsDir(gameSaveDir) {
+  const trimmed = String(gameSaveDir || '').trim();
+  if (!trimmed) return null;
+  const titleDir = path.dirname(trimmed);
+  const dataDir = path.dirname(titleDir);
+  if (!dataDir || dataDir === titleDir) return null;
+  return path.join(dataDir, 'achievements');
+}
+
+function resolveMeritlineAchievementsDir() {
+  const override = String(process.env.GTAVI_SWITCHER_MERITLINE_ACH_DIR || '').trim();
+  if (override) return path.resolve(override);
+  const envDir = String(process.env.VICTORY_ACH_DIR || '').trim();
+  if (envDir) return path.resolve(envDir);
+  const localAppData = String(process.env.LOCALAPPDATA || '').trim();
+  if (!localAppData) return null;
+  return path.join(localAppData, 'victory', 'Achievements');
+}
+
+function detectAchievementsProvider(dllPath) {
+  if (!dllPath || !fs.existsSync(dllPath)) return 'unknown';
+  try {
+    const buf = fs.readFileSync(dllPath);
+    if (buf.includes(MERITLINE_MARKER)) return 'meritline';
+    return 'sumonoir';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function resolveAchievementsModsDir(launcherDir) {
+  const trimmed = String(launcherDir || '').trim();
+  if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) return null;
+  const rootMods = path.join(trimmed, 'mods');
+  const binMods = path.join(trimmed, 'bin', 'mods');
+  for (const cand of [rootMods, binMods]) {
+    if (
+      fs.existsSync(path.join(cand, ACHIEVEMENTS_DLL_NAME)) ||
+      fs.existsSync(path.join(cand, ACHIEVEMENTS_DISABLED_DLL_NAME))
+    ) {
+      return cand;
+    }
+  }
+  if (fs.existsSync(rootMods) && fs.statSync(rootMods).isDirectory()) return rootMods;
+  if (fs.existsSync(binMods) && fs.statSync(binMods).isDirectory()) return binMods;
+  return rootMods;
+}
+
+function readTextMaybeUtf16(filePath) {
+  try {
+    const buf = fs.readFileSync(filePath);
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+      return buf.subarray(2).toString('utf16le');
+    }
+    return buf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function parseAchievementsProgressEntries(dir) {
+  const text = readTextMaybeUtf16(path.join(dir, ACHIEVEMENTS_PROGRESS_FILE));
+  if (!text) return [];
+  const byId = new Map();
+  for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const nums = line.split(/\s+/).map((x) => Number.parseInt(x, 10)).filter((n) => Number.isFinite(n));
+    if (nums.length < 2) continue;
+    const [id, rawPct, rawAt = 0] = nums;
+    if (id <= 0 || id > 4096) continue;
+    const pct = Math.max(0, Math.min(100, rawPct));
+    const unlockedAt = rawAt > 0 ? rawAt : 0;
+    const prev = byId.get(id);
+    if (!prev) {
+      byId.set(id, { id, pct, unlockedAt });
+    } else {
+      prev.pct = Math.max(prev.pct, pct);
+      if (unlockedAt > 0) {
+        prev.unlockedAt = prev.unlockedAt > 0 ? Math.min(prev.unlockedAt, unlockedAt) : unlockedAt;
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+}
+
+function readPinnedAchievements(dir) {
+  const text = readTextMaybeUtf16(path.join(dir, ACHIEVEMENTS_PINNED_FILE));
+  if (!text) return [];
+  const set = new Set();
+  for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const id = Number.parseInt(raw.trim(), 10);
+    if (Number.isFinite(id) && id >= 1 && id <= ACHIEVEMENTS_TOTAL + 1) {
+      set.add(id);
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
+function writePinnedAchievements(dir, ids) {
+  fs.mkdirSync(dir, { recursive: true });
+  const uniqueSorted = Array.from(new Set(ids.filter((id) => Number.isInteger(id) && id >= 1 && id <= ACHIEVEMENTS_TOTAL + 1)))
+    .sort((a, b) => a - b);
+  const content = uniqueSorted.map((id) => `${id}\n`).join('');
+  const target = path.join(dir, ACHIEVEMENTS_PINNED_FILE);
+  const tmp = `${target}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  fs.renameSync(tmp, target);
+  return uniqueSorted;
+}
+
+function countAchievementsProgress(dir) {
+  const entries = parseAchievementsProgressEntries(dir);
+  let unlocked = 0;
+  for (const e of entries) {
+    if (e.pct >= 100 || e.unlockedAt > 0) unlocked += 1;
+  }
+  return { unlocked, total: Math.max(ACHIEVEMENTS_TOTAL, unlocked) };
+}
+
+function inspectAchievementsStatus(launcherDir, gameSaveDir, profileAchDir, disableOnPlay = false) {
+  const modsDir = resolveAchievementsModsDir(launcherDir);
+  const gameAchDir = resolveGameAchievementsDir(gameSaveDir);
+  const meritlineAchDir = resolveMeritlineAchievementsDir();
+  let installed = false;
+  let state = 'not_installed';
+  let dllPath = null;
+  if (modsDir) {
+    const active = path.join(modsDir, ACHIEVEMENTS_DLL_NAME);
+    const disabled = path.join(modsDir, ACHIEVEMENTS_DISABLED_DLL_NAME);
+    if (fs.existsSync(active) && fs.statSync(active).isFile()) {
+      installed = true;
+      state = 'enabled';
+      dllPath = active;
+    } else if (fs.existsSync(disabled) && fs.statSync(disabled).isFile()) {
+      installed = true;
+      state = 'disabled';
+      dllPath = disabled;
+    } else {
+      dllPath = active;
+    }
+  }
+  const provider = installed ? detectAchievementsProvider(dllPath) : 'unknown';
+  const pickFile = (fname, includeMeritline = false) => {
+    const cands = [];
+    if (profileAchDir) cands.push(path.join(profileAchDir, fname));
+    if (includeMeritline && meritlineAchDir) cands.push(path.join(meritlineAchDir, fname));
+    if (gameAchDir) cands.push(path.join(gameAchDir, fname));
+    const found = cands.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    return found || cands[0] || null;
+  };
+  const configPath = pickFile(ACHIEVEMENTS_CONFIG_FILE, false);
+  const logPath = pickFile(ACHIEVEMENTS_LOG_FILE, true);
+  const themesDir = profileAchDir
+    ? path.join(profileAchDir, 'themes')
+    : (meritlineAchDir ? path.join(meritlineAchDir, 'themes') : null);
+  return {
+    installed,
+    state,
+    provider,
+    disableOnPlay: Boolean(disableOnPlay),
+    modsDir,
+    dllPath,
+    gameAchievementsDir: gameAchDir,
+    meritlineAchievementsDir: meritlineAchDir,
+    themesDir,
+    configPath,
+    configExists: Boolean(configPath && fs.existsSync(configPath)),
+    logPath,
+    logExists: Boolean(logPath && fs.existsSync(logPath))
+  };
+}
+
+function copyMissingRecursive(srcDir, dstDir) {
+  if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const from = path.join(srcDir, entry.name);
+    const to = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyMissingRecursive(from, to);
+    } else if (entry.isFile() && !fs.existsSync(to)) {
+      fs.copyFileSync(from, to);
+    }
+  }
 }
 
 function inspectDlcStatus(launcherDir) {
@@ -387,6 +583,7 @@ class SaveSwitcher {
     cfg.launcherExe = selected.launcherExe || '';
     cfg.launcherArgs = selected.launcherArgs || '';
     cfg.disableTrueKeys = Boolean(selected.disableTrueKeys);
+    cfg.disableAchievements = Boolean(selected.disableAchievements);
     cfg.activeProfileId = selected.activeProfileId || null;
     cfg.activeSession = selected.activeSession || null;
     return cfg;
@@ -466,6 +663,7 @@ class SaveSwitcher {
     launcherExe = '',
     launcherArgs = '',
     disableTrueKeys = false,
+    disableAchievements = false,
     selectAfterCreate = true
   } = {}) {
     const cfg = this.store.getConfig();
@@ -534,6 +732,7 @@ class SaveSwitcher {
       launcherExe: validated.launcherExe,
       launcherArgs: String(launcherArgs || '').trim(),
       disableTrueKeys: Boolean(disableTrueKeys),
+      disableAchievements: Boolean(disableAchievements),
       activeProfileId: inheritedActiveProfile,
       activeSession: inheritedSession,
       createdAt: now,
@@ -603,6 +802,9 @@ class SaveSwitcher {
     if (typeof input.disableTrueKeys === 'boolean') {
       next.disableTrueKeys = input.disableTrueKeys;
     }
+    if (typeof input.disableAchievements === 'boolean') {
+      next.disableAchievements = input.disableAchievements;
+    }
 
     const dirRaw = input.launcherDir !== undefined ? input.launcherDir : next.launcherDir;
     const exeSent = input.launcherExe !== undefined;
@@ -644,6 +846,11 @@ class SaveSwitcher {
         this.applyTrueKeysPreference(saved, saved.disableTrueKeys, { ignoreRunningCheck: false, failIfRunning: false });
       } catch { /* ignore */ }
     }
+    if (cfg.selectedLauncherId === launcherId && typeof input.disableAchievements === 'boolean') {
+      try {
+        this.applyAchievementsPreference(saved, saved.disableAchievements, { ignoreRunningCheck: false, failIfRunning: false });
+      } catch { /* ignore */ }
+    }
     this.logger.info('LAUNCHER_UPDATED', `Launcher "${next.name}" atualizado.`, { launcherId });
     return next;
   }
@@ -674,6 +881,7 @@ class SaveSwitcher {
       launcherExe: src.launcherExe,
       launcherArgs: src.launcherArgs,
       disableTrueKeys: Boolean(src.disableTrueKeys),
+      disableAchievements: Boolean(src.disableAchievements),
       selectAfterCreate: false
     });
   }
@@ -751,9 +959,26 @@ class SaveSwitcher {
       };
       const isLinked = gameSaveStatus.linkedProfileId === p.id;
       const isActive = isLinked || (gameSaveStatus.type !== 'junction' && config.activeProfileId === p.id);
+      const isSelected = config.selectedProfileId === p.id;
+      const achDir = this.store.getProfileAchievementsDir(p.id);
+      let achStats = { unlocked: 0, total: ACHIEVEMENTS_TOTAL };
+      if (fs.existsSync(path.join(achDir, ACHIEVEMENTS_PROGRESS_FILE))) {
+        achStats = countAchievementsProgress(achDir);
+      } else if (isActive) {
+        const meritAchDir = resolveMeritlineAchievementsDir();
+        const gameAchDir = resolveGameAchievementsDir(config.gameSaveDir);
+        if (meritAchDir && fs.existsSync(path.join(meritAchDir, ACHIEVEMENTS_PROGRESS_FILE))) {
+          achStats = countAchievementsProgress(meritAchDir);
+        } else if (gameAchDir) {
+          achStats = countAchievementsProgress(gameAchDir);
+        }
+      }
       return {
         ...p,
         disableTrueKeys: typeof p.disableTrueKeys === 'boolean' ? p.disableTrueKeys : null,
+        disableAchievements: typeof p.disableAchievements === 'boolean' ? p.disableAchievements : null,
+        achievementsUnlocked: achStats.unlocked,
+        achievementsTotal: achStats.total,
         saveDir,
         fileCount: scan.fileCount,
         totalBytes: scan.totalBytes,
@@ -795,6 +1020,7 @@ class SaveSwitcher {
       return {
         ...l,
         disableTrueKeys: Boolean(l.disableTrueKeys),
+        disableAchievements: Boolean(l.disableAchievements),
         isSelected: config.selectedLauncherId === l.id,
         resolvedExe: lResolved,
         exeExists: Boolean(lResolved && fs.existsSync(lResolved)),
@@ -833,6 +1059,14 @@ class SaveSwitcher {
             : Boolean(config.disableTrueKeys);
         })()
       ),
+      achievementsStatus: (() => {
+        const selProfile = rawProfiles.find((p) => p.id === config.selectedProfileId);
+        const effDisableAch = typeof selProfile?.disableAchievements === 'boolean'
+          ? selProfile.disableAchievements
+          : Boolean(config.disableAchievements);
+        const selAchDir = selProfile ? this.store.getProfileAchievementsDir(selProfile.id) : null;
+        return inspectAchievementsStatus(config.launcherDir, config.gameSaveDir, selAchDir, effDisableAch);
+      })(),
       dlcStatus: inspectDlcStatus(config.launcherDir),
       gameSaveStatus,
       profiles,
@@ -1024,6 +1258,9 @@ class SaveSwitcher {
     if (typeof input.disableTrueKeys === 'boolean') {
       next.disableTrueKeys = input.disableTrueKeys;
     }
+    if (typeof input.disableAchievements === 'boolean') {
+      next.disableAchievements = input.disableAchievements;
+    }
 
     if (input.maxAutoBackups !== undefined) {
       const num = Number(input.maxAutoBackups);
@@ -1070,7 +1307,8 @@ class SaveSwitcher {
       typeof input.launcherDir === 'string' ||
       typeof input.launcherExe === 'string' ||
       typeof input.launcherArgs === 'string' ||
-      typeof input.disableTrueKeys === 'boolean';
+      typeof input.disableTrueKeys === 'boolean' ||
+      typeof input.disableAchievements === 'boolean';
 
     if (touchedLauncherFields && next.selectedLauncherId && Array.isArray(next.launchers)) {
       const sel = next.launchers.find((l) => l.id === next.selectedLauncherId);
@@ -1081,6 +1319,7 @@ class SaveSwitcher {
         sel.launcherExe = next.launcherExe;
         sel.launcherArgs = next.launcherArgs;
         sel.disableTrueKeys = Boolean(next.disableTrueKeys);
+        sel.disableAchievements = Boolean(next.disableAchievements);
         sel.updatedAt = new Date().toISOString();
         if (oldSaveNorm !== normalizeWinPath(sel.gameSaveDir || '')) {
           sel.activeProfileId = null;
@@ -1095,6 +1334,11 @@ class SaveSwitcher {
     if (typeof input.disableTrueKeys === 'boolean') {
       try {
         this.applyTrueKeysPreference(saved, saved.disableTrueKeys, { ignoreRunningCheck: false, failIfRunning: false });
+      } catch { /* ignore */ }
+    }
+    if (typeof input.disableAchievements === 'boolean') {
+      try {
+        this.applyAchievementsPreference(saved, saved.disableAchievements, { ignoreRunningCheck: false, failIfRunning: false });
       } catch { /* ignore */ }
     }
     this.logger.info('SETTINGS_UPDATED', 'Configurações atualizadas com sucesso.', {
@@ -1143,7 +1387,7 @@ class SaveSwitcher {
   /**
    * Cria um novo perfil copiando o save selecionado para %APPDATA%\GTAVISaveSwitcher\profiles\<id>\save.
    */
-  async createProfile({ name, description = '', color = '', sourceMode = 'import', sourceDir = '', disableTrueKeys = null }) {
+  async createProfile({ name, description = '', color = '', sourceMode = 'import', sourceDir = '', disableTrueKeys = null, disableAchievements = null }) {
     return this.withLock('criar um novo perfil', async () => {
       const cleanName = String(name || '').trim();
       if (!cleanName) {
@@ -1258,7 +1502,8 @@ class SaveSwitcher {
           createdAt: now,
           updatedAt: now,
           lastUsedAt: null,
-          disableTrueKeys: typeof disableTrueKeys === 'boolean' ? disableTrueKeys : null
+          disableTrueKeys: typeof disableTrueKeys === 'boolean' ? disableTrueKeys : null,
+          disableAchievements: typeof disableAchievements === 'boolean' ? disableAchievements : null
         };
 
         this.store.saveProfileMeta(profile);
@@ -1300,7 +1545,7 @@ class SaveSwitcher {
   /**
    * Atualiza metadados de um perfil existente.
    */
-  updateProfile(profileId, { name, description, color, disableTrueKeys }) {
+  updateProfile(profileId, { name, description, color, disableTrueKeys, disableAchievements }) {
     const profile = this.store.requireProfile(profileId);
     const next = { ...profile };
 
@@ -1341,18 +1586,32 @@ class SaveSwitcher {
       next.disableTrueKeys = disableTrueKeys;
       touchedTrueKeys = disableTrueKeys;
     }
+    let touchedAchievements = null;
+    if (disableAchievements === null) {
+      next.disableAchievements = null;
+    } else if (typeof disableAchievements === 'boolean') {
+      next.disableAchievements = disableAchievements;
+      touchedAchievements = disableAchievements;
+    }
     next.updatedAt = new Date().toISOString();
 
     this.store.saveProfileMeta(next);
-    if (touchedTrueKeys !== null) {
+    if (touchedTrueKeys !== null || touchedAchievements !== null) {
       const cfg = this.store.getConfig();
       if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
         this.syncSelectedLauncherToTopLevel(cfg);
       }
       if (cfg.selectedProfileId === profileId) {
-        try {
-          this.applyTrueKeysPreference(cfg, touchedTrueKeys, { ignoreRunningCheck: false, failIfRunning: false });
-        } catch { /* ignore */ }
+        if (touchedTrueKeys !== null) {
+          try {
+            this.applyTrueKeysPreference(cfg, touchedTrueKeys, { ignoreRunningCheck: false, failIfRunning: false });
+          } catch { /* ignore */ }
+        }
+        if (touchedAchievements !== null) {
+          try {
+            this.applyAchievementsPreference(cfg, touchedAchievements, { ignoreRunningCheck: false, failIfRunning: false });
+          } catch { /* ignore */ }
+        }
       }
     }
     this.logger.info('PROFILE_UPDATED', `Perfil "${next.name}" atualizado.`, { profileId });
@@ -1366,13 +1625,21 @@ class SaveSwitcher {
     const sourceProfile = this.store.requireProfile(profileId);
     const sourceSaveDir = this.store.getProfileSaveDir(profileId);
     const targetName = (newName && String(newName).trim()) || `${sourceProfile.name} (Cópia)`;
-    return this.createProfile({
+    const created = await this.createProfile({
       name: targetName,
       description: sourceProfile.description ? `Cópia de ${sourceProfile.name} — ${sourceProfile.description}` : `Clonado de ${sourceProfile.name}`,
       sourceMode: 'import',
       sourceDir: sourceSaveDir,
-      disableTrueKeys: typeof sourceProfile.disableTrueKeys === 'boolean' ? sourceProfile.disableTrueKeys : null
+      disableTrueKeys: typeof sourceProfile.disableTrueKeys === 'boolean' ? sourceProfile.disableTrueKeys : null,
+      disableAchievements: typeof sourceProfile.disableAchievements === 'boolean' ? sourceProfile.disableAchievements : null
     });
+    const srcAch = this.store.getProfileAchievementsDir(profileId);
+    if (created?.profile?.id && fs.existsSync(srcAch)) {
+      try {
+        copyMissingRecursive(srcAch, this.store.getProfileAchievementsDir(created.profile.id));
+      } catch { /* ignore */ }
+    }
+    return created;
   }
 
   /**
@@ -1418,11 +1685,29 @@ class SaveSwitcher {
           saveDirsToCheck.push(l.gameSaveDir);
         }
       }
+      const profileAchDir = this.store.getProfileAchievementsDir(profileId);
       for (const dirStr of saveDirsToCheck) {
         const gameInfo = inspectPath(dirStr);
         if (gameInfo.type === 'junction' && gameInfo.target &&
             normalizeWinPath(gameInfo.target) === normalizeWinPath(profileSaveDir)) {
           removeJunctionOnly(dirStr);
+        }
+        const gameAchDir = resolveGameAchievementsDir(dirStr);
+        if (gameAchDir) {
+          const achInfo = inspectPath(gameAchDir);
+          if (achInfo.type === 'junction' && achInfo.target &&
+              normalizeWinPath(achInfo.target) === normalizeWinPath(profileAchDir)) {
+            try { removeJunctionOnly(gameAchDir); } catch { /* ignore */ }
+          }
+        }
+      }
+
+      const meritAchDir = resolveMeritlineAchievementsDir();
+      if (meritAchDir) {
+        const meritInfo = inspectPath(meritAchDir);
+        if (meritInfo.type === 'junction' && meritInfo.target &&
+            normalizeWinPath(meritInfo.target) === normalizeWinPath(profileAchDir)) {
+          try { removeJunctionOnly(meritAchDir); } catch { /* ignore */ }
         }
       }
 
@@ -2308,6 +2593,286 @@ class SaveSwitcher {
     return iniPath;
   }
 
+  applyAchievementsPreference(cfg, disableAchievements, { ignoreRunningCheck = false, failIfRunning = true, runningProcesses = null } = {}) {
+    const modsDir = resolveAchievementsModsDir(cfg.launcherDir);
+    if (!modsDir) return null;
+    const activeDll = path.join(modsDir, ACHIEVEMENTS_DLL_NAME);
+    const disabledDll = path.join(modsDir, ACHIEVEMENTS_DISABLED_DLL_NAME);
+    const activeExists = fs.existsSync(activeDll) && fs.statSync(activeDll).isFile();
+    const disabledExists = fs.existsSync(disabledDll) && fs.statSync(disabledDll).isFile();
+    const resolveRunning = () => {
+      if (ignoreRunningCheck) return [];
+      if (Array.isArray(runningProcesses)) return runningProcesses;
+      return [];
+    };
+
+    const provider = activeExists
+      ? detectAchievementsProvider(activeDll)
+      : (disabledExists ? detectAchievementsProvider(disabledDll) : 'unknown');
+    const isMeritline = provider === 'meritline';
+    const modLabel = isMeritline ? 'Meritline Achievements' : 'Achievements';
+    const shortcutLabel = isMeritline ? 'PS / Guide / Ctrl+Shift+F8' : 'F11 no jogo';
+
+    if (activeExists && disableAchievements) {
+      const running = resolveRunning();
+      if (running.length > 0) {
+        if (failIfRunning) {
+          throw new AppError({
+            code: 'ERR_GAME_RUNNING',
+            title: 'Feche o jogo para alternar o mod de Achievements',
+            message: `Processo(s) em execução: ${running.join(', ')}. Não é possível desativar Achievements.dll com o jogo aberto.`,
+            suggestion: 'Feche o GTA VI / larp primeiro e tente novamente.',
+            statusCode: 409
+          });
+        }
+        return null;
+      }
+      if (disabledExists) {
+        try { fs.unlinkSync(disabledDll); } catch { /* ignore */ }
+      }
+      fs.renameSync(activeDll, disabledDll);
+      this.logger.info('ACHIEVEMENTS_DISABLED', `Mod ${modLabel} desativado temporariamente.`, { modsDir, provider });
+      return `🚫 ${modLabel} desativado para esta sessão`;
+    }
+    if (!activeExists && disabledExists && !disableAchievements) {
+      const running = resolveRunning();
+      if (running.length > 0) {
+        if (failIfRunning) {
+          throw new AppError({
+            code: 'ERR_GAME_RUNNING',
+            title: 'Feche o jogo para alternar o mod de Achievements',
+            message: `Processo(s) em execução: ${running.join(', ')}. Não é possível reativar Achievements.dll com o jogo aberto.`,
+            suggestion: 'Feche o GTA VI / larp primeiro e tente novamente.',
+            statusCode: 409
+          });
+        }
+        return null;
+      }
+      fs.renameSync(disabledDll, activeDll);
+      this.logger.info('ACHIEVEMENTS_ENABLED', `Mod ${modLabel} reativado.`, { modsDir, provider });
+      return `🏆 ${modLabel} ativado (${shortcutLabel})`;
+    }
+    if (!activeExists && disabledExists && disableAchievements) {
+      return `🚫 ${modLabel} mantido desativado`;
+    }
+    if (activeExists && !disableAchievements) {
+      return `🏆 ${modLabel} ativo (${shortcutLabel})`;
+    }
+    return null;
+  }
+
+  syncProfileAchievementsDir(cfg, targetProfile, previousProfileId = null) {
+    const gameAchDir = resolveGameAchievementsDir(cfg.gameSaveDir);
+    const meritAchDir = resolveMeritlineAchievementsDir();
+    const achStatus = inspectAchievementsStatus(cfg.launcherDir, cfg.gameSaveDir, null, false);
+    const shouldSyncMeritline = Boolean(
+      meritAchDir && (
+        String(process.env.GTAVI_SWITCHER_MERITLINE_ACH_DIR || '').trim() ||
+        achStatus.provider === 'meritline' ||
+        inspectPath(meritAchDir).exists
+      )
+    );
+
+    const targetDirs = [];
+    if (shouldSyncMeritline && meritAchDir) {
+      targetDirs.push(meritAchDir);
+    }
+    if (gameAchDir && !targetDirs.some((d) => normalizeWinPath(d) === normalizeWinPath(gameAchDir))) {
+      targetDirs.push(gameAchDir);
+    }
+    if (targetDirs.length === 0) return null;
+
+    const profileAchDir = this.store.getProfileAchievementsDir(targetProfile.id);
+    fs.mkdirSync(profileAchDir, { recursive: true });
+
+    if (!fs.existsSync(path.join(profileAchDir, ACHIEVEMENTS_CONFIG_FILE)) && previousProfileId) {
+      const prevCfg = path.join(this.store.getProfileAchievementsDir(previousProfileId), ACHIEVEMENTS_CONFIG_FILE);
+      if (fs.existsSync(prevCfg)) {
+        try { fs.copyFileSync(prevCfg, path.join(profileAchDir, ACHIEVEMENTS_CONFIG_FILE)); } catch { /* ignore */ }
+      }
+    }
+
+    if (cfg.switchMode === 'junction') {
+      let linkedAny = false;
+      for (const targetDir of targetDirs) {
+        const info = inspectPath(targetDir);
+        const alreadyLinked = info.type === 'junction' && info.target &&
+          normalizeWinPath(info.target) === normalizeWinPath(profileAchDir);
+        if (alreadyLinked) continue;
+        if (info.type === 'junction') {
+          removeJunctionOnly(targetDir);
+        } else if (info.type === 'directory') {
+          copyMissingRecursive(targetDir, profileAchDir);
+          removeRealDirectory(targetDir);
+        }
+        fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+        createJunction(profileAchDir, targetDir);
+        linkedAny = true;
+      }
+      if (!linkedAny) return null;
+      return `🏆 Achievements isolados para "${targetProfile.name}" (Junction)`;
+    } else {
+      let syncedPrev = false;
+      for (const targetDir of targetDirs) {
+        const info = inspectPath(targetDir);
+        if (info.type === 'directory') {
+          if (previousProfileId && previousProfileId !== targetProfile.id) {
+            const prevDir = this.store.getProfileAchievementsDir(previousProfileId);
+            try {
+              if (!syncedPrev) {
+                this.replaceDirectoryWithRollback(targetDir, prevDir, { context: 'sincronizar achievements do perfil anterior' });
+                syncedPrev = true;
+              } else {
+                copyMissingRecursive(targetDir, prevDir);
+              }
+            } catch { /* ignore */ }
+          } else {
+            copyMissingRecursive(targetDir, profileAchDir);
+          }
+        } else if (info.type === 'junction') {
+          removeJunctionOnly(targetDir);
+        }
+      }
+      for (const targetDir of targetDirs) {
+        fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+        this.replaceDirectoryWithRollback(profileAchDir, targetDir, { context: `copiar achievements de "${targetProfile.name}"` });
+      }
+      return `🏆 Achievements sincronizados para "${targetProfile.name}"`;
+    }
+  }
+
+  openAchievementsConfig() {
+    const cfg = this.store.getConfig();
+    if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
+      this.syncSelectedLauncherToTopLevel(cfg);
+    }
+    const status = inspectAchievementsStatus(cfg.launcherDir, cfg.gameSaveDir, null, false);
+    const targetDir = cfg.selectedProfileId
+      ? this.store.getProfileAchievementsDir(cfg.selectedProfileId)
+      : (status.provider === 'meritline' ? resolveMeritlineAchievementsDir() : resolveGameAchievementsDir(cfg.gameSaveDir));
+    if (!targetDir) {
+      throw new AppError({
+        code: 'ERR_ACHIEVEMENTS_DIR_NOT_FOUND',
+        title: 'Pasta de Achievements não encontrada',
+        message: 'Configure primeiro a pasta de saves do jogo ou selecione um perfil.',
+        statusCode: 404
+      });
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+    if (status.provider === 'meritline') {
+      const themesDir = path.join(targetDir, 'themes');
+      fs.mkdirSync(themesDir, { recursive: true });
+      openInExplorer(themesDir);
+      return themesDir;
+    }
+    const cfgPath = path.join(targetDir, ACHIEVEMENTS_CONFIG_FILE);
+    if (!fs.existsSync(cfgPath)) {
+      fs.writeFileSync(cfgPath, 'theme = own\nlanguage = pt-BR\nplace = auto\ntoast_seconds = 5.5\nscale = 1.0\nsound = on\nvolume = 80\nhidden = hide\nkey = F11\npad = LB+RB+Down\n', 'utf8');
+    }
+    openFileDefault(cfgPath);
+    return cfgPath;
+  }
+
+  openAchievementsLog() {
+    const cfg = this.store.getConfig();
+    if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
+      this.syncSelectedLauncherToTopLevel(cfg);
+    }
+    const cands = [];
+    if (cfg.selectedProfileId) cands.push(path.join(this.store.getProfileAchievementsDir(cfg.selectedProfileId), ACHIEVEMENTS_LOG_FILE));
+    const mdir = resolveMeritlineAchievementsDir();
+    if (mdir) cands.push(path.join(mdir, ACHIEVEMENTS_LOG_FILE));
+    const gdir = resolveGameAchievementsDir(cfg.gameSaveDir);
+    if (gdir) cands.push(path.join(gdir, ACHIEVEMENTS_LOG_FILE));
+    const logPath = cands.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (!logPath) {
+      throw new AppError({
+        code: 'ERR_ACHIEVEMENTS_LOG_NOT_FOUND',
+        title: 'Arquivo achievements.log ainda não existe',
+        message: 'Abra o jogo uma vez com o mod Achievements ativo para gerar o arquivo achievements.log.',
+        statusCode: 404
+      });
+    }
+    openFileDefault(logPath);
+    return logPath;
+  }
+
+  getProfileAchievements(profileId) {
+    const cfg = this.store.getConfig();
+    if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
+      this.syncSelectedLauncherToTopLevel(cfg);
+    }
+    const profile = this.store.requireProfile(profileId);
+    const profileAchDir = this.store.getProfileAchievementsDir(profile.id);
+    const gameSaveStatus = this.inspectGameSaveStatus(cfg);
+    const isActive =
+      gameSaveStatus.linkedProfileId === profile.id ||
+      (gameSaveStatus.type !== 'junction' && cfg.activeProfileId === profile.id);
+
+    let progressDir = profileAchDir;
+    if (!fs.existsSync(path.join(profileAchDir, ACHIEVEMENTS_PROGRESS_FILE)) && isActive) {
+      const mdir = resolveMeritlineAchievementsDir();
+      const gdir = resolveGameAchievementsDir(cfg.gameSaveDir);
+      if (mdir && fs.existsSync(path.join(mdir, ACHIEVEMENTS_PROGRESS_FILE))) {
+        progressDir = mdir;
+      } else if (gdir && fs.existsSync(path.join(gdir, ACHIEVEMENTS_PROGRESS_FILE))) {
+        progressDir = gdir;
+      }
+    }
+
+    let pinnedDir = profileAchDir;
+    if (!fs.existsSync(path.join(profileAchDir, ACHIEVEMENTS_PINNED_FILE)) && isActive) {
+      const mdir = resolveMeritlineAchievementsDir();
+      if (mdir && fs.existsSync(path.join(mdir, ACHIEVEMENTS_PINNED_FILE))) {
+        pinnedDir = mdir;
+      }
+    }
+
+    const entries = parseAchievementsProgressEntries(progressDir);
+    const pinnedIds = readPinnedAchievements(pinnedDir);
+    const unlockedCount = entries.filter((e) => e.pct >= 100 || e.unlockedAt > 0).length;
+
+    return {
+      profileId: profile.id,
+      profileName: profile.name,
+      achievementsDir: progressDir,
+      total: Math.max(ACHIEVEMENTS_TOTAL, unlockedCount),
+      unlocked: unlockedCount,
+      entries,
+      pinnedIds
+    };
+  }
+
+  toggleProfileAchievementPin(profileId, achievementId) {
+    const profile = this.store.requireProfile(profileId);
+    const id = Number.parseInt(String(achievementId), 10);
+    if (!Number.isFinite(id) || id < 1 || id > ACHIEVEMENTS_TOTAL + 1) {
+      throw new AppError({
+        code: 'ERR_INVALID_ACHIEVEMENT_ID',
+        title: 'Achievement inválido',
+        message: `ID de achievement inválido: "${achievementId}".`,
+        statusCode: 400
+      });
+    }
+    const profileAchDir = this.store.getProfileAchievementsDir(profile.id);
+    const current = new Set(readPinnedAchievements(profileAchDir));
+    let pinned;
+    if (current.has(id)) {
+      current.delete(id);
+      pinned = false;
+    } else {
+      current.add(id);
+      pinned = true;
+    }
+    const pinnedIds = writePinnedAchievements(profileAchDir, Array.from(current));
+    return {
+      profileId: profile.id,
+      id,
+      pinned,
+      pinnedIds
+    };
+  }
+
   ensureDlcsEnabledForLauncher(launcherDir) {
     const trimmed = String(launcherDir || '').trim();
     if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
@@ -2419,6 +2984,21 @@ class SaveSwitcher {
       });
       if (tkStep) {
         switchResult.steps.push(tkStep);
+      }
+
+      const effectiveDisableAchievements =
+        typeof options.disableAchievements === 'boolean'
+          ? options.disableAchievements
+          : typeof targetProfileMeta?.disableAchievements === 'boolean'
+            ? targetProfileMeta.disableAchievements
+            : Boolean(freshCfg.disableAchievements);
+      const achStep = this.applyAchievementsPreference(freshCfg, effectiveDisableAchievements, {
+        ignoreRunningCheck: Boolean(options.ignoreRunningCheck),
+        failIfRunning: true,
+        runningProcesses
+      });
+      if (achStep) {
+        switchResult.steps.push(achStep);
       }
 
       const dlcStep = this.ensureDlcsEnabledForLauncher(freshCfg.launcherDir);
@@ -2611,6 +3191,7 @@ class SaveSwitcher {
     }
 
     // 6. Aplica o perfil na pasta do jogo conforme o modo escolhido
+    const previousProfileId = config.activeProfileId || null;
     const nowIso = new Date().toISOString();
     let sessionFingerprint = null;
 
@@ -2646,6 +3227,11 @@ class SaveSwitcher {
       });
       sessionFingerprint = buildDirectoryFingerprint(gameSaveDir);
       steps.push(`Save de "${targetProfile.name}" copiado e verificado na pasta do jogo (${sessionFingerprint.fileCount} arquivos).`);
+    }
+
+    const achSyncStep = this.syncProfileAchievementsDir(config, targetProfile, previousProfileId);
+    if (achSyncStep) {
+      steps.push(achSyncStep);
     }
 
     // 7. Atualiza metadados do perfil e sessão ativa

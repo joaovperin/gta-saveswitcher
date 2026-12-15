@@ -19,6 +19,9 @@ function makeTempSandbox() {
   const launcherDir = path.join(root, 'launcher');
   const importA = path.join(root, 'import-profile-a');
   const importB = path.join(root, 'import-profile-b');
+  const meritlineAchDir = path.join(root, 'local-victory', 'Achievements');
+  const prevMeritEnv = process.env.GTAVI_SWITCHER_MERITLINE_ACH_DIR;
+  process.env.GTAVI_SWITCHER_MERITLINE_ACH_DIR = meritlineAchDir;
 
   fs.mkdirSync(launcherDir, { recursive: true });
   fs.writeFileSync(path.join(launcherDir, 'RockstarLauncher.exe'), 'mock-exe', 'utf8');
@@ -37,15 +40,23 @@ function makeTempSandbox() {
     launcherDir,
     importA,
     importB,
+    meritlineAchDir,
     cleanup() {
-      // Remove junction primeiro se existir para evitar qualquer problema no rmSync
-      try {
-        const info = inspectPath(gameSaveDir);
-        if (info.type === 'junction') {
-          fs.rmdirSync(gameSaveDir);
+      if (prevMeritEnv === undefined) {
+        delete process.env.GTAVI_SWITCHER_MERITLINE_ACH_DIR;
+      } else {
+        process.env.GTAVI_SWITCHER_MERITLINE_ACH_DIR = prevMeritEnv;
+      }
+      // Remove junctions primeiro se existirem para evitar qualquer problema no rmSync
+      for (const maybeLink of [gameSaveDir, meritlineAchDir]) {
+        try {
+          const info = inspectPath(maybeLink);
+          if (info.type === 'junction') {
+            fs.rmdirSync(maybeLink);
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
     }
@@ -684,4 +695,95 @@ test('DLCs: aplica automaticamente licenses = all no options.ini e LARP_OWNED no
     sb.cleanup();
   }
 });
+
+test('Achievements: detecta Meritline, isola progresso por perfil (game + Meritline dir) e alterna Achievements.dll por perfil', async () => {
+  const sb = makeTempSandbox();
+  try {
+    const larpDataDir = path.join(sb.root, 'GimzzyData');
+    const gameSaveDir = path.join(larpDataDir, '7952987A', 'saves');
+    const launcherDir = path.join(sb.root, 'LauncherAch');
+    const modsDir = path.join(launcherDir, 'mods');
+    const launcherExe = path.join(launcherDir, 'launcher.cmd');
+    fs.mkdirSync(modsDir, { recursive: true });
+    fs.writeFileSync(launcherExe, '@echo off\r\n');
+    const activeDll = path.join(modsDir, 'Achievements.dll');
+    const disabledDll = path.join(modsDir, 'Achievements.dll.disabled');
+    fs.writeFileSync(activeDll, 'FAKE_PE_meritline.invalid_HOST');
+
+    const switcher = new SaveSwitcher({
+      dataDir: sb.dataDir,
+      processDetector: async () => [],
+      launcherRunner: () => ({ pid: 7777, executable: launcherExe, cwd: launcherDir })
+    });
+    switcher.updateSettings({
+      gameSaveDir,
+      launcherDir,
+      launcherExe: 'launcher.cmd',
+      switchMode: 'junction',
+      autoBackupBeforePlay: false
+    });
+
+    const { profile: pA } = await switcher.createProfile({ name: 'Perfil A', sourceMode: 'empty' });
+    const { profile: pB } = await switcher.createProfile({ name: 'Perfil B', sourceMode: 'empty', disableAchievements: true });
+
+    // Escreve progresso diferente em cada perfil
+    const achA = switcher.store.getProfileAchievementsDir(pA.id);
+    const achB = switcher.store.getProfileAchievementsDir(pB.id);
+    fs.mkdirSync(achA, { recursive: true });
+    fs.mkdirSync(achB, { recursive: true });
+    fs.writeFileSync(path.join(achA, 'progress.txt'), '# id pct at\n1 100 1765000001\n2 100 1765000002\n3 50 0\n');
+    fs.writeFileSync(path.join(achB, 'progress.txt'), '# id pct at\n1 100 1765000001\n');
+
+    let state = switcher.getState();
+    assert.equal(state.achievementsStatus.installed, true);
+    assert.equal(state.achievementsStatus.state, 'enabled');
+    assert.equal(state.achievementsStatus.provider, 'meritline');
+    const stA = state.profiles.find((p) => p.id === pA.id);
+    const stB = state.profiles.find((p) => p.id === pB.id);
+    assert.equal(stA.achievementsUnlocked, 2);
+    assert.equal(stA.achievementsTotal, 54);
+    assert.equal(stB.achievementsUnlocked, 1);
+
+    // Ativa Perfil A: tanto data/achievements quanto Meritline (%LOCALAPPDATA%\victory\Achievements) viram junction para Perfil A
+    await switcher.playProfile(pA.id);
+    const gameAchDir = path.join(larpDataDir, 'achievements');
+    assert.equal(fs.existsSync(activeDll), true);
+    assert.equal(fs.existsSync(disabledDll), false);
+    assert.equal(inspectPath(gameAchDir).type, 'junction');
+    assert.equal(inspectPath(sb.meritlineAchDir).type, 'junction');
+    assert.match(fs.readFileSync(path.join(gameAchDir, 'progress.txt'), 'utf8'), /2 100 1765000002/);
+    assert.match(fs.readFileSync(path.join(sb.meritlineAchDir, 'progress.txt'), 'utf8'), /2 100 1765000002/);
+
+    // Ativa Perfil B (disableAchievements: true): junctions mudam para Perfil B e DLL é pausada
+    await switcher.playProfile(pB.id);
+    assert.equal(fs.existsSync(activeDll), false);
+    assert.equal(fs.existsSync(disabledDll), true);
+    const progB = fs.readFileSync(path.join(sb.meritlineAchDir, 'progress.txt'), 'utf8');
+    assert.doesNotMatch(progB, /2 100 1765000002/);
+    assert.match(progB, /1 100 1765000001/);
+
+    // Volta pro Perfil A: DLL é reativada automaticamente
+    await switcher.playProfile(pA.id);
+    assert.equal(fs.existsSync(activeDll), true);
+    assert.equal(fs.existsSync(disabledDll), false);
+    assert.match(fs.readFileSync(path.join(sb.meritlineAchDir, 'progress.txt'), 'utf8'), /2 100 1765000002/);
+
+    // Leitura detalhada de conquistas e pin/unpin (compatível com pinned-achievements.txt do Meritline)
+    const pinOn = switcher.toggleProfileAchievementPin(pA.id, 14);
+    assert.equal(pinOn.pinned, true);
+    assert.deepEqual(pinOn.pinnedIds, [14]);
+    const detailA = switcher.getProfileAchievements(pA.id);
+    assert.equal(detailA.unlocked, 2);
+    assert.equal(detailA.total, 54);
+    assert.deepEqual(detailA.pinnedIds, [14]);
+    assert.equal(detailA.entries.length, 3);
+    assert.equal(detailA.entries.find((e) => e.id === 3)?.pct, 50);
+    const pinOff = switcher.toggleProfileAchievementPin(pA.id, 14);
+    assert.equal(pinOff.pinned, false);
+    assert.deepEqual(pinOff.pinnedIds, []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 

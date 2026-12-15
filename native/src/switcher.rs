@@ -20,6 +20,14 @@ const TRUEKEYS_INI_FILE: &str = "truekeys.ini";
 const TRUEKEYS_EXPORT_MARKER: &[u8] = b"truekeys_dll_main";
 const DLC_OWNED_VALUE: &str = "9PN4LLBR8RCH,9PLVSSH8849X";
 const DLC_REQUIRED_IDS: [&str; 2] = ["9PN4LLBR8RCH", "9PLVSSH8849X"];
+const ACHIEVEMENTS_DLL_NAME: &str = "Achievements.dll";
+const ACHIEVEMENTS_DISABLED_DLL_NAME: &str = "Achievements.dll.disabled";
+const ACHIEVEMENTS_CONFIG_FILE: &str = "config.ini";
+const ACHIEVEMENTS_LOG_FILE: &str = "achievements.log";
+const ACHIEVEMENTS_PROGRESS_FILE: &str = "progress.txt";
+const ACHIEVEMENTS_PINNED_FILE: &str = "pinned-achievements.txt";
+const ACHIEVEMENTS_TOTAL: usize = 54;
+const MERITLINE_MARKER: &[u8] = b"meritline.invalid";
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -158,6 +166,293 @@ fn inspect_truekeys_in_game_dir(game_dir: Option<&Path>, disable_on_play: bool) 
         "iniPath": ini_path.to_string_lossy(),
         "iniExists": ini_exists
     })
+}
+
+fn resolve_game_achievements_dir(game_save_dir: &str) -> Option<PathBuf> {
+    let trimmed = game_save_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let save_path = Path::new(trimmed);
+    let title_dir = save_path.parent()?;
+    let data_dir = title_dir.parent()?;
+    Some(data_dir.join("achievements"))
+}
+
+fn resolve_meritline_achievements_dir() -> Option<PathBuf> {
+    if let Ok(ov) = std::env::var("GTAVI_SWITCHER_MERITLINE_ACH_DIR") {
+        let trimmed = ov.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(env_dir) = std::env::var("VICTORY_ACH_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let local_app_data = std::env::var("LOCALAPPDATA").ok()?;
+    let trimmed = local_app_data.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed).join("victory").join("Achievements"))
+}
+
+fn detect_achievements_provider(dll_path: Option<&Path>) -> &'static str {
+    let Some(p) = dll_path else {
+        return "unknown";
+    };
+    if !p.is_file() {
+        return "unknown";
+    }
+    match fs::read(p) {
+        Ok(bytes) => {
+            if contains_subslice(&bytes, MERITLINE_MARKER) {
+                "meritline"
+            } else {
+                "sumonoir"
+            }
+        }
+        Err(_) => "unknown",
+    }
+}
+
+fn resolve_achievements_mods_dir(launcher_dir: &str) -> Option<PathBuf> {
+    let trimmed = launcher_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = Path::new(trimmed);
+    if !base.is_dir() {
+        return None;
+    }
+    let root_mods = base.join("mods");
+    let bin_mods = base.join("bin").join("mods");
+    for candidate in [&root_mods, &bin_mods] {
+        if candidate.join(ACHIEVEMENTS_DLL_NAME).is_file()
+            || candidate.join(ACHIEVEMENTS_DISABLED_DLL_NAME).is_file()
+        {
+            return Some(candidate.clone());
+        }
+    }
+    if root_mods.is_dir() {
+        return Some(root_mods);
+    }
+    if bin_mods.is_dir() {
+        return Some(bin_mods);
+    }
+    Some(root_mods)
+}
+
+fn read_text_maybe_utf16(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_achievements_progress_entries(dir: &Path) -> Vec<(u32, u8, u64)> {
+    let path = dir.join(ACHIEVEMENTS_PROGRESS_FILE);
+    let Some(text) = read_text_maybe_utf16(&path) else {
+        return Vec::new();
+    };
+    let mut by_id: std::collections::BTreeMap<u32, (u8, u64)> = std::collections::BTreeMap::new();
+    for line in text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let nums: Vec<u64> = line
+            .split_whitespace()
+            .filter_map(|x| x.parse::<u64>().ok())
+            .collect();
+        let (id, pct, at) = match nums.as_slice() {
+            [id, pct, at] => (*id, *pct, *at),
+            [id, pct] => (*id, *pct, 0),
+            _ => continue,
+        };
+        if id == 0 || id > 4096 {
+            continue;
+        }
+        let id32 = id as u32;
+        let pct8 = pct.min(100) as u8;
+        by_id
+            .entry(id32)
+            .and_modify(|(prev_pct, prev_at)| {
+                *prev_pct = (*prev_pct).max(pct8);
+                if at > 0 {
+                    *prev_at = if *prev_at > 0 { (*prev_at).min(at) } else { at };
+                }
+            })
+            .or_insert((pct8, at));
+    }
+    by_id
+        .into_iter()
+        .map(|(id, (pct, at))| (id, pct, at))
+        .collect()
+}
+
+fn read_pinned_achievements(dir: &Path) -> Vec<u32> {
+    let path = dir.join(ACHIEVEMENTS_PINNED_FILE);
+    let Some(text) = read_text_maybe_utf16(&path) else {
+        return Vec::new();
+    };
+    let mut set = std::collections::BTreeSet::new();
+    for raw in text.trim_start_matches('\u{feff}').lines() {
+        if let Ok(id) = raw.trim().parse::<u32>() {
+            if id >= 1 && (id as usize) <= ACHIEVEMENTS_TOTAL + 1 {
+                set.insert(id);
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn write_pinned_achievements(dir: &Path, ids: &[u32]) -> Result<Vec<u32>, AppError> {
+    fs::create_dir_all(dir).map_err(|e| {
+        AppError::from_io(e, "garantir pasta de achievements do perfil", Some(&dir.to_string_lossy()))
+    })?;
+    let mut set = std::collections::BTreeSet::new();
+    for &id in ids {
+        if id >= 1 && (id as usize) <= ACHIEVEMENTS_TOTAL + 1 {
+            set.insert(id);
+        }
+    }
+    let sorted: Vec<u32> = set.into_iter().collect();
+    let content: String = sorted.iter().map(|id| format!("{}\n", id)).collect();
+    let target = dir.join(ACHIEVEMENTS_PINNED_FILE);
+    let tmp = dir.join(format!("{}.tmp", ACHIEVEMENTS_PINNED_FILE));
+    fs::write(&tmp, content).map_err(|e| {
+        AppError::from_io(e, "gravar pinned-achievements.txt temporário", Some(&tmp.to_string_lossy()))
+    })?;
+    fs::rename(&tmp, &target).map_err(|e| {
+        AppError::from_io(e, "atualizar pinned-achievements.txt", Some(&target.to_string_lossy()))
+    })?;
+    Ok(sorted)
+}
+
+fn count_achievements_progress(dir: &Path) -> (usize, usize) {
+    let entries = parse_achievements_progress_entries(dir);
+    let count = entries
+        .iter()
+        .filter(|(_, pct, at)| *pct >= 100 || *at > 0)
+        .count();
+    (count, ACHIEVEMENTS_TOTAL.max(count))
+}
+
+fn inspect_achievements_status(
+    launcher_dir: &str,
+    game_save_dir: &str,
+    profile_ach_dir: Option<&Path>,
+    disable_on_play: bool,
+) -> Value {
+    let mods_dir = resolve_achievements_mods_dir(launcher_dir);
+    let game_ach_dir = resolve_game_achievements_dir(game_save_dir);
+    let meritline_ach_dir = resolve_meritline_achievements_dir();
+
+    let (installed, state, dll_path) = if let Some(ref mdir) = mods_dir {
+        let active = mdir.join(ACHIEVEMENTS_DLL_NAME);
+        let disabled = mdir.join(ACHIEVEMENTS_DISABLED_DLL_NAME);
+        if active.is_file() {
+            (true, "enabled", Some(active))
+        } else if disabled.is_file() {
+            (true, "disabled", Some(disabled))
+        } else {
+            (false, "not_installed", Some(active))
+        }
+    } else {
+        (false, "not_installed", None)
+    };
+
+    let provider = if installed {
+        detect_achievements_provider(dll_path.as_deref())
+    } else {
+        "unknown"
+    };
+
+    let config_path = profile_ach_dir
+        .map(|d| d.join(ACHIEVEMENTS_CONFIG_FILE))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            game_ach_dir
+                .as_ref()
+                .map(|d| d.join(ACHIEVEMENTS_CONFIG_FILE))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| profile_ach_dir.map(|d| d.join(ACHIEVEMENTS_CONFIG_FILE)))
+        .or_else(|| game_ach_dir.as_ref().map(|d| d.join(ACHIEVEMENTS_CONFIG_FILE)));
+
+    let log_path = profile_ach_dir
+        .map(|d| d.join(ACHIEVEMENTS_LOG_FILE))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            meritline_ach_dir
+                .as_ref()
+                .map(|d| d.join(ACHIEVEMENTS_LOG_FILE))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| {
+            game_ach_dir
+                .as_ref()
+                .map(|d| d.join(ACHIEVEMENTS_LOG_FILE))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| profile_ach_dir.map(|d| d.join(ACHIEVEMENTS_LOG_FILE)))
+        .or_else(|| meritline_ach_dir.as_ref().map(|d| d.join(ACHIEVEMENTS_LOG_FILE)))
+        .or_else(|| game_ach_dir.as_ref().map(|d| d.join(ACHIEVEMENTS_LOG_FILE)));
+
+    let themes_dir = profile_ach_dir
+        .map(|d| d.join("themes"))
+        .or_else(|| meritline_ach_dir.as_ref().map(|d| d.join("themes")));
+
+    let config_exists = config_path.as_ref().is_some_and(|p| p.is_file());
+    let log_exists = log_path.as_ref().is_some_and(|p| p.is_file());
+
+    json!({
+        "installed": installed,
+        "state": state,
+        "provider": provider,
+        "disableOnPlay": disable_on_play,
+        "modsDir": mods_dir.map(|p| p.to_string_lossy().to_string()),
+        "dllPath": dll_path.map(|p| p.to_string_lossy().to_string()),
+        "gameAchievementsDir": game_ach_dir.map(|p| p.to_string_lossy().to_string()),
+        "meritlineAchievementsDir": meritline_ach_dir.map(|p| p.to_string_lossy().to_string()),
+        "themesDir": themes_dir.map(|p| p.to_string_lossy().to_string()),
+        "configPath": config_path.map(|p| p.to_string_lossy().to_string()),
+        "configExists": config_exists,
+        "logPath": log_path.map(|p| p.to_string_lossy().to_string()),
+        "logExists": log_exists
+    })
+}
+
+fn copy_missing_recursive(src: &Path, dst: &Path) -> Result<(), AppError> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|e| {
+        AppError::from_io(e, "criar pasta de achievements do perfil", Some(&dst.to_string_lossy()))
+    })?;
+    let entries = fs::read_dir(src).map_err(|e| {
+        AppError::from_io(e, "ler pasta de achievements existente", Some(&src.to_string_lossy()))
+    })?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_missing_recursive(&from, &to)?;
+        } else if from.is_file() && !to.exists() {
+            let _ = fs::copy(&from, &to);
+        }
+    }
+    Ok(())
 }
 
 fn inspect_dlc_status(launcher_dir: &str) -> Value {
@@ -409,6 +704,7 @@ impl SaveSwitcher {
         cfg.launcher_exe = selected.launcher_exe;
         cfg.launcher_args = selected.launcher_args;
         cfg.disable_true_keys = selected.disable_true_keys;
+        cfg.disable_achievements = selected.disable_achievements;
         cfg.active_profile_id = selected.active_profile_id;
         cfg.active_session = selected.active_session;
     }
@@ -567,6 +863,10 @@ impl SaveSwitcher {
             .get("disableTrueKeys")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let disable_achievements = input
+            .get("disableAchievements")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let game_save_dir_raw = match input.get("gameSaveDir").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
             None => cfg.game_save_dir.clone(),
@@ -617,6 +917,7 @@ impl SaveSwitcher {
             launcher_exe: norm_exe,
             launcher_args,
             disable_true_keys,
+            disable_achievements,
             active_profile_id: inherited_active_profile,
             active_session: inherited_session,
             created_at: now.clone(),
@@ -702,6 +1003,9 @@ impl SaveSwitcher {
         if let Some(dtk) = input.get("disableTrueKeys").and_then(|v| v.as_bool()) {
             next.disable_true_keys = dtk;
         }
+        if let Some(dach) = input.get("disableAchievements").and_then(|v| v.as_bool()) {
+            next.disable_achievements = dach;
+        }
 
         let new_dir_raw = input
             .get("launcherDir")
@@ -760,6 +1064,9 @@ impl SaveSwitcher {
         if cfg.selected_launcher_id.as_deref() == Some(launcher_id) && input.get("disableTrueKeys").is_some() {
             let _ = self.apply_truekeys_preference(&saved, saved.disable_true_keys, false, false);
         }
+        if cfg.selected_launcher_id.as_deref() == Some(launcher_id) && input.get("disableAchievements").is_some() {
+            let _ = self.apply_achievements_preference(&saved, saved.disable_achievements, false, false);
+        }
         self.logger.info(
             "LAUNCHER_UPDATED",
             &format!("Launcher \"{}\" atualizado.", next.name),
@@ -812,6 +1119,7 @@ impl SaveSwitcher {
             "launcherExe": src.launcher_exe,
             "launcherArgs": src.launcher_args,
             "disableTrueKeys": src.disable_true_keys,
+            "disableAchievements": src.disable_achievements,
             "selectAfterCreate": false
         }))
     }
@@ -928,6 +1236,22 @@ impl SaveSwitcher {
             let is_active = is_linked
                 || (status_type != "junction" && config.active_profile_id.as_deref() == Some(p.id.as_str()));
             let is_selected = config.selected_profile_id.as_deref() == Some(p.id.as_str());
+            let ach_dir = self.store.get_profile_achievements_dir(&p.id);
+            let (ach_unlocked, ach_total) = if ach_dir.join(ACHIEVEMENTS_PROGRESS_FILE).is_file() {
+                count_achievements_progress(&ach_dir)
+            } else if is_active {
+                if let Some(mdir) = resolve_meritline_achievements_dir()
+                    .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
+                {
+                    count_achievements_progress(&mdir)
+                } else {
+                    resolve_game_achievements_dir(&config.game_save_dir)
+                        .map(|d| count_achievements_progress(&d))
+                        .unwrap_or((0, ACHIEVEMENTS_TOTAL))
+                }
+            } else {
+                (0, ACHIEVEMENTS_TOTAL)
+            };
 
             profiles_json.push(json!({
                 "id": p.id,
@@ -940,6 +1264,9 @@ impl SaveSwitcher {
                 "updatedAt": p.updated_at,
                 "lastUsedAt": p.last_used_at,
                 "disableTrueKeys": p.disable_true_keys,
+                "disableAchievements": p.disable_achievements,
+                "achievementsUnlocked": ach_unlocked,
+                "achievementsTotal": ach_total,
                 "saveDir": save_dir.to_string_lossy(),
                 "fileCount": scan.file_count,
                 "totalBytes": scan.total_bytes,
@@ -1003,6 +1330,7 @@ impl SaveSwitcher {
                 "launcherExe": l.launcher_exe,
                 "launcherArgs": l.launcher_args,
                 "disableTrueKeys": l.disable_true_keys,
+                "disableAchievements": l.disable_achievements,
                 "activeProfileId": l.active_profile_id,
                 "createdAt": l.created_at,
                 "updatedAt": l.updated_at,
@@ -1039,13 +1367,24 @@ impl SaveSwitcher {
             .collect();
 
         let game_dir_opt = resolve_game_dir_for_launcher(&config.launcher_dir);
-        let selected_profile_disable_tk = config
+        let selected_profile_ref = config
             .selected_profile_id
             .as_deref()
-            .and_then(|id| raw_profiles.iter().find(|p| p.id == id))
-            .and_then(|p| p.disable_true_keys);
+            .and_then(|id| raw_profiles.iter().find(|p| p.id == id));
+        let selected_profile_disable_tk = selected_profile_ref.and_then(|p| p.disable_true_keys);
         let effective_disable_tk = selected_profile_disable_tk.unwrap_or(config.disable_true_keys);
         let true_keys_status = inspect_truekeys_in_game_dir(game_dir_opt.as_deref(), effective_disable_tk);
+
+        let selected_profile_disable_ach = selected_profile_ref.and_then(|p| p.disable_achievements);
+        let effective_disable_ach = selected_profile_disable_ach.unwrap_or(config.disable_achievements);
+        let selected_profile_ach_dir = selected_profile_ref
+            .map(|p| self.store.get_profile_achievements_dir(&p.id));
+        let achievements_status = inspect_achievements_status(
+            &config.launcher_dir,
+            &config.game_save_dir,
+            selected_profile_ach_dir.as_deref(),
+            effective_disable_ach,
+        );
         let dlc_status = inspect_dlc_status(&config.launcher_dir);
 
         Ok(json!({
@@ -1067,6 +1406,7 @@ impl SaveSwitcher {
                 "detectedExecutables": detected_exes
             },
             "trueKeysStatus": true_keys_status,
+            "achievementsStatus": achievements_status,
             "dlcStatus": dlc_status,
             "gameSaveStatus": game_status,
             "profiles": profiles_json,
@@ -1265,6 +1605,9 @@ impl SaveSwitcher {
         if let Some(dtk) = input.get("disableTrueKeys").and_then(|v| v.as_bool()) {
             next.disable_true_keys = dtk;
         }
+        if let Some(dach) = input.get("disableAchievements").and_then(|v| v.as_bool()) {
+            next.disable_achievements = dach;
+        }
 
         if let Some(mode) = input.get("switchMode").and_then(|v| v.as_str()) {
             if mode == "junction" || mode == "copy" {
@@ -1321,7 +1664,8 @@ impl SaveSwitcher {
             || input.get("launcherDir").is_some()
             || input.get("launcherExe").is_some()
             || input.get("launcherArgs").is_some()
-            || input.get("disableTrueKeys").is_some();
+            || input.get("disableTrueKeys").is_some()
+            || input.get("disableAchievements").is_some();
 
         if touched_launcher_fields {
             if let Some(ref sel_id) = next.selected_launcher_id {
@@ -1332,6 +1676,7 @@ impl SaveSwitcher {
                     l.launcher_exe = next.launcher_exe.clone();
                     l.launcher_args = next.launcher_args.clone();
                     l.disable_true_keys = next.disable_true_keys;
+                    l.disable_achievements = next.disable_achievements;
                     l.updated_at = Utc::now().to_rfc3339();
                     if old_save_norm != normalize_win_path(&l.game_save_dir) {
                         l.active_profile_id = None;
@@ -1346,6 +1691,9 @@ impl SaveSwitcher {
         let saved = self.store.save_config(&next)?;
         if input.get("disableTrueKeys").is_some() {
             let _ = self.apply_truekeys_preference(&saved, saved.disable_true_keys, false, false);
+        }
+        if input.get("disableAchievements").is_some() {
+            let _ = self.apply_achievements_preference(&saved, saved.disable_achievements, false, false);
         }
         self.logger.info(
             "SETTINGS_UPDATED",
@@ -1558,6 +1906,7 @@ impl SaveSwitcher {
 
             let now = Utc::now().to_rfc3339();
             let disable_true_keys = input.get("disableTrueKeys").and_then(|v| v.as_bool());
+            let disable_achievements = input.get("disableAchievements").and_then(|v| v.as_bool());
             let profile = ProfileMeta {
                 id: id.clone(),
                 name: name.to_string(),
@@ -1569,6 +1918,7 @@ impl SaveSwitcher {
                 updated_at: now,
                 last_used_at: None,
                 disable_true_keys,
+                disable_achievements,
             };
             self.store.save_profile_meta(&profile)?;
             if cfg.selected_profile_id.is_none() {
@@ -1642,15 +1992,29 @@ impl SaveSwitcher {
                 touched_true_keys = Some(b);
             }
         }
+        let mut touched_achievements: Option<bool> = None;
+        if let Some(dach_val) = input.get("disableAchievements") {
+            if dach_val.is_null() {
+                profile.disable_achievements = None;
+            } else if let Some(b) = dach_val.as_bool() {
+                profile.disable_achievements = Some(b);
+                touched_achievements = Some(b);
+            }
+        }
         profile.updated_at = Utc::now().to_rfc3339();
         self.store.save_profile_meta(&profile)?;
-        if let Some(disable_tk) = touched_true_keys {
+        if touched_true_keys.is_some() || touched_achievements.is_some() {
             let mut cfg = self.store.get_config();
             if !cfg.launchers.is_empty() {
                 Self::sync_selected_launcher_to_top_level(&mut cfg);
             }
             if cfg.selected_profile_id.as_deref() == Some(profile_id) {
-                let _ = self.apply_truekeys_preference(&cfg, disable_tk, false, false);
+                if let Some(disable_tk) = touched_true_keys {
+                    let _ = self.apply_truekeys_preference(&cfg, disable_tk, false, false);
+                }
+                if let Some(disable_ach) = touched_achievements {
+                    let _ = self.apply_achievements_preference(&cfg, disable_ach, false, false);
+                }
             }
         }
         self.logger.info("PROFILE_UPDATED", &format!("Perfil \"{}\" atualizado.", profile.name), None);
@@ -1670,13 +2034,22 @@ impl SaveSwitcher {
         } else {
             format!("Cópia de {} — {}", src.name, src.description)
         };
-        self.create_profile(&json!({
+        let res = self.create_profile(&json!({
             "name": name,
             "description": desc,
             "sourceMode": "import",
             "sourceDir": src_save.to_string_lossy(),
-            "disableTrueKeys": src.disable_true_keys
-        }))
+            "disableTrueKeys": src.disable_true_keys,
+            "disableAchievements": src.disable_achievements
+        }))?;
+        if let Some(new_id) = res.get("profile").and_then(|p| p.get("id")).and_then(|v| v.as_str()) {
+            let src_ach = self.store.get_profile_achievements_dir(profile_id);
+            if src_ach.is_dir() {
+                let dst_ach = self.store.get_profile_achievements_dir(new_id);
+                let _ = copy_missing_recursive(&src_ach, &dst_ach);
+            }
+        }
+        Ok(res)
     }
 
     pub fn delete_profile(&self, profile_id: &str) -> Result<Value, AppError> {
@@ -1714,6 +2087,7 @@ impl SaveSwitcher {
             }
         }
 
+        let profile_ach = self.store.get_profile_achievements_dir(profile_id);
         for dir_str in save_dirs_to_check {
             let game_path = Path::new(&dir_str);
             let info = inspect_path(game_path)?;
@@ -1721,6 +2095,29 @@ impl SaveSwitcher {
                 if let Some(ref target) = info.target {
                     if normalize_win_path(target) == normalize_win_path(&profile_save.to_string_lossy()) {
                         remove_junction_only(game_path)?;
+                    }
+                }
+            }
+            if let Some(ach_path) = resolve_game_achievements_dir(&dir_str) {
+                if let Ok(ach_info) = inspect_path(&ach_path) {
+                    if ach_info.kind == "junction" {
+                        if let Some(ref target) = ach_info.target {
+                            if normalize_win_path(target) == normalize_win_path(&profile_ach.to_string_lossy()) {
+                                let _ = remove_junction_only(&ach_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(merit_ach_path) = resolve_meritline_achievements_dir() {
+            if let Ok(ach_info) = inspect_path(&merit_ach_path) {
+                if ach_info.kind == "junction" {
+                    if let Some(ref target) = ach_info.target {
+                        if normalize_win_path(target) == normalize_win_path(&profile_ach.to_string_lossy()) {
+                            let _ = remove_junction_only(&merit_ach_path);
+                        }
                     }
                 }
             }
@@ -1924,6 +2321,7 @@ impl SaveSwitcher {
                     updated_at: now,
                     last_used_at: None,
                     disable_true_keys: None,
+                    disable_achievements: None,
                 };
                 self.store.save_profile_meta(&profile)?;
                 self.logger.info("BACKUP_RESTORED_NEW_PROFILE", &format!("Backup restaurado como \"{}\".", name), None);
@@ -2567,6 +2965,444 @@ impl SaveSwitcher {
         Ok(path_str)
     }
 
+    fn apply_achievements_preference(
+        &self,
+        cfg: &AppConfig,
+        disable_achievements: bool,
+        ignore_running: bool,
+        fail_if_running: bool,
+    ) -> Result<Option<String>, AppError> {
+        let Some(mods_dir) = resolve_achievements_mods_dir(&cfg.launcher_dir) else {
+            return Ok(None);
+        };
+        let active_dll = mods_dir.join(ACHIEVEMENTS_DLL_NAME);
+        let disabled_dll = mods_dir.join(ACHIEVEMENTS_DISABLED_DLL_NAME);
+        let active_exists = active_dll.is_file();
+        let disabled_exists = disabled_dll.is_file();
+
+        let provider = if active_exists {
+            detect_achievements_provider(Some(&active_dll))
+        } else if disabled_exists {
+            detect_achievements_provider(Some(&disabled_dll))
+        } else {
+            "unknown"
+        };
+        let is_meritline = provider == "meritline";
+        let mod_label = if is_meritline {
+            "Meritline Achievements"
+        } else {
+            "Achievements"
+        };
+        let shortcut_label = if is_meritline {
+            "PS / Guide / Ctrl+Shift+F8"
+        } else {
+            "F11 no jogo"
+        };
+
+        match (active_exists, disabled_exists, disable_achievements) {
+            (true, _, true) => {
+                if !ignore_running {
+                    let running = detect_running_game_processes(&self.resolve_launcher_exe(cfg));
+                    if !running.is_empty() {
+                        if fail_if_running {
+                            return Err(AppError::new(
+                                "ERR_GAME_RUNNING",
+                                "Feche o jogo para alternar o mod de Achievements",
+                                format!(
+                                    "Processo(s) em execução: {}. Não é possível desativar Achievements.dll com o jogo aberto.",
+                                    running.join(", ")
+                                ),
+                            )
+                            .with_status(409)
+                            .with_suggestion("Feche o GTA VI / larp primeiro e tente novamente."));
+                        }
+                        return Ok(None);
+                    }
+                }
+                if disabled_exists {
+                    let _ = fs::remove_file(&disabled_dll);
+                }
+                fs::rename(&active_dll, &disabled_dll).map_err(|e| {
+                    AppError::from_io(e, "pausar Achievements.dll", Some(&active_dll.to_string_lossy()))
+                })?;
+                self.logger.info(
+                    "ACHIEVEMENTS_DISABLED",
+                    &format!("Mod {} desativado temporariamente (Achievements.dll.disabled).", mod_label),
+                    Some(json!({ "modsDir": mods_dir.to_string_lossy(), "provider": provider })),
+                );
+                Ok(Some(format!("🚫 {} desativado para esta sessão", mod_label)))
+            }
+            (false, true, false) => {
+                if !ignore_running {
+                    let running = detect_running_game_processes(&self.resolve_launcher_exe(cfg));
+                    if !running.is_empty() {
+                        if fail_if_running {
+                            return Err(AppError::new(
+                                "ERR_GAME_RUNNING",
+                                "Feche o jogo para alternar o mod de Achievements",
+                                format!(
+                                    "Processo(s) em execução: {}. Não é possível reativar Achievements.dll com o jogo aberto.",
+                                    running.join(", ")
+                                ),
+                            )
+                            .with_status(409)
+                            .with_suggestion("Feche o GTA VI / larp primeiro e tente novamente."));
+                        }
+                        return Ok(None);
+                    }
+                }
+                fs::rename(&disabled_dll, &active_dll).map_err(|e| {
+                    AppError::from_io(e, "reativar Achievements.dll", Some(&disabled_dll.to_string_lossy()))
+                })?;
+                self.logger.info(
+                    "ACHIEVEMENTS_ENABLED",
+                    &format!("Mod {} reativado (Achievements.dll).", mod_label),
+                    Some(json!({ "modsDir": mods_dir.to_string_lossy(), "provider": provider })),
+                );
+                Ok(Some(format!("🏆 {} ativado ({})", mod_label, shortcut_label)))
+            }
+            (false, true, true) => Ok(Some(format!("🚫 {} mantido desativado", mod_label))),
+            (true, _, false) => Ok(Some(format!("🏆 {} ativo ({})", mod_label, shortcut_label))),
+            _ => Ok(None),
+        }
+    }
+
+    fn sync_profile_achievements_dir(
+        &self,
+        cfg: &AppConfig,
+        target_profile: &ProfileMeta,
+        previous_profile_id: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let game_ach_dir = resolve_game_achievements_dir(&cfg.game_save_dir);
+        let merit_ach_dir = resolve_meritline_achievements_dir();
+        let ach_status = inspect_achievements_status(&cfg.launcher_dir, &cfg.game_save_dir, None, false);
+        let is_meritline = ach_status.get("provider").and_then(|v| v.as_str()) == Some("meritline");
+        let merit_env_override = std::env::var("GTAVI_SWITCHER_MERITLINE_ACH_DIR")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let should_sync_meritline = merit_ach_dir.as_ref().is_some_and(|d| {
+            merit_env_override || is_meritline || inspect_path(d).map(|i| i.exists).unwrap_or(false)
+        });
+
+        let mut target_dirs: Vec<PathBuf> = Vec::new();
+        if should_sync_meritline {
+            if let Some(mdir) = merit_ach_dir {
+                target_dirs.push(mdir);
+            }
+        }
+        if let Some(gdir) = game_ach_dir {
+            let norm_g = normalize_win_path(&gdir.to_string_lossy());
+            if !target_dirs
+                .iter()
+                .any(|d| normalize_win_path(&d.to_string_lossy()) == norm_g)
+            {
+                target_dirs.push(gdir);
+            }
+        }
+        if target_dirs.is_empty() {
+            return Ok(None);
+        }
+
+        let profile_ach_dir = self.store.get_profile_achievements_dir(&target_profile.id);
+        fs::create_dir_all(&profile_ach_dir).map_err(|e| {
+            AppError::from_io(
+                e,
+                "garantir pasta de achievements do perfil",
+                Some(&profile_ach_dir.to_string_lossy()),
+            )
+        })?;
+
+        if !profile_ach_dir.join(ACHIEVEMENTS_CONFIG_FILE).is_file() {
+            if let Some(prev_id) = previous_profile_id {
+                let prev_cfg = self
+                    .store
+                    .get_profile_achievements_dir(prev_id)
+                    .join(ACHIEVEMENTS_CONFIG_FILE);
+                if prev_cfg.is_file() {
+                    let _ = fs::copy(&prev_cfg, profile_ach_dir.join(ACHIEVEMENTS_CONFIG_FILE));
+                }
+            }
+        }
+
+        if cfg.switch_mode == "junction" {
+            let mut linked_any = false;
+            let norm_profile_ach = normalize_win_path(&profile_ach_dir.to_string_lossy());
+            for target_dir in &target_dirs {
+                let info = inspect_path(target_dir)?;
+                let already_linked = info.kind == "junction"
+                    && info
+                        .target
+                        .as_deref()
+                        .map(|t| normalize_win_path(t) == norm_profile_ach)
+                        .unwrap_or(false);
+                if already_linked {
+                    continue;
+                }
+                if info.kind == "junction" {
+                    remove_junction_only(target_dir)?;
+                } else if info.kind == "directory" {
+                    copy_missing_recursive(target_dir, &profile_ach_dir)?;
+                    remove_real_directory(target_dir)?;
+                }
+                if let Some(parent) = target_dir.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                create_junction(&profile_ach_dir, target_dir)?;
+                self.logger.info(
+                    "ACHIEVEMENTS_LINKED",
+                    &format!("Pasta de achievements linkada (Junction) para \"{}\".", target_profile.name),
+                    Some(json!({
+                        "targetAchievementsDir": target_dir.to_string_lossy(),
+                        "profileAchievementsDir": profile_ach_dir.to_string_lossy()
+                    })),
+                );
+                linked_any = true;
+            }
+            if !linked_any {
+                return Ok(None);
+            }
+            Ok(Some(format!(
+                "🏆 Achievements isolados para \"{}\" (Junction)",
+                target_profile.name
+            )))
+        } else {
+            let mut synced_prev = false;
+            for target_dir in &target_dirs {
+                let info = inspect_path(target_dir)?;
+                if info.kind == "directory" {
+                    if let Some(prev_id) = previous_profile_id {
+                        if prev_id != target_profile.id {
+                            let prev_dir = self.store.get_profile_achievements_dir(prev_id);
+                            if !synced_prev {
+                                let _ = self.replace_directory_with_rollback(
+                                    target_dir,
+                                    &prev_dir,
+                                    "sincronizar achievements do perfil anterior",
+                                    None,
+                                );
+                                synced_prev = true;
+                            } else {
+                                let _ = copy_missing_recursive(target_dir, &prev_dir);
+                            }
+                        }
+                    } else {
+                        let _ = copy_missing_recursive(target_dir, &profile_ach_dir);
+                    }
+                } else if info.kind == "junction" {
+                    remove_junction_only(target_dir)?;
+                }
+            }
+            for target_dir in &target_dirs {
+                if let Some(parent) = target_dir.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                self.replace_directory_with_rollback(
+                    &profile_ach_dir,
+                    target_dir,
+                    &format!("copiar achievements de \"{}\"", target_profile.name),
+                    None,
+                )?;
+            }
+            Ok(Some(format!(
+                "🏆 Achievements sincronizados para \"{}\"",
+                target_profile.name
+            )))
+        }
+    }
+
+    pub fn open_achievements_config(&self) -> Result<String, AppError> {
+        let mut cfg = self.store.get_config();
+        if !cfg.launchers.is_empty() {
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        let status = inspect_achievements_status(&cfg.launcher_dir, &cfg.game_save_dir, None, false);
+        let is_meritline = status.get("provider").and_then(|v| v.as_str()) == Some("meritline");
+        let target_dir = cfg
+            .selected_profile_id
+            .as_deref()
+            .map(|id| self.store.get_profile_achievements_dir(id))
+            .or_else(|| {
+                if is_meritline {
+                    resolve_meritline_achievements_dir()
+                } else {
+                    resolve_game_achievements_dir(&cfg.game_save_dir)
+                }
+            })
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_ACHIEVEMENTS_DIR_NOT_FOUND",
+                    "Pasta de Achievements não encontrada",
+                    "Configure primeiro a pasta de saves do jogo ou selecione um perfil.",
+                )
+                .with_status(404)
+            })?;
+        fs::create_dir_all(&target_dir).map_err(|e| {
+            AppError::from_io(e, "garantir pasta de achievements", Some(&target_dir.to_string_lossy()))
+        })?;
+        if is_meritline {
+            let themes_dir = target_dir.join("themes");
+            fs::create_dir_all(&themes_dir).map_err(|e| {
+                AppError::from_io(e, "garantir pasta themes do Meritline", Some(&themes_dir.to_string_lossy()))
+            })?;
+            let path_str = themes_dir.to_string_lossy().to_string();
+            open_in_explorer(&path_str)?;
+            self.logger.info(
+                "ACHIEVEMENTS_THEMES_OPENED",
+                "Pasta de temas do Meritline aberta no Explorer.",
+                Some(json!({ "path": path_str })),
+            );
+            return Ok(path_str);
+        }
+        let cfg_path = target_dir.join(ACHIEVEMENTS_CONFIG_FILE);
+        if !cfg_path.is_file() {
+            let default_cfg = "theme = own\nlanguage = pt-BR\nplace = auto\ntoast_seconds = 5.5\nscale = 1.0\nsound = on\nvolume = 80\nhidden = hide\nkey = F11\npad = LB+RB+Down\n";
+            fs::write(&cfg_path, default_cfg).map_err(|e| {
+                AppError::from_io(e, "criar config.ini padrão de Achievements", Some(&cfg_path.to_string_lossy()))
+            })?;
+        }
+        let path_str = cfg_path.to_string_lossy().to_string();
+        open_file_default(&path_str)?;
+        self.logger.info(
+            "ACHIEVEMENTS_CONFIG_OPENED",
+            "Arquivo config.ini do mod Achievements aberto no editor padrão.",
+            Some(json!({ "path": path_str })),
+        );
+        Ok(path_str)
+    }
+
+    pub fn open_achievements_log(&self) -> Result<String, AppError> {
+        let mut cfg = self.store.get_config();
+        if !cfg.launchers.is_empty() {
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        let mut candidates = Vec::new();
+        if let Some(ref pid) = cfg.selected_profile_id {
+            candidates.push(self.store.get_profile_achievements_dir(pid).join(ACHIEVEMENTS_LOG_FILE));
+        }
+        if let Some(mdir) = resolve_meritline_achievements_dir() {
+            candidates.push(mdir.join(ACHIEVEMENTS_LOG_FILE));
+        }
+        if let Some(gdir) = resolve_game_achievements_dir(&cfg.game_save_dir) {
+            candidates.push(gdir.join(ACHIEVEMENTS_LOG_FILE));
+        }
+        let log_path = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+            AppError::new(
+                "ERR_ACHIEVEMENTS_LOG_NOT_FOUND",
+                "Arquivo achievements.log ainda não existe",
+                "Abra o jogo uma vez com o mod Achievements ativo para gerar o arquivo achievements.log.",
+            )
+            .with_status(404)
+        })?;
+        let path_str = log_path.to_string_lossy().to_string();
+        open_file_default(&path_str)?;
+        self.logger.info(
+            "ACHIEVEMENTS_LOG_OPENED",
+            "Arquivo achievements.log aberto no editor padrão.",
+            Some(json!({ "path": path_str })),
+        );
+        Ok(path_str)
+    }
+
+    pub fn get_profile_achievements(&self, profile_id: &str) -> Result<Value, AppError> {
+        let mut cfg = self.store.get_config();
+        if !cfg.launchers.is_empty() {
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        let profile = self.store.require_profile(profile_id)?;
+        let raw_profiles = self.store.list_profiles_raw()?;
+        let game_status = self.inspect_game_save_status(&cfg, &raw_profiles)?;
+        let linked_id = game_status.get("linkedProfileId").and_then(|v| v.as_str());
+        let status_type = game_status
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unconfigured");
+        let is_active = linked_id == Some(profile.id.as_str())
+            || (status_type != "junction" && cfg.active_profile_id.as_deref() == Some(profile.id.as_str()));
+
+        let profile_ach_dir = self.store.get_profile_achievements_dir(&profile.id);
+        let mut progress_dir = profile_ach_dir.clone();
+        if !profile_ach_dir.join(ACHIEVEMENTS_PROGRESS_FILE).is_file() && is_active {
+            if let Some(mdir) = resolve_meritline_achievements_dir()
+                .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
+            {
+                progress_dir = mdir;
+            } else if let Some(gdir) = resolve_game_achievements_dir(&cfg.game_save_dir)
+                .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
+            {
+                progress_dir = gdir;
+            }
+        }
+
+        let mut pinned_dir = profile_ach_dir.clone();
+        if !profile_ach_dir.join(ACHIEVEMENTS_PINNED_FILE).is_file() && is_active {
+            if let Some(mdir) = resolve_meritline_achievements_dir()
+                .filter(|d| d.join(ACHIEVEMENTS_PINNED_FILE).is_file())
+            {
+                pinned_dir = mdir;
+            }
+        }
+
+        let entries = parse_achievements_progress_entries(&progress_dir);
+        let pinned_ids = read_pinned_achievements(&pinned_dir);
+        let unlocked_count = entries
+            .iter()
+            .filter(|(_, pct, at)| *pct >= 100 || *at > 0)
+            .count();
+
+        let entries_json: Vec<Value> = entries
+            .into_iter()
+            .map(|(id, pct, unlocked_at)| {
+                json!({
+                    "id": id,
+                    "pct": pct,
+                    "unlockedAt": unlocked_at
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "profileId": profile.id,
+            "profileName": profile.name,
+            "achievementsDir": progress_dir.to_string_lossy(),
+            "total": ACHIEVEMENTS_TOTAL.max(unlocked_count),
+            "unlocked": unlocked_count,
+            "entries": entries_json,
+            "pinnedIds": pinned_ids
+        }))
+    }
+
+    pub fn toggle_profile_achievement_pin(
+        &self,
+        profile_id: &str,
+        achievement_id: u32,
+    ) -> Result<Value, AppError> {
+        let profile = self.store.require_profile(profile_id)?;
+        if achievement_id < 1 || (achievement_id as usize) > ACHIEVEMENTS_TOTAL + 1 {
+            return Err(AppError::new(
+                "ERR_INVALID_ACHIEVEMENT_ID",
+                "Achievement inválido",
+                format!("ID de achievement inválido: {}.", achievement_id),
+            ));
+        }
+        let profile_ach_dir = self.store.get_profile_achievements_dir(&profile.id);
+        let mut current: std::collections::BTreeSet<u32> =
+            read_pinned_achievements(&profile_ach_dir).into_iter().collect();
+        let pinned = if current.remove(&achievement_id) {
+            false
+        } else {
+            current.insert(achievement_id);
+            true
+        };
+        let list: Vec<u32> = current.into_iter().collect();
+        let pinned_ids = write_pinned_achievements(&profile_ach_dir, &list)?;
+        Ok(json!({
+            "profileId": profile.id,
+            "id": achievement_id,
+            "pinned": pinned,
+            "pinnedIds": pinned_ids
+        }))
+    }
+
     fn ensure_dlcs_enabled_for_launcher(&self, launcher_dir: &str) -> Option<String> {
         let trimmed = launcher_dir.trim();
         if trimmed.is_empty() {
@@ -2686,6 +3522,21 @@ impl SaveSwitcher {
         if let Some(tk_step) = self.apply_truekeys_preference(&cfg, effective_disable_true_keys, ignore_running, true)? {
             if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
                 steps.push(json!(tk_step));
+            }
+        }
+
+        let profile_disable_achievements = self
+            .store
+            .get_profile_raw(profile_id)
+            .and_then(|p| p.disable_achievements);
+        let effective_disable_achievements = input
+            .get("disableAchievements")
+            .and_then(|v| v.as_bool())
+            .or(profile_disable_achievements)
+            .unwrap_or(cfg.disable_achievements);
+        if let Some(ach_step) = self.apply_achievements_preference(&cfg, effective_disable_achievements, ignore_running, true)? {
+            if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                steps.push(json!(ach_step));
             }
         }
 
@@ -2849,6 +3700,7 @@ impl SaveSwitcher {
                         updated_at: now,
                         last_used_at: None,
                         disable_true_keys: None,
+                        disable_achievements: None,
                     })?;
                     steps.push(format!("Save atual preservado como novo perfil \"{}\".", safe_name));
                 }
@@ -2903,6 +3755,8 @@ impl SaveSwitcher {
         let now_iso = Utc::now().to_rfc3339();
         let mut session_fp: Option<DirectoryFingerprint> = None;
 
+        let previous_profile_id = cfg.active_profile_id.clone();
+
         if cfg.switch_mode == "junction" {
             let post_info = inspect_path(game_path)?;
             let already_linked = post_info.kind == "junction"
@@ -2945,6 +3799,14 @@ impl SaveSwitcher {
                 target_profile.name, fp.file_count
             ));
             session_fp = Some(fp);
+        }
+
+        if let Some(ach_step) = self.sync_profile_achievements_dir(
+            &cfg,
+            &target_profile,
+            previous_profile_id.as_deref(),
+        )? {
+            steps.push(ach_step);
         }
 
         target_profile.last_used_at = Some(now_iso.clone());

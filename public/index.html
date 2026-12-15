@@ -28,6 +28,11 @@
           <span>Perfis &amp; Jogar</span>
           <span class="nav-pill" id="navProfileCount">0</span>
         </button>
+        <button class="nav-item" data-tab="achievements">
+          <span class="nav-icon">🏆</span>
+          <span>Achievements</span>
+          <span class="nav-pill" id="navAchievementsCount">0/54</span>
+        </button>
         <button class="nav-item" data-tab="launchers">
           <span class="nav-icon">🚀</span>
           <span>Launchers / Builds</span>
@@ -186,6 +191,22 @@
                   📝 .ini
                 </button>
               </div>
+              <div class="hero-truekeys-row hidden" id="heroAchievementsRow">
+                <label class="hero-truekeys-toggle" id="heroAchievementsToggle" title="Liga ou desliga o mod de Achievements para este perfil">
+                  <input type="checkbox" id="heroEnableAchievements" checked />
+                  <span class="tk-switch" aria-hidden="true"></span>
+                  <span class="tk-text">
+                    <strong id="heroAchievementsLabel">🏆 Achievements: ATIVO</strong>
+                    <small id="heroAchievementsHint">Progresso isolado por perfil</small>
+                  </span>
+                </label>
+                <button type="button" class="btn btn-secondary btn-sm hero-ini-btn" id="btnHeroOpenAchievementsConfig" title="Abrir configurações / temas de Achievements">
+                  📝 .ini
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm hero-ini-btn hidden" id="btnHeroOpenAchievementsLog" title="Abrir achievements.log">
+                  📄 log
+                </button>
+              </div>
               <button class="btn btn-play" id="btnPlaySelected">
                 <span class="play-triangle">▶</span>
                 <span>JOGAR</span>
@@ -208,6 +229,68 @@
           <span class="muted" id="profilesHint">Clique em um perfil para selecioná-lo</span>
         </div>
         <div class="profiles-grid" id="profilesGrid"></div>
+      </section>
+
+      <!-- TAB: ACHIEVEMENTS -->
+      <section class="tab-panel" id="tab-achievements">
+        <header class="page-header">
+          <div>
+            <h2>🏆 Achievements</h2>
+            <p class="subtitle">Acompanhe as 54 conquistas do GTA VI de qualquer perfil sem precisar abrir o jogo. Pins sincronizam com o Meritline.</p>
+          </div>
+          <div class="header-actions">
+            <select id="achProfileSelect" class="ach-select" title="Escolha o perfil para visualizar as conquistas"></select>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnAchToggleLang" title="Alternar idioma das conquistas (PT-BR / EN)">🌐 PT-BR</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshAchievements" title="Recarregar progress.txt do disco">↻ Atualizar</button>
+          </div>
+        </header>
+
+        <div class="ach-summary-card" id="achSummaryCard">
+          <div class="ach-summary-top">
+            <div class="ach-summary-stats">
+              <div class="ach-stat-box">
+                <span class="ach-stat-label">Desbloqueados</span>
+                <strong class="ach-stat-value" id="achStatUnlocked">0 / 54</strong>
+              </div>
+              <div class="ach-stat-box">
+                <span class="ach-stat-label">Gamerscore</span>
+                <strong class="ach-stat-value ach-stat-gold" id="achStatScore">0 / 1000 G</strong>
+              </div>
+              <div class="ach-stat-box">
+                <span class="ach-stat-label">Conclusão</span>
+                <strong class="ach-stat-value ach-stat-cyan" id="achStatPercent">0%</strong>
+              </div>
+              <div class="ach-stat-box">
+                <span class="ach-stat-label">Troféus</span>
+                <strong class="ach-stat-value ach-stat-trophies" id="achStatTrophies">🥇 0 • 🥈 0 • 🥉 0</strong>
+              </div>
+            </div>
+            <div class="ach-platinum-pill hidden" id="achPlatinumBadge">💎 PLATINA DESBLOQUEADA!</div>
+          </div>
+          <div class="ach-progress-track">
+            <div class="ach-progress-fill" id="achProgressFill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="ach-toolbar">
+          <div class="ach-filter-group" id="achFilterGroup">
+            <button type="button" class="ach-filter-btn active" data-ach-filter="all">Todos</button>
+            <button type="button" class="ach-filter-btn" data-ach-filter="unlocked">Desbloqueados</button>
+            <button type="button" class="ach-filter-btn" data-ach-filter="locked">Bloqueados</button>
+            <button type="button" class="ach-filter-btn" data-ach-filter="pinned">📌 Fixados</button>
+          </div>
+          <div class="ach-search-sort">
+            <input type="text" id="achSearchInput" class="ach-search-input" placeholder="🔍 Buscar conquista por nome ou descrição..." />
+            <select id="achSortSelect" class="ach-select" title="Ordenação">
+              <option value="game">Ordem do jogo</option>
+              <option value="unlocked">Desbloqueados primeiro</option>
+              <option value="score">Maior pontuação (G)</option>
+              <option value="name">Nome (A–Z)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="ach-list" id="achList"></div>
       </section>
 
       <!-- TAB: LAUNCHERS / BUILDS -->
@@ -333,6 +416,20 @@
               <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSettingsOpenTrueKeysIni" title="Abrir truekeys.ini no editor padrão">
                 📝 Abrir truekeys.ini
               </button>
+            </div>
+            <div class="settings-truekeys-row mt-12">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfgDisableAchievements" />
+                <span>🏆 Iniciar sem Achievements (pausa Achievements.dll ao dar Play)</span>
+              </label>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSettingsOpenAchievementsConfig" title="Abrir config.ini de Achievements">
+                  📝 config.ini
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSettingsOpenAchievementsLog" title="Abrir achievements.log">
+                  📄 log
+                </button>
+              </div>
             </div>
           </div>
 
@@ -498,6 +595,10 @@
           <input type="checkbox" id="lmDisableTrueKeys" />
           <span>🎮 Iniciar sem TrueKeys (modo Controle nesta build)</span>
         </label>
+        <label class="checkbox-row mt-8">
+          <input type="checkbox" id="lmDisableAchievements" />
+          <span>🚫 Iniciar sem Achievements nesta build</span>
+        </label>
 
         <label class="field-label mt-16">Pasta do Save desta Build</label>
         <div class="input-row">
@@ -538,6 +639,10 @@
         <label class="checkbox-row mt-12">
           <input type="checkbox" id="pmDisableTrueKeys" />
           <span>🎮 Iniciar sem TrueKeys neste perfil (modo Controle)</span>
+        </label>
+        <label class="checkbox-row mt-8">
+          <input type="checkbox" id="pmDisableAchievements" />
+          <span>🚫 Iniciar sem Achievements neste perfil</span>
         </label>
 
         <!-- Seção de origem (apenas ao criar) -->

@@ -13,6 +13,7 @@ const DEFAULT_CONFIG = {
   launcherExe: '',
   launcherArgs: '',
   disableTrueKeys: false,
+  disableAchievements: false,
   switchMode: 'junction', // 'junction' | 'copy'
   autoBackupBeforePlay: true,
   maxAutoBackups: 25,
@@ -87,6 +88,10 @@ class AppStore {
 
   getProfileSaveDir(profileId) {
     return path.join(this.getProfileRoot(profileId), 'save');
+  }
+
+  getProfileAchievementsDir(profileId) {
+    return path.join(this.getProfileRoot(profileId), 'achievements');
   }
 
   listProfilesRaw() {

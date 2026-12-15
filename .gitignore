@@ -1,5 +1,6 @@
 # Rust / Cargo build outputs
 native/target/
+mod-loader/target/
 **/*.rs.bk
 *.pdb
 

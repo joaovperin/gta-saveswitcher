@@ -226,6 +226,16 @@ function createServer(switcher, options = {}) {
         return sendJson(res, 200, { ok: true, path: iniPath });
       }
 
+      if (method === 'POST' && pathname === '/api/open-achievements-config') {
+        const cfgPath = switcher.openAchievementsConfig();
+        return sendJson(res, 200, { ok: true, path: cfgPath });
+      }
+
+      if (method === 'POST' && pathname === '/api/open-achievements-log') {
+        const logPath = switcher.openAchievementsLog();
+        return sendJson(res, 200, { ok: true, path: logPath });
+      }
+
       if (method === 'POST' && pathname === '/api/dlc') {
         const body = await readJsonBody(req);
         const dlcStatus = switcher.setDlcEnabled(Boolean(body.enabled));
@@ -263,6 +273,21 @@ function createServer(switcher, options = {}) {
           const result = await switcher.deleteProfile(profileId);
           return sendJson(res, 200, { ok: true, ...result, state: switcher.getState() });
         }
+      }
+
+      const profileAchMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/achievements$/);
+      if (profileAchMatch && method === 'GET') {
+        const profileId = decodeURIComponent(profileAchMatch[1]);
+        const data = switcher.getProfileAchievements(profileId);
+        return sendJson(res, 200, { ok: true, ...data });
+      }
+
+      const profileAchPinMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/achievements\/pin$/);
+      if (profileAchPinMatch && method === 'POST') {
+        const profileId = decodeURIComponent(profileAchPinMatch[1]);
+        const body = await readJsonBody(req);
+        const result = switcher.toggleProfileAchievementPin(profileId, body.id);
+        return sendJson(res, 200, { ok: true, ...result });
       }
 
       const profileActionMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/(duplicate|switch|play)$/);

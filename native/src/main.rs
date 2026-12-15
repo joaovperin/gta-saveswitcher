@@ -212,6 +212,16 @@ fn handle_api(
             Ok((200, json!({ "ok": true, "path": path })))
         }
 
+        ("POST", "/api/open-achievements-config") => {
+            let path = switcher.open_achievements_config()?;
+            Ok((200, json!({ "ok": true, "path": path })))
+        }
+
+        ("POST", "/api/open-achievements-log") => {
+            let path = switcher.open_achievements_log()?;
+            Ok((200, json!({ "ok": true, "path": path })))
+        }
+
         ("POST", "/api/dlc") => {
             let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
             let dlc_status = switcher.set_dlc_enabled(enabled)?;
@@ -288,6 +298,35 @@ fn handle_api(
                     }
                     return Ok((200, res));
                 }
+            }
+
+            if segs.len() == 4 && segs[0] == "api" && segs[1] == "profiles" && segs[3] == "achievements" && method == "GET" {
+                let id = url_decode(segs[2]);
+                let mut res = switcher.get_profile_achievements(&id)?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                }
+                return Ok((200, res));
+            }
+
+            if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "profiles"
+                && segs[3] == "achievements"
+                && segs[4] == "pin"
+                && method == "POST"
+            {
+                let id = url_decode(segs[2]);
+                let ach_id = body
+                    .get("id")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32)
+                    .unwrap_or(0);
+                let mut res = switcher.toggle_profile_achievement_pin(&id, ach_id)?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                }
+                return Ok((200, res));
             }
 
             if segs.len() == 4 && segs[0] == "api" && segs[1] == "profiles" && method == "POST" {
