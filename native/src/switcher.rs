@@ -433,6 +433,36 @@ fn inspect_achievements_status(
     })
 }
 
+fn copy_achievements_for_share(src: &Path, dst: &Path) -> Result<usize, AppError> {
+    if !src.is_dir() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst).map_err(|e| {
+        AppError::from_io(e, "criar pasta de achievements no pacote", Some(&dst.to_string_lossy()))
+    })?;
+    let mut copied = 0usize;
+    let entries = fs::read_dir(src).map_err(|e| {
+        AppError::from_io(e, "ler pasta de achievements", Some(&src.to_string_lossy()))
+    })?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name == ACHIEVEMENTS_LOG_FILE || name.ends_with(".tmp") {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copied += copy_achievements_for_share(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to).map_err(|e| {
+                AppError::from_io(e, "copiar arquivo de achievements", Some(&from.to_string_lossy()))
+            })?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 fn copy_missing_recursive(src: &Path, dst: &Path) -> Result<(), AppError> {
     if !src.is_dir() {
         return Ok(());
@@ -2050,6 +2080,449 @@ impl SaveSwitcher {
             }
         }
         Ok(res)
+    }
+
+    pub fn export_profile_zip(&self, profile_id: &str, dest_zip_path: &str) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dest_trimmed = dest_zip_path.trim();
+        if dest_trimmed.is_empty() {
+            return Err(AppError::new(
+                "ERR_INVALID_DEST_PATH",
+                "Caminho de destino inválido",
+                "Informe onde salvar o arquivo .zip do perfil.",
+            ));
+        }
+
+        let profile = self.store.require_profile(profile_id)?;
+        let profile_save = self.store.get_profile_save_dir(&profile.id);
+        let profile_ach = self.store.get_profile_achievements_dir(&profile.id);
+        let mut cfg = self.store.get_config();
+        if !cfg.launchers.is_empty() {
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+
+        let staging_dir = self.store.data_dir.join(format!(
+            ".tmp-export-{}-{}",
+            slugify(&profile.name),
+            random_hex(6)
+        ));
+
+        let result: Result<Value, AppError> = (|| {
+            let staging_save = staging_dir.join("save");
+            fs::create_dir_all(&staging_save).map_err(|e| {
+                AppError::from_io(e, "criar pasta temporária de exportação", Some(&staging_save.to_string_lossy()))
+            })?;
+
+            let mut save_files = 0usize;
+            let mut save_bytes = 0u64;
+            if profile_save.is_dir() {
+                let scan = copy_directory_verified(
+                    &profile_save,
+                    &staging_save,
+                    true,
+                    &format!("preparar save de \"{}\" para exportação", profile.name),
+                )?;
+                save_files = scan.file_count;
+                save_bytes = scan.total_bytes;
+            }
+
+            let raw_profiles = self.store.list_profiles_raw()?;
+            let game_status = self.inspect_game_save_status(&cfg, &raw_profiles)?;
+            let linked_id = game_status.get("linkedProfileId").and_then(|v| v.as_str());
+            let status_type = game_status.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let is_active = linked_id == Some(profile.id.as_str())
+                || (status_type != "junction" && cfg.active_profile_id.as_deref() == Some(profile.id.as_str()));
+
+            let mut ach_src: Option<PathBuf> = if profile_ach.is_dir() {
+                Some(profile_ach.clone())
+            } else {
+                None
+            };
+            if is_active
+                && !ach_src
+                    .as_ref()
+                    .is_some_and(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
+            {
+                if let Some(mdir) = resolve_meritline_achievements_dir()
+                    .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
+                {
+                    ach_src = Some(mdir);
+                } else if let Some(gdir) = resolve_game_achievements_dir(&cfg.game_save_dir)
+                    .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
+                {
+                    ach_src = Some(gdir);
+                }
+            }
+
+            let mut ach_files_copied = 0usize;
+            let mut ach_unlocked = 0usize;
+            let mut ach_total = ACHIEVEMENTS_TOTAL;
+            if let Some(ref src_ach) = ach_src {
+                let staging_ach = staging_dir.join("achievements");
+                ach_files_copied = copy_achievements_for_share(src_ach, &staging_ach)?;
+                if ach_files_copied == 0 {
+                    let _ = fs::remove_dir_all(&staging_ach);
+                } else {
+                    let (u, t) = count_achievements_progress(&staging_ach);
+                    ach_unlocked = u;
+                    ach_total = t;
+                }
+            }
+
+            let manifest = json!({
+                "format": "gtavi-saveswitcher-profile",
+                "version": 1,
+                "exportedAt": Utc::now().to_rfc3339(),
+                "appVersion": env!("CARGO_PKG_VERSION"),
+                "profile": {
+                    "name": profile.name,
+                    "description": profile.description,
+                    "color": profile.color,
+                    "disableTrueKeys": profile.disable_true_keys,
+                    "disableAchievements": profile.disable_achievements
+                },
+                "saveFileCount": save_files,
+                "saveTotalBytes": save_bytes,
+                "includesAchievements": ach_files_copied > 0,
+                "achievementsUnlocked": ach_unlocked,
+                "achievementsTotal": ach_total
+            });
+            write_json_atomic(&staging_dir.join("profile.json"), &manifest)?;
+
+            let final_zip = create_zip_from_dir(&staging_dir, Path::new(dest_trimmed))?;
+            let zip_size = fs::metadata(&final_zip).map(|m| m.len()).unwrap_or(0);
+            let final_zip_str = final_zip.to_string_lossy().to_string();
+
+            self.logger.info(
+                "PROFILE_EXPORTED",
+                &format!("Perfil \"{}\" exportado em .zip.", profile.name),
+                Some(json!({
+                    "profileId": profile.id,
+                    "zipPath": final_zip_str,
+                    "zipSizeBytes": zip_size,
+                    "saveFiles": save_files,
+                    "includesAchievements": ach_files_copied > 0
+                })),
+            );
+
+            Ok(json!({
+                "zipPath": final_zip_str,
+                "zipSizeBytes": zip_size,
+                "formattedZipSize": format_bytes(zip_size),
+                "profileId": profile.id,
+                "profileName": profile.name,
+                "saveFiles": save_files,
+                "includesAchievements": ach_files_copied > 0,
+                "achievementsUnlocked": ach_unlocked,
+                "achievementsTotal": ach_total
+            }))
+        })();
+
+        let _ = fs::remove_dir_all(&staging_dir);
+        result
+    }
+
+    pub fn import_profile_zip(&self, zip_path_raw: &str, input: &Value) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let trimmed = zip_path_raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new(
+                "ERR_ZIP_NOT_FOUND",
+                "Arquivo .zip não informado",
+                "Selecione um arquivo .zip válido para importar.",
+            ));
+        }
+        let zip_path = resolve_path(trimmed);
+        if !zip_path.is_file() {
+            return Err(AppError::new(
+                "ERR_ZIP_NOT_FOUND",
+                "Arquivo .zip não encontrado",
+                format!("O arquivo \"{}\" não existe.", zip_path.to_string_lossy()),
+            )
+            .with_status(404));
+        }
+
+        let staging_dir = self
+            .store
+            .data_dir
+            .join(format!(".tmp-import-{}", random_hex(8)));
+        let mut created_profile_root: Option<PathBuf> = None;
+
+        let result: Result<Value, AppError> = (|| {
+            extract_zip_safe(&zip_path, &staging_dir)?;
+
+            // Desembrulha pasta raiz única se existir profile.json dentro dela
+            let mut content_root = staging_dir.clone();
+            if !content_root.join("profile.json").is_file() {
+                let top_entries: Vec<PathBuf> = fs::read_dir(&content_root)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| !n.to_string_lossy().starts_with("__MACOSX"))
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                if top_entries.len() == 1 && top_entries[0].is_dir() && top_entries[0].join("profile.json").is_file() {
+                    content_root = top_entries[0].clone();
+                }
+            }
+
+            let manifest_path = content_root.join("profile.json");
+            let manifest: Option<Value> = if manifest_path.is_file() {
+                fs::read_to_string(&manifest_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            } else {
+                None
+            };
+            let is_package = manifest
+                .as_ref()
+                .and_then(|m| m.get("format").and_then(|v| v.as_str()))
+                == Some("gtavi-saveswitcher-profile")
+                && manifest.as_ref().and_then(|m| m.get("profile")).is_some();
+
+            let zip_stem = zip_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Perfil Importado".into());
+            let fallback_base = zip_stem
+                .strip_suffix("-gtavi-profile")
+                .unwrap_or(&zip_stem)
+                .trim()
+                .to_string();
+            let fallback_name = if fallback_base.is_empty() {
+                "Perfil Importado".to_string()
+            } else {
+                fallback_base
+            };
+
+            let raw_name = input
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    if is_package {
+                        manifest
+                            .as_ref()
+                            .and_then(|m| m.get("profile"))
+                            .and_then(|p| p.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(fallback_name);
+
+            let desired_name: String = raw_name.chars().take(60).collect();
+            let desired_name = if desired_name.trim().is_empty() {
+                "Perfil Importado".to_string()
+            } else {
+                desired_name.trim().to_string()
+            };
+
+            let existing = self.store.list_profiles_raw()?;
+            let mut final_name = desired_name.clone();
+            if existing
+                .iter()
+                .any(|p| p.name.to_lowercase() == final_name.to_lowercase())
+            {
+                let mut idx = 1usize;
+                loop {
+                    let suffix = if idx == 1 {
+                        " (Importado)".to_string()
+                    } else {
+                        format!(" (Importado {})", idx)
+                    };
+                    let max_base = 60usize.saturating_sub(suffix.chars().count()).max(1);
+                    let base_cut: String = desired_name.chars().take(max_base).collect();
+                    let cand = format!("{}{}", base_cut.trim(), suffix);
+                    if !existing
+                        .iter()
+                        .any(|p| p.name.to_lowercase() == cand.to_lowercase())
+                    {
+                        final_name = cand;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+
+            let (save_src, ach_src) = if is_package {
+                let s = content_root.join("save");
+                let a = content_root.join("achievements");
+                (
+                    if s.is_dir() { Some(s) } else { None },
+                    if a.is_dir() { Some(a) } else { None },
+                )
+            } else {
+                let top_entries: Vec<PathBuf> = fs::read_dir(&content_root)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| !n.to_string_lossy().starts_with("__MACOSX"))
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                let unwrapped = if top_entries.len() == 1
+                    && top_entries[0].is_dir()
+                    && top_entries[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy() != "0009000000000001")
+                        .unwrap_or(true)
+                {
+                    top_entries[0].clone()
+                } else {
+                    content_root.clone()
+                };
+                let (smart_save, _) = Self::resolve_smart_save_root(&unwrapped);
+                let loose_ach = unwrapped.join("achievements");
+                (
+                    Some(smart_save),
+                    if loose_ach.is_dir() { Some(loose_ach) } else { None },
+                )
+            };
+
+            let id = format!("{}-{}", slugify(&final_name), random_hex(6));
+            let profile_root = self.store.get_profile_root(&id);
+            let profile_save = self.store.get_profile_save_dir(&id);
+            created_profile_root = Some(profile_root.clone());
+
+            fs::create_dir_all(&profile_save).map_err(|e| {
+                AppError::from_io(e, "criar pasta do perfil importado", Some(&profile_save.to_string_lossy()))
+            })?;
+
+            let mut copied_files = 0usize;
+            let mut copied_bytes = 0u64;
+            if let Some(ref sdir) = save_src {
+                if sdir.is_dir() {
+                    let scan = copy_directory_verified(
+                        sdir,
+                        &profile_save,
+                        true,
+                        &format!("importar save do pacote \"{}\"", final_name),
+                    )?;
+                    copied_files = scan.file_count;
+                    copied_bytes = scan.total_bytes;
+                }
+            }
+
+            let mut imported_ach_files = 0usize;
+            let mut ach_unlocked = 0usize;
+            let mut ach_total = ACHIEVEMENTS_TOTAL;
+            if let Some(ref adir) = ach_src {
+                if adir.is_dir() {
+                    let dst_ach = self.store.get_profile_achievements_dir(&id);
+                    imported_ach_files = copy_achievements_for_share(adir, &dst_ach)?;
+                    if imported_ach_files > 0 {
+                        let (u, t) = count_achievements_progress(&dst_ach);
+                        ach_unlocked = u;
+                        ach_total = t;
+                    }
+                }
+            }
+
+            let now = Utc::now().to_rfc3339();
+            let pkg_profile = manifest.as_ref().and_then(|m| m.get("profile"));
+            let description = if is_package {
+                pkg_profile
+                    .and_then(|p| p.get("description"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            } else {
+                format!(
+                    "Importado de {}",
+                    zip_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "arquivo .zip".into())
+                )
+            };
+            let color = if is_package {
+                pkg_profile
+                    .and_then(|p| p.get("color"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(PROFILE_COLORS[existing.len() % PROFILE_COLORS.len()])
+                    .to_string()
+            } else {
+                PROFILE_COLORS[existing.len() % PROFILE_COLORS.len()].to_string()
+            };
+            let disable_true_keys = if is_package {
+                pkg_profile.and_then(|p| p.get("disableTrueKeys")).and_then(|v| v.as_bool())
+            } else {
+                None
+            };
+            let disable_achievements = if is_package {
+                pkg_profile
+                    .and_then(|p| p.get("disableAchievements"))
+                    .and_then(|v| v.as_bool())
+            } else {
+                None
+            };
+
+            let profile = ProfileMeta {
+                id: id.clone(),
+                name: final_name.clone(),
+                description,
+                color,
+                source_mode: "import_zip".into(),
+                original_source_dir: Some(zip_path.to_string_lossy().to_string()),
+                created_at: now.clone(),
+                updated_at: now,
+                last_used_at: None,
+                disable_true_keys,
+                disable_achievements,
+            };
+            self.store.save_profile_meta(&profile)?;
+            let mut cfg = self.store.get_config();
+            cfg.selected_profile_id = Some(id.clone());
+            self.store.save_config(&cfg)?;
+            created_profile_root = None;
+
+            self.logger.info(
+                "PROFILE_IMPORTED",
+                &format!("Perfil \"{}\" importado de .zip.", final_name),
+                Some(json!({
+                    "profileId": id,
+                    "zipPath": zip_path.to_string_lossy(),
+                    "fileCount": copied_files,
+                    "importedAchievements": imported_ach_files > 0,
+                    "achievementsUnlocked": ach_unlocked
+                })),
+            );
+
+            Ok(json!({
+                "profile": profile,
+                "copiedFiles": copied_files,
+                "copiedBytes": copied_bytes,
+                "formattedSize": format_bytes(copied_bytes),
+                "importedAchievements": imported_ach_files > 0,
+                "achievementsUnlocked": ach_unlocked,
+                "achievementsTotal": ach_total,
+                "fromPackage": is_package
+            }))
+        })();
+
+        if let Some(partial) = created_profile_root {
+            let _ = fs::remove_dir_all(&partial);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        result
     }
 
     pub fn delete_profile(&self, profile_id: &str) -> Result<Value, AppError> {

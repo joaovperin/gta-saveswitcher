@@ -10,9 +10,12 @@ const { AppError, translateSystemError } = require('./errors');
 const {
   pickFolderDialog,
   pickFileDialog,
+  pickZipFileDialog,
+  saveZipFileDialog,
   openInExplorer,
   findExecutablesInDir
 } = require('./windows-dialogs');
+const { slugify } = require('./fs-utils');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const PREFERRED_PORT = Number(process.env.PORT) || 38460;
@@ -259,6 +262,36 @@ function createServer(switcher, options = {}) {
         const body = await readJsonBody(req);
         const result = await switcher.createProfile(body);
         return sendJson(res, 201, { ok: true, ...result, state: switcher.getState() });
+      }
+
+      if (method === 'POST' && pathname === '/api/profiles/import-zip') {
+        const body = await readJsonBody(req);
+        let zipPath = typeof body.zipPath === 'string' ? body.zipPath.trim() : '';
+        if (!zipPath) {
+          zipPath = (await pickZipFileDialog('Importar Perfil (.zip)', '')) || '';
+          if (!zipPath) {
+            return sendJson(res, 200, { ok: true, cancelled: true });
+          }
+        }
+        const result = await switcher.importProfileZip(zipPath, body);
+        return sendJson(res, 201, { ok: true, cancelled: false, ...result, state: switcher.getState() });
+      }
+
+      const profileExportMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/export$/);
+      if (profileExportMatch && method === 'POST') {
+        const profileId = decodeURIComponent(profileExportMatch[1]);
+        const body = await readJsonBody(req);
+        const profile = switcher.store.requireProfile(profileId);
+        let destPath = typeof body.destPath === 'string' ? body.destPath.trim() : '';
+        if (!destPath) {
+          const defaultFile = `${slugify(profile.name)}-gtavi-profile.zip`;
+          destPath = (await saveZipFileDialog(`Exportar "${profile.name}" como .zip`, defaultFile, '')) || '';
+          if (!destPath) {
+            return sendJson(res, 200, { ok: true, cancelled: true });
+          }
+        }
+        const result = await switcher.exportProfileZip(profileId, destPath);
+        return sendJson(res, 200, { ok: true, cancelled: false, ...result });
       }
 
       const profileMatch = pathname.match(/^\/api\/profiles\/([^/]+)$/);

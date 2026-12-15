@@ -31,7 +31,9 @@ const {
   findExecutablesInDir,
   launchExecutable,
   openFileDefault,
-  openInExplorer
+  openInExplorer,
+  createZipFromDir,
+  extractZipSafe
 } = require('./windows-dialogs');
 
 const PROFILE_COLORS = [
@@ -357,6 +359,52 @@ function inspectAchievementsStatus(launcherDir, gameSaveDir, profileAchDir, disa
     logPath,
     logExists: Boolean(logPath && fs.existsSync(logPath))
   };
+}
+
+function copyAchievementsForShare(srcDir, dstDir) {
+  if (!srcDir || !fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return 0;
+  let copied = 0;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const lower = entry.name.toLowerCase();
+    if (lower === ACHIEVEMENTS_LOG_FILE || lower.endsWith('.tmp')) continue;
+    const from = path.join(srcDir, entry.name);
+    const to = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copied += copyAchievementsForShare(from, to);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(from, to);
+      copied += 1;
+    }
+  }
+  return copied;
+}
+
+function resolveSmartSaveRoot(dir) {
+  if (fs.existsSync(path.join(dir, '0009000000000001')) && fs.statSync(path.join(dir, '0009000000000001')).isDirectory()) {
+    return dir;
+  }
+  const cands = [
+    path.join(dir, 'save'),
+    path.join(dir, 'saves'),
+    path.join(dir, '7952987A', 'saves'),
+    path.join(dir, 'data', '7952987A', 'saves')
+  ];
+  for (const c of cands) {
+    if (fs.existsSync(path.join(c, '0009000000000001')) && fs.statSync(path.join(c, '0009000000000001')).isDirectory()) {
+      return c;
+    }
+  }
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const s = path.join(dir, entry.name, 'saves');
+      if (fs.existsSync(path.join(s, '0009000000000001')) && fs.statSync(path.join(s, '0009000000000001')).isDirectory()) {
+        return s;
+      }
+    }
+  } catch { /* ignore */ }
+  return dir;
 }
 
 function copyMissingRecursive(srcDir, dstDir) {
@@ -1640,6 +1688,305 @@ class SaveSwitcher {
       } catch { /* ignore */ }
     }
     return created;
+  }
+
+  /**
+   * Exporta um perfil completo (save + achievements + metadados) em um único arquivo .zip compartilhável.
+   */
+  async exportProfileZip(profileId, destZipPath) {
+    return this.withLock('exportar perfil em .zip', async () => {
+      if (!destZipPath || !String(destZipPath).trim()) {
+        throw new AppError({
+          code: 'ERR_INVALID_DEST_PATH',
+          title: 'Caminho de destino inválido',
+          message: 'Informe onde salvar o arquivo .zip do perfil.',
+          statusCode: 400
+        });
+      }
+      const profile = this.store.requireProfile(profileId);
+      const profileSaveDir = this.store.getProfileSaveDir(profile.id);
+      const profileAchDir = this.store.getProfileAchievementsDir(profile.id);
+      const cfg = this.store.getConfig();
+      if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
+        this.syncSelectedLauncherToTopLevel(cfg);
+      }
+
+      const stagingDir = path.join(
+        this.store.dataDir,
+        `.tmp-export-${slugify(profile.name)}-${crypto.randomBytes(3).toString('hex')}`
+      );
+      try {
+        const stagingSaveDir = path.join(stagingDir, 'save');
+        fs.mkdirSync(stagingSaveDir, { recursive: true });
+        let saveScan = { fileCount: 0, totalBytes: 0 };
+        if (fs.existsSync(profileSaveDir)) {
+          saveScan = copyDirectoryVerified(profileSaveDir, stagingSaveDir, {
+            ignoreMarker: true,
+            context: `preparar save de "${profile.name}" para exportação`
+          });
+        }
+
+        // Resolve pasta de achievements (fallback para pasta ativa se necessário)
+        let achSourceDir = null;
+        if (fs.existsSync(profileAchDir)) {
+          achSourceDir = profileAchDir;
+        }
+        const gameSaveStatus = this.inspectGameSaveStatus(cfg);
+        const isActive =
+          gameSaveStatus.linkedProfileId === profile.id ||
+          (gameSaveStatus.type !== 'junction' && cfg.activeProfileId === profile.id);
+        if (isActive && (!achSourceDir || !fs.existsSync(path.join(achSourceDir, ACHIEVEMENTS_PROGRESS_FILE)))) {
+          const mdir = resolveMeritlineAchievementsDir();
+          const gdir = resolveGameAchievementsDir(cfg.gameSaveDir);
+          if (mdir && fs.existsSync(path.join(mdir, ACHIEVEMENTS_PROGRESS_FILE))) {
+            achSourceDir = mdir;
+          } else if (gdir && fs.existsSync(path.join(gdir, ACHIEVEMENTS_PROGRESS_FILE))) {
+            achSourceDir = gdir;
+          }
+        }
+
+        let achFilesCopied = 0;
+        let achStats = { unlocked: 0, total: ACHIEVEMENTS_TOTAL };
+        if (achSourceDir) {
+          const stagingAchDir = path.join(stagingDir, 'achievements');
+          achFilesCopied = copyAchievementsForShare(achSourceDir, stagingAchDir);
+          if (achFilesCopied === 0) {
+            try { fs.rmSync(stagingAchDir, { recursive: true, force: true }); } catch { /* ignore */ }
+          } else {
+            achStats = countAchievementsProgress(stagingAchDir);
+          }
+        }
+
+        const manifest = {
+          format: 'gtavi-saveswitcher-profile',
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          appVersion: APP_VERSION,
+          profile: {
+            name: profile.name,
+            description: profile.description || '',
+            color: profile.color || PROFILE_COLORS[0],
+            disableTrueKeys: typeof profile.disableTrueKeys === 'boolean' ? profile.disableTrueKeys : null,
+            disableAchievements: typeof profile.disableAchievements === 'boolean' ? profile.disableAchievements : null
+          },
+          saveFileCount: saveScan.fileCount,
+          saveTotalBytes: saveScan.totalBytes,
+          includesAchievements: achFilesCopied > 0,
+          achievementsUnlocked: achStats.unlocked,
+          achievementsTotal: achStats.total
+        };
+        writeJsonAtomic(path.join(stagingDir, 'profile.json'), manifest);
+
+        const finalZipPath = createZipFromDir(stagingDir, String(destZipPath).trim());
+        const zipSizeBytes = fs.existsSync(finalZipPath) ? fs.statSync(finalZipPath).size : 0;
+
+        this.logger.info('PROFILE_EXPORTED', `Perfil "${profile.name}" exportado em .zip.`, {
+          profileId: profile.id,
+          zipPath: finalZipPath,
+          zipSizeBytes,
+          saveFiles: saveScan.fileCount,
+          includesAchievements: achFilesCopied > 0
+        });
+
+        return {
+          zipPath: finalZipPath,
+          zipSizeBytes,
+          formattedZipSize: formatBytes(zipSizeBytes),
+          profileId: profile.id,
+          profileName: profile.name,
+          saveFiles: saveScan.fileCount,
+          includesAchievements: achFilesCopied > 0,
+          achievementsUnlocked: achStats.unlocked,
+          achievementsTotal: achStats.total
+        };
+      } finally {
+        try {
+          if (fs.existsSync(stagingDir)) {
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+          }
+        } catch { /* ignore */ }
+      }
+    });
+  }
+
+  /**
+   * Importa um perfil a partir de um arquivo .zip (exportado pelo SaveSwitcher ou save compactado avulso).
+   */
+  async importProfileZip(zipPath, options = {}) {
+    return this.withLock('importar perfil de .zip', async () => {
+      if (!zipPath || !String(zipPath).trim()) {
+        throw new AppError({
+          code: 'ERR_ZIP_NOT_FOUND',
+          title: 'Arquivo .zip não informado',
+          message: 'Selecione um arquivo .zip válido para importar.',
+          statusCode: 400
+        });
+      }
+      const resolvedZip = path.resolve(String(zipPath).trim());
+      if (!fs.existsSync(resolvedZip) || !fs.statSync(resolvedZip).isFile()) {
+        throw new AppError({
+          code: 'ERR_ZIP_NOT_FOUND',
+          title: 'Arquivo .zip não encontrado',
+          message: `O arquivo "${resolvedZip}" não existe.`,
+          statusCode: 404
+        });
+      }
+
+      const stagingDir = path.join(
+        this.store.dataDir,
+        `.tmp-import-${crypto.randomBytes(4).toString('hex')}`
+      );
+      let createdProfileRoot = null;
+      try {
+        extractZipSafe(resolvedZip, stagingDir);
+
+        // Desembrulha pasta raiz única se alguém recompactou uma pasta
+        let contentRoot = stagingDir;
+        if (!fs.existsSync(path.join(contentRoot, 'profile.json'))) {
+          const topEntries = fs.readdirSync(contentRoot, { withFileTypes: true })
+            .filter((e) => !e.name.startsWith('__MACOSX'));
+          if (topEntries.length === 1 && topEntries[0].isDirectory()) {
+            const inner = path.join(contentRoot, topEntries[0].name);
+            if (fs.existsSync(path.join(inner, 'profile.json'))) {
+              contentRoot = inner;
+            }
+          }
+        }
+
+        const manifestPath = path.join(contentRoot, 'profile.json');
+        const manifest = fs.existsSync(manifestPath) ? readJsonSafe(manifestPath, null) : null;
+        const isPackage = Boolean(manifest && manifest.format === 'gtavi-saveswitcher-profile' && manifest.profile);
+
+        const fallbackBase = path.basename(resolvedZip, path.extname(resolvedZip))
+          .replace(/-gtavi-profile$/i, '')
+          .trim() || 'Perfil Importado';
+
+        let desiredName = String(
+          options.name || (isPackage ? manifest.profile.name : fallbackBase) || 'Perfil Importado'
+        ).trim().slice(0, 60);
+        if (!desiredName) desiredName = 'Perfil Importado';
+
+        const existing = this.store.listProfilesRaw();
+        let finalName = desiredName;
+        if (existing.some((p) => p.name.toLowerCase() === finalName.toLowerCase())) {
+          let idx = 1;
+          while (true) {
+            const suffix = idx === 1 ? ' (Importado)' : ` (Importado ${idx})`;
+            const maxBase = Math.max(1, 60 - suffix.length);
+            const cand = `${desiredName.slice(0, maxBase).trim()}${suffix}`;
+            if (!existing.some((p) => p.name.toLowerCase() === cand.toLowerCase())) {
+              finalName = cand;
+              break;
+            }
+            idx += 1;
+          }
+        }
+
+        let saveSourceDir = null;
+        let achSourceDir = null;
+        if (isPackage) {
+          const pkgSave = path.join(contentRoot, 'save');
+          if (fs.existsSync(pkgSave) && fs.statSync(pkgSave).isDirectory()) {
+            saveSourceDir = pkgSave;
+          }
+          const pkgAch = path.join(contentRoot, 'achievements');
+          if (fs.existsSync(pkgAch) && fs.statSync(pkgAch).isDirectory()) {
+            achSourceDir = pkgAch;
+          }
+        } else {
+          const unwrapped = (() => {
+            const top = fs.readdirSync(contentRoot, { withFileTypes: true })
+              .filter((e) => !e.name.startsWith('__MACOSX'));
+            if (top.length === 1 && top[0].isDirectory() && top[0].name !== '0009000000000001') {
+              return path.join(contentRoot, top[0].name);
+            }
+            return contentRoot;
+          })();
+          saveSourceDir = resolveSmartSaveRoot(unwrapped);
+          const looseAch = path.join(unwrapped, 'achievements');
+          if (fs.existsSync(looseAch) && fs.statSync(looseAch).isDirectory()) {
+            achSourceDir = looseAch;
+          }
+        }
+
+        const id = `${slugify(finalName)}-${crypto.randomBytes(3).toString('hex')}`;
+        createdProfileRoot = this.store.getProfileRoot(id);
+        const profileSaveDir = this.store.getProfileSaveDir(id);
+        fs.mkdirSync(profileSaveDir, { recursive: true });
+
+        let copiedScan = { fileCount: 0, totalBytes: 0 };
+        if (saveSourceDir && fs.existsSync(saveSourceDir)) {
+          copiedScan = copyDirectoryVerified(saveSourceDir, profileSaveDir, {
+            ignoreMarker: true,
+            context: `importar save do pacote "${path.basename(resolvedZip)}"`
+          });
+        }
+
+        let importedAchFiles = 0;
+        let achStats = { unlocked: 0, total: ACHIEVEMENTS_TOTAL };
+        if (achSourceDir && fs.existsSync(achSourceDir)) {
+          const profileAchDir = this.store.getProfileAchievementsDir(id);
+          importedAchFiles = copyAchievementsForShare(achSourceDir, profileAchDir);
+          if (importedAchFiles > 0) {
+            achStats = countAchievementsProgress(profileAchDir);
+          }
+        }
+
+        const now = new Date().toISOString();
+        const profile = {
+          id,
+          name: finalName,
+          description: isPackage
+            ? String(manifest.profile.description || '').trim()
+            : `Importado de ${path.basename(resolvedZip)}`,
+          color: (isPackage && manifest.profile.color) || PROFILE_COLORS[existing.length % PROFILE_COLORS.length],
+          sourceMode: 'import_zip',
+          originalSourceDir: resolvedZip,
+          createdAt: now,
+          updatedAt: now,
+          lastUsedAt: null,
+          disableTrueKeys: isPackage && typeof manifest.profile.disableTrueKeys === 'boolean'
+            ? manifest.profile.disableTrueKeys
+            : null,
+          disableAchievements: isPackage && typeof manifest.profile.disableAchievements === 'boolean'
+            ? manifest.profile.disableAchievements
+            : null
+        };
+        this.store.saveProfileMeta(profile);
+        this.store.updateConfig({ selectedProfileId: id });
+        createdProfileRoot = null; // Sucesso, não limpar
+
+        this.logger.info('PROFILE_IMPORTED', `Perfil "${finalName}" importado de .zip.`, {
+          profileId: id,
+          zipPath: resolvedZip,
+          fileCount: copiedScan.fileCount,
+          importedAchievements: importedAchFiles > 0,
+          achievementsUnlocked: achStats.unlocked
+        });
+
+        return {
+          profile,
+          copiedFiles: copiedScan.fileCount,
+          copiedBytes: copiedScan.totalBytes,
+          formattedSize: formatBytes(copiedScan.totalBytes),
+          importedAchievements: importedAchFiles > 0,
+          achievementsUnlocked: achStats.unlocked,
+          achievementsTotal: achStats.total,
+          fromPackage: isPackage
+        };
+      } catch (err) {
+        if (createdProfileRoot && fs.existsSync(createdProfileRoot)) {
+          try { fs.rmSync(createdProfileRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        throw translateSystemError(err, 'importar perfil de arquivo .zip');
+      } finally {
+        try {
+          if (fs.existsSync(stagingDir)) {
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+          }
+        } catch { /* ignore */ }
+      }
+    });
   }
 
   /**

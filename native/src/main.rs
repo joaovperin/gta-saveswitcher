@@ -249,6 +249,28 @@ fn handle_api(
             Ok((201, res))
         }
 
+        ("POST", "/api/profiles/import-zip") => {
+            let mut zip_path = body
+                .get("zipPath")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if zip_path.is_empty() {
+                match windows_ops::pick_zip_file("Importar Perfil (.zip)", "") {
+                    Some(p) => zip_path = p,
+                    None => return Ok((200, json!({ "ok": true, "cancelled": true }))),
+                }
+            }
+            let mut res = switcher.import_profile_zip(&zip_path, &body)?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("cancelled".into(), json!(false));
+                obj.insert("state".into(), switcher.get_state()?);
+            }
+            Ok((201, res))
+        }
+
         ("POST", "/api/launchers") => {
             let launcher = switcher.create_launcher(&body)?;
             Ok((201, json!({ "ok": true, "launcher": launcher, "state": switcher.get_state()? })))
@@ -325,6 +347,31 @@ fn handle_api(
                 let mut res = switcher.toggle_profile_achievement_pin(&id, ach_id)?;
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
+                }
+                return Ok((200, res));
+            }
+
+            if segs.len() == 4 && segs[0] == "api" && segs[1] == "profiles" && segs[3] == "export" && method == "POST" {
+                let id = url_decode(segs[2]);
+                let profile = switcher.store.require_profile(&id)?;
+                let mut dest_path = body
+                    .get("destPath")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if dest_path.is_empty() {
+                    let default_file = format!("{}-gtavi-profile.zip", fs_utils::slugify(&profile.name));
+                    let title = format!("Exportar \"{}\" como .zip", profile.name);
+                    match windows_ops::save_zip_file(&title, &default_file, "") {
+                        Some(p) => dest_path = p,
+                        None => return Ok((200, json!({ "ok": true, "cancelled": true }))),
+                    }
+                }
+                let mut res = switcher.export_profile_zip(&id, &dest_path)?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("cancelled".into(), json!(false));
                 }
                 return Ok((200, res));
             }

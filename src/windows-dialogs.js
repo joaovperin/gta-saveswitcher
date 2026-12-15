@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFile, spawn } = require('child_process');
+const { execFile, execFileSync, spawn } = require('child_process');
 const { AppError } = require('./errors');
 
 /**
@@ -340,9 +340,221 @@ function parseArgs(str) {
   return matches.map((m) => m.replace(/^"(.*)"$/, '$1'));
 }
 
+/**
+ * Abre o seletor nativo para escolher um arquivo .zip de perfil para importar.
+ */
+function pickZipFileDialog(title = 'Selecione o arquivo .zip do perfil', initialDir = '') {
+  return new Promise((resolve, reject) => {
+    const safeTitle = String(title).replace(/'/g, "''");
+    const validInit = initialDir && fs.existsSync(initialDir) ? path.resolve(initialDir) : '';
+    const safeInit = validInit.replace(/'/g, "''");
+
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$owner = New-Object System.Windows.Forms.Form',
+      '$owner.TopMost = $true',
+      '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen',
+      '$owner.ShowInTaskbar = $false',
+      '$owner.Opacity = 0',
+      '$owner.Width = 1',
+      '$owner.Height = 1',
+      '$owner.Show()',
+      '$owner.Activate()',
+      '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
+      `$dialog.Title = '${safeTitle}'`,
+      "$dialog.Filter = 'Pacote de Perfil GTA VI (*.zip)|*.zip|Todos os arquivos (*.*)|*.*'",
+      safeInit ? `$dialog.InitialDirectory = '${safeInit}'` : '',
+      '$result = $dialog.ShowDialog($owner)',
+      '$owner.Close()',
+      '$owner.Dispose()',
+      'if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $dialog.FileName }'
+    ].filter(Boolean).join('; ');
+
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-Command', script],
+      { encoding: 'utf8', windowsHide: true },
+      (err, stdout) => {
+        if (err) {
+          return reject(new AppError({
+            code: 'ERR_DIALOG_FAILED',
+            title: 'Não foi possível abrir o seletor de arquivo .zip',
+            message: 'O seletor nativo de arquivos do Windows falhou ao abrir.',
+            details: { originalMessage: err.message }
+          }));
+        }
+        const selected = (stdout || '').trim();
+        resolve(selected || null);
+      }
+    );
+  });
+}
+
+/**
+ * Abre o diálogo nativo Salvar Como (.zip) para exportar um perfil.
+ */
+function saveZipFileDialog(title = 'Exportar Perfil como .zip', defaultFileName = 'perfil-gtavi.zip', initialDir = '') {
+  return new Promise((resolve, reject) => {
+    const safeTitle = String(title).replace(/'/g, "''");
+    const safeFile = String(defaultFileName || 'perfil-gtavi.zip').replace(/'/g, "''");
+    const validInit = initialDir && fs.existsSync(initialDir) ? path.resolve(initialDir) : '';
+    const safeInit = validInit.replace(/'/g, "''");
+
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$owner = New-Object System.Windows.Forms.Form',
+      '$owner.TopMost = $true',
+      '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen',
+      '$owner.ShowInTaskbar = $false',
+      '$owner.Opacity = 0',
+      '$owner.Width = 1',
+      '$owner.Height = 1',
+      '$owner.Show()',
+      '$owner.Activate()',
+      '$dialog = New-Object System.Windows.Forms.SaveFileDialog',
+      `$dialog.Title = '${safeTitle}'`,
+      `$dialog.FileName = '${safeFile}'`,
+      "$dialog.Filter = 'Pacote de Perfil GTA VI (*.zip)|*.zip'",
+      "$dialog.DefaultExt = 'zip'",
+      '$dialog.AddExtension = $true',
+      '$dialog.OverwritePrompt = $true',
+      safeInit ? `$dialog.InitialDirectory = '${safeInit}'` : '',
+      '$result = $dialog.ShowDialog($owner)',
+      '$owner.Close()',
+      '$owner.Dispose()',
+      'if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $dialog.FileName }'
+    ].filter(Boolean).join('; ');
+
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-Command', script],
+      { encoding: 'utf8', windowsHide: true },
+      (err, stdout) => {
+        if (err) {
+          return reject(new AppError({
+            code: 'ERR_DIALOG_FAILED',
+            title: 'Não foi possível abrir o diálogo Salvar Como',
+            message: 'O seletor nativo de salvamento do Windows falhou ao abrir.',
+            details: { originalMessage: err.message }
+          }));
+        }
+        const selected = (stdout || '').trim();
+        resolve(selected || null);
+      }
+    );
+  });
+}
+
+/**
+ * Compacta o conteúdo de `sourceDir` em `destZipPath` usando .NET ZipFile.
+ */
+function createZipFromDir(sourceDir, destZipPath) {
+  const src = path.resolve(sourceDir);
+  let dst = path.resolve(destZipPath);
+  if (!dst.toLowerCase().endsWith('.zip')) {
+    dst += '.zip';
+  }
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  const tmpDst = `${dst}.tmp-${Date.now()}`;
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -AssemblyName System.IO.Compression',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    'if (Test-Path -LiteralPath $env:GTAVI_ZIP_DST) { Remove-Item -LiteralPath $env:GTAVI_ZIP_DST -Force }',
+    '[System.IO.Compression.ZipFile]::CreateFromDirectory($env:GTAVI_ZIP_SRC, $env:GTAVI_ZIP_DST, [System.IO.Compression.CompressionLevel]::Optimal, $false)'
+  ].join('; ');
+  try {
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: { ...process.env, GTAVI_ZIP_SRC: src, GTAVI_ZIP_DST: tmpDst }
+      }
+    );
+    if (fs.existsSync(dst)) {
+      fs.unlinkSync(dst);
+    }
+    fs.renameSync(tmpDst, dst);
+    return dst;
+  } catch (err) {
+    try { if (fs.existsSync(tmpDst)) fs.unlinkSync(tmpDst); } catch { /* ignore */ }
+    throw new AppError({
+      code: 'ERR_ZIP_CREATE_FAILED',
+      title: 'Falha ao gerar arquivo .zip',
+      message: `Não foi possível compactar o perfil em "${dst}": ${err.stderr || err.message}`,
+      suggestion: 'Verifique se há espaço livre no disco e permissão de escrita na pasta escolhida.',
+      details: { sourceDir: src, destZipPath: dst }
+    });
+  }
+}
+
+/**
+ * Extrai um arquivo .zip para `destDir` com validação rigorosa contra Zip Slip.
+ */
+function extractZipSafe(zipPath, destDir) {
+  const src = path.resolve(zipPath);
+  const dst = path.resolve(destDir);
+  if (!fs.existsSync(src) || !fs.statSync(src).isFile()) {
+    throw new AppError({
+      code: 'ERR_ZIP_NOT_FOUND',
+      title: 'Arquivo .zip não encontrado',
+      message: `O arquivo "${src}" não existe.`,
+      statusCode: 404
+    });
+  }
+  fs.mkdirSync(dst, { recursive: true });
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -AssemblyName System.IO.Compression',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    '$destFull = [System.IO.Path]::GetFullPath($env:GTAVI_ZIP_DST)',
+    'if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $destFull += [System.IO.Path]::DirectorySeparatorChar }',
+    '$archive = [System.IO.Compression.ZipFile]::OpenRead($env:GTAVI_ZIP_SRC)',
+    'try {',
+    '  foreach ($entry in $archive.Entries) {',
+    '    $rel = $entry.FullName -replace "/", "\\"',
+    '    if ([System.IO.Path]::IsPathRooted($rel)) { throw "Caminho absoluto bloqueado no ZIP: $($entry.FullName)" }',
+    '    $targetPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destFull, $rel))',
+    '    if (-not $targetPath.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Caminho inseguro (Zip Slip) bloqueado: $($entry.FullName)" }',
+    '    if ([string]::IsNullOrEmpty($entry.Name)) {',
+    '      [System.IO.Directory]::CreateDirectory($targetPath) | Out-Null',
+    '    } else {',
+    '      [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($targetPath)) | Out-Null',
+    '      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)',
+    '    }',
+    '  }',
+    '} finally { $archive.Dispose() }'
+  ].join('\n');
+  try {
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: { ...process.env, GTAVI_ZIP_SRC: src, GTAVI_ZIP_DST: dst }
+      }
+    );
+  } catch (err) {
+    throw new AppError({
+      code: 'ERR_ZIP_EXTRACT_FAILED',
+      title: 'Falha ao extrair arquivo .zip',
+      message: `Não foi possível ler ou extrair "${path.basename(src)}": ${(err.stderr || err.message || '').trim()}`,
+      suggestion: 'Verifique se o arquivo é um .zip válido e não está corrompido.',
+      statusCode: 400
+    });
+  }
+}
+
 module.exports = {
   pickFolderDialog,
   pickFileDialog,
+  pickZipFileDialog,
+  saveZipFileDialog,
+  createZipFromDir,
+  extractZipSafe,
   openInExplorer,
   openFileDefault,
   detectRunningGameProcesses,

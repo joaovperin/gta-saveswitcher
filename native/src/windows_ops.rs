@@ -40,6 +40,148 @@ pub fn pick_executable_file(title: &str, initial_dir: &str) -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+pub fn pick_zip_file(title: &str, initial_dir: &str) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Pacote de Perfil GTA VI (.zip)", &["zip"])
+        .add_filter("Todos os arquivos", &["*"]);
+    if !initial_dir.trim().is_empty() && Path::new(initial_dir).exists() {
+        dialog = dialog.set_directory(initial_dir);
+    }
+    dialog
+        .pick_file()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+pub fn save_zip_file(title: &str, default_file_name: &str, initial_dir: &str) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(default_file_name)
+        .add_filter("Pacote de Perfil GTA VI (.zip)", &["zip"]);
+    if !initial_dir.trim().is_empty() && Path::new(initial_dir).exists() {
+        dialog = dialog.set_directory(initial_dir);
+    }
+    dialog.save_file().map(|p| {
+        let s = p.to_string_lossy().to_string();
+        if s.to_lowercase().ends_with(".zip") {
+            s
+        } else {
+            format!("{}.zip", s)
+        }
+    })
+}
+
+pub fn create_zip_from_dir(source_dir: &Path, dest_zip: &Path) -> Result<PathBuf, AppError> {
+    let dst = if dest_zip
+        .to_string_lossy()
+        .to_lowercase()
+        .ends_with(".zip")
+    {
+        dest_zip.to_path_buf()
+    } else {
+        PathBuf::from(format!("{}.zip", dest_zip.to_string_lossy()))
+    };
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            AppError::from_io(e, "garantir pasta de destino do .zip", Some(&parent.to_string_lossy()))
+        })?;
+    }
+    let tmp_dst = PathBuf::from(format!(
+        "{}.tmp-{}",
+        dst.to_string_lossy(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    let script = r#"$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression; Add-Type -AssemblyName System.IO.Compression.FileSystem; if (Test-Path -LiteralPath $env:GTAVI_ZIP_DST) { Remove-Item -LiteralPath $env:GTAVI_ZIP_DST -Force }; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:GTAVI_ZIP_SRC, $env:GTAVI_ZIP_DST, [System.IO.Compression.CompressionLevel]::Optimal, $false)"#;
+
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .env("GTAVI_ZIP_SRC", source_dir)
+        .env("GTAVI_ZIP_DST", &tmp_dst)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_dst);
+            AppError::from_io(e, "executar compactação .zip", Some(&dst.to_string_lossy()))
+        })?;
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp_dst);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(AppError::new(
+            "ERR_ZIP_CREATE_FAILED",
+            "Falha ao gerar arquivo .zip",
+            format!("Não foi possível compactar o perfil em \"{}\": {}", dst.to_string_lossy(), stderr),
+        )
+        .with_suggestion("Verifique se há espaço livre em disco e permissão de escrita na pasta escolhida."));
+    }
+
+    if dst.exists() {
+        let _ = fs::remove_file(&dst);
+    }
+    fs::rename(&tmp_dst, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp_dst);
+        AppError::from_io(e, "finalizar arquivo .zip exportado", Some(&dst.to_string_lossy()))
+    })?;
+    Ok(dst)
+}
+
+pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<(), AppError> {
+    if !zip_path.is_file() {
+        return Err(AppError::new(
+            "ERR_ZIP_NOT_FOUND",
+            "Arquivo .zip não encontrado",
+            format!("O arquivo \"{}\" não existe.", zip_path.to_string_lossy()),
+        )
+        .with_status(404));
+    }
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        AppError::from_io(e, "criar pasta temporária de extração", Some(&dest_dir.to_string_lossy()))
+    })?;
+
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$destFull = [System.IO.Path]::GetFullPath($env:GTAVI_ZIP_DST)
+if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $destFull += [System.IO.Path]::DirectorySeparatorChar }
+$archive = [System.IO.Compression.ZipFile]::OpenRead($env:GTAVI_ZIP_SRC)
+try {
+  foreach ($entry in $archive.Entries) {
+    $rel = $entry.FullName -replace '/', '\'
+    if ([System.IO.Path]::IsPathRooted($rel)) { throw "Caminho absoluto bloqueado no ZIP: $($entry.FullName)" }
+    $targetPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destFull, $rel))
+    if (-not $targetPath.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Caminho inseguro (Zip Slip) bloqueado: $($entry.FullName)" }
+    if ([string]::IsNullOrEmpty($entry.Name)) {
+      [System.IO.Directory]::CreateDirectory($targetPath) | Out-Null
+    } else {
+      [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($targetPath)) | Out-Null
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+    }
+  }
+} finally { $archive.Dispose() }
+"#;
+
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .env("GTAVI_ZIP_SRC", zip_path)
+        .env("GTAVI_ZIP_DST", dest_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| AppError::from_io(e, "extrair arquivo .zip", Some(&zip_path.to_string_lossy())))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(AppError::new(
+            "ERR_ZIP_EXTRACT_FAILED",
+            "Falha ao extrair arquivo .zip",
+            format!("Não foi possível ler ou extrair o pacote .zip: {}", stderr),
+        )
+        .with_status(400)
+        .with_suggestion("Verifique se o arquivo é um .zip válido e não está corrompido."));
+    }
+    Ok(())
+}
+
 pub fn open_in_explorer(target_path: &str) -> Result<(), AppError> {
     let p = Path::new(target_path);
     if target_path.trim().is_empty() || !p.exists() {

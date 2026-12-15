@@ -645,6 +645,7 @@ function renderProfilesGrid() {
         <div class="profile-card-actions">
           <button class="icon-btn" data-action="edit" data-id="${escapeHtml(p.id)}" title="Editar perfil">✏️ Editar</button>
           <button class="icon-btn" data-action="clone" data-id="${escapeHtml(p.id)}" title="Clonar perfil">🧬 Clonar</button>
+          <button class="icon-btn" data-action="export" data-id="${escapeHtml(p.id)}" title="Exportar perfil como .zip (save + achievements)">📤</button>
           <button class="icon-btn" data-action="open" data-id="${escapeHtml(p.id)}" title="Abrir pasta no Explorer">📂</button>
           <button class="icon-btn danger" data-action="delete" data-id="${escapeHtml(p.id)}" title="Excluir perfil (cria backup antes)" style="margin-left:auto;">🗑️</button>
         </div>
@@ -1690,6 +1691,8 @@ function wireEvents() {
         if (res) {
           showToast('Launcher clonado!', `Criado "${res.launcher.name}".`);
         }
+      } else if (action === 'export') {
+        await exportProfileById(id);
       } else if (action === 'open') {
         if (launcher.launcherDir) {
           api('/api/open-explorer', { method: 'POST', body: { path: launcher.launcherDir } });
@@ -1750,9 +1753,49 @@ function wireEvents() {
     if (appState) api('/api/open-explorer', { method: 'POST', body: { path: appState.backupsDir } });
   });
 
-  // Criar perfil
+  // Criar / Importar perfil
   document.getElementById('btnNewProfile').addEventListener('click', openCreateProfileModal);
   document.getElementById('btnHeroCreateProfile').addEventListener('click', openCreateProfileModal);
+
+  const exportProfileById = async (profileId) => {
+    const profile = (appState?.profiles || []).find((p) => p.id === profileId);
+    const label = profile ? `"${profile.name}"` : 'perfil';
+    const res = await api(`/api/profiles/${encodeURIComponent(profileId)}/export`, {
+      method: 'POST',
+      body: {},
+      loadingMsg: `Compactando ${label} em .zip...`
+    });
+    if (res && !res.cancelled) {
+      const achInfo = res.includesAchievements
+        ? ` + 🏆 ${res.achievementsUnlocked}/${res.achievementsTotal || 54} achievements`
+        : '';
+      showToast(
+        `📤 Perfil "${res.profileName}" exportado!`,
+        `${res.formattedZipSize} (${res.saveFiles} arq. de save${achInfo}) salvo em ${res.zipPath}`
+      );
+    }
+  };
+
+  const importProfileFromZip = async () => {
+    const res = await api('/api/profiles/import-zip', {
+      method: 'POST',
+      body: {},
+      loadingMsg: 'Extraindo e importando perfil (.zip)...'
+    });
+    if (res && !res.cancelled && res.profile) {
+      selectedProfileId = res.profile.id;
+      const achInfo = res.importedAchievements
+        ? ` + 🏆 ${res.achievementsUnlocked}/${res.achievementsTotal || 54} achievements`
+        : '';
+      showToast(
+        `📥 Perfil "${res.profile.name}" importado!`,
+        `${res.copiedFiles} arquivo(s) (${res.formattedSize})${achInfo} prontos para jogar.`
+      );
+    }
+  };
+
+  document.getElementById('btnImportProfileZip')?.addEventListener('click', importProfileFromZip);
+  document.getElementById('btnHeroImportProfileZip')?.addEventListener('click', importProfileFromZip);
 
   document.getElementById('pmColorPicker').addEventListener('click', (e) => {
     const btn = e.target.closest('.color-swatch');
@@ -1848,6 +1891,8 @@ function wireEvents() {
           selectedProfileId = res.profile.id;
           showToast('Perfil clonado!', `Criado "${res.profile.name}" com ${res.copiedFiles} arquivo(s).`);
         }
+      } else if (action === 'export') {
+        await exportProfileById(id);
       } else if (action === 'open') {
         api('/api/open-explorer', { method: 'POST', body: { path: profile.saveDir } });
       } else if (action === 'delete') {
@@ -1901,6 +1946,9 @@ function wireEvents() {
       loadingMsg: 'Criando backup manual...'
     });
     if (res) showToast('Backup manual criado!', `${res.backup.fileCount} arquivo(s) protegidos.`);
+  });
+  document.getElementById('btnHeroExportProfile')?.addEventListener('click', () => {
+    if (selectedProfileId) exportProfileById(selectedProfileId);
   });
   document.getElementById('btnSyncSession').addEventListener('click', handleSyncSession);
   document.getElementById('btnBannerSync').addEventListener('click', handleSyncSession);

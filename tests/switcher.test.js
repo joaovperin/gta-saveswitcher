@@ -786,4 +786,63 @@ test('Achievements: detecta Meritline, isola progresso por perfil (game + Meritl
   }
 });
 
+test('Exportar e Importar Perfil (.zip): empacota save + achievements + metadados e importa preservando tudo', async () => {
+  const sb = makeTempSandbox();
+  try {
+    const switcher = new SaveSwitcher({
+      dataDir: sb.dataDir,
+      processDetector: async () => []
+    });
+
+    const created = await switcher.createProfile({
+      name: 'Campanha Pacheco',
+      description: 'Save 100% compartilhado',
+      color: '#00e5ff',
+      sourceMode: 'import',
+      sourceDir: sb.importA,
+      disableTrueKeys: true,
+      disableAchievements: false
+    });
+    const orig = created.profile;
+
+    // Adiciona achievements + pin + log (log não deve ser incluído no zip)
+    const origAchDir = switcher.store.getProfileAchievementsDir(orig.id);
+    fs.mkdirSync(origAchDir, { recursive: true });
+    fs.writeFileSync(path.join(origAchDir, 'progress.txt'), '# id pct at\n1 100 1765000001\n6 100 1765000006\n', 'utf8');
+    fs.writeFileSync(path.join(origAchDir, 'pinned-achievements.txt'), '14\n', 'utf8');
+    fs.writeFileSync(path.join(origAchDir, 'achievements.log'), 'debug-only-log\n', 'utf8');
+
+    const zipOut = path.join(sb.root, 'exports', 'campanha-pacheco.zip');
+    const exp = await switcher.exportProfileZip(orig.id, zipOut);
+    assert.equal(fs.existsSync(exp.zipPath), true);
+    assert.equal(exp.saveFiles, 2);
+    assert.equal(exp.includesAchievements, true);
+    assert.equal(exp.achievementsUnlocked, 2);
+    assert.ok(exp.zipSizeBytes > 0);
+
+    // Importa de volta no mesmo app -> deve resolver conflito de nome automaticamente e restaurar save + achievements + metadados
+    const imp = await switcher.importProfileZip(exp.zipPath);
+    assert.equal(imp.fromPackage, true);
+    assert.equal(imp.profile.name, 'Campanha Pacheco (Importado)');
+    assert.equal(imp.profile.description, 'Save 100% compartilhado');
+    assert.equal(imp.profile.color, '#00e5ff');
+    assert.equal(imp.profile.disableTrueKeys, true);
+    assert.equal(imp.profile.disableAchievements, false);
+    assert.equal(imp.copiedFiles, 2);
+    assert.equal(imp.importedAchievements, true);
+    assert.equal(imp.achievementsUnlocked, 2);
+
+    const impSaveDir = switcher.store.getProfileSaveDir(imp.profile.id);
+    assert.equal(fs.readFileSync(path.join(impSaveDir, 'SGTA60000'), 'utf8'), 'save-A-main-progress');
+    assert.equal(fs.readFileSync(path.join(impSaveDir, 'slot1', 'meta.bin'), 'utf8'), 'meta-A');
+
+    const impAch = switcher.getProfileAchievements(imp.profile.id);
+    assert.equal(impAch.unlocked, 2);
+    assert.deepEqual(impAch.pinnedIds, [14]);
+    assert.equal(fs.existsSync(path.join(switcher.store.getProfileAchievementsDir(imp.profile.id), 'achievements.log')), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 

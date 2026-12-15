@@ -99,6 +99,9 @@
             <button class="btn btn-secondary" id="btnSyncSession" title="Verificar timestamps e sincronizar progresso da última sessão">
               ↻ Verificar Sessão
             </button>
+            <button class="btn btn-secondary" id="btnImportProfileZip" title="Importar um perfil compartilhado (.zip) com save e achievements">
+              📥 Importar Perfil
+            </button>
             <button class="btn btn-primary" id="btnNewProfile">
               ＋ Novo Perfil
             </button>
@@ -148,8 +151,11 @@
           <div class="hero-empty" id="heroEmpty">
             <div class="hero-empty-icon">🌴</div>
             <h3>Nenhum perfil selecionado</h3>
-            <p>Crie seu primeiro perfil de save para copiá-lo ao AppData e começar a alternar com segurança.</p>
-            <button class="btn btn-primary" id="btnHeroCreateProfile">＋ Criar Primeiro Perfil</button>
+            <p>Crie seu primeiro perfil de save para copiá-lo ao AppData ou importe um arquivo .zip compartilhado.</p>
+            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+              <button class="btn btn-primary" id="btnHeroCreateProfile">＋ Criar Primeiro Perfil</button>
+              <button class="btn btn-secondary" id="btnHeroImportProfileZip">📥 Importar Perfil (.zip)</button>
+            </div>
           </div>
 
           <div class="hero-content hidden" id="heroContent">
@@ -217,6 +223,9 @@
                 </button>
                 <button class="btn btn-ghost btn-sm" id="btnQuickBackup" title="Cria um backup manual deste perfil agora">
                   🛡️ Backup
+                </button>
+                <button class="btn btn-ghost btn-sm" id="btnHeroExportProfile" title="Exporta este perfil (save + achievements) como arquivo .zip para compartilhar">
+                  📤 Exportar
                 </button>
               </div>
             </div>
