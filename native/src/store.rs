@@ -142,6 +142,12 @@ pub struct ProfileMeta {
     pub disable_true_keys: Option<bool>,
     #[serde(default)]
     pub disable_achievements: Option<bool>,
+    #[serde(default)]
+    pub playtime_seconds: u64,
+    #[serde(default)]
+    pub playtime_sessions: u32,
+    #[serde(default)]
+    pub last_session_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

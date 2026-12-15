@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 const PROFILE_COLORS: [&str; 6] = [
     "#ff2e93", "#00e5ff", "#ff9f1c", "#9b5de5", "#00f5a0", "#ff595e",
@@ -674,10 +675,21 @@ fn update_extra_env_owned(extra_env_path: &Path, enabled: bool) -> Result<(), Ap
     })
 }
 
+#[derive(Default)]
+struct PlaytimeTracker {
+    pending_profile_id: Option<String>,
+    pending_armed_at: Option<Instant>,
+    tracking_profile_id: Option<String>,
+    session_started_at: Option<Instant>,
+    last_flushed_at: Option<Instant>,
+    session_counted: bool,
+}
+
 pub struct SaveSwitcher {
     pub store: AppStore,
     pub logger: Logger,
     op_lock: Mutex<()>,
+    playtime_tracker: Mutex<PlaytimeTracker>,
 }
 
 impl SaveSwitcher {
@@ -688,7 +700,160 @@ impl SaveSwitcher {
             store,
             logger,
             op_lock: Mutex::new(()),
+            playtime_tracker: Mutex::new(PlaytimeTracker::default()),
         })
+    }
+
+    pub fn arm_playtime_tracker(&self, profile_id: &str) {
+        let mut tracker = self.playtime_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.pending_profile_id = Some(profile_id.to_string());
+        tracker.pending_armed_at = Some(Instant::now());
+    }
+
+    fn persist_playtime_delta(&self, profile_id: &str, delta_secs: u64, session_secs: u64, count_session: bool) {
+        if delta_secs == 0 && !count_session {
+            return;
+        }
+        if let Some(mut profile) = self.store.get_profile_raw(profile_id) {
+            profile.playtime_seconds = profile.playtime_seconds.saturating_add(delta_secs);
+            if count_session {
+                profile.playtime_sessions = profile.playtime_sessions.saturating_add(1);
+            }
+            if session_secs > 0 {
+                profile.last_session_seconds = session_secs;
+            }
+            let _ = self.store.save_profile_meta(&profile);
+        }
+    }
+
+    pub fn tick_playtime_tracker(&self) {
+        let mut cfg = self.store.get_config();
+        if !cfg.launchers.is_empty() {
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        let launcher_exe = self.resolve_launcher_exe(&cfg);
+        let running = detect_running_game_processes(&launcher_exe);
+        let is_running = !running.is_empty();
+        let now = Instant::now();
+
+        let mut flush_action: Option<(String, u64, u64, bool, bool)> = None;
+        {
+            let mut tracker = self.playtime_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if is_running {
+                if tracker.tracking_profile_id.is_none() {
+                    let pending = tracker
+                        .pending_profile_id
+                        .as_ref()
+                        .filter(|_| {
+                            tracker
+                                .pending_armed_at
+                                .map(|t| now.duration_since(t).as_secs() <= 180)
+                                .unwrap_or(false)
+                        })
+                        .cloned();
+
+                    let resolved_id = pending.or_else(|| {
+                        let raw_profiles = self.store.list_profiles_raw().ok()?;
+                        if let Ok(gs) = self.inspect_game_save_status(&cfg, &raw_profiles) {
+                            if let Some(lid) = gs.get("linkedProfileId").and_then(|v| v.as_str()) {
+                                return Some(lid.to_string());
+                            }
+                        }
+                        cfg.active_profile_id.clone()
+                    });
+
+                    if let Some(pid) = resolved_id {
+                        tracker.tracking_profile_id = Some(pid);
+                        tracker.session_started_at = Some(now);
+                        tracker.last_flushed_at = Some(now);
+                        tracker.session_counted = false;
+                        tracker.pending_profile_id = None;
+                        tracker.pending_armed_at = None;
+                    }
+                } else if let (Some(pid), Some(started), Some(last_flush)) = (
+                    tracker.tracking_profile_id.clone(),
+                    tracker.session_started_at,
+                    tracker.last_flushed_at,
+                ) {
+                    let delta = now.duration_since(last_flush).as_secs();
+                    let total_session = now.duration_since(started).as_secs();
+                    if delta >= 30 {
+                        let should_count = !tracker.session_counted && total_session >= 15;
+                        if should_count {
+                            tracker.session_counted = true;
+                        }
+                        tracker.last_flushed_at = Some(now);
+                        flush_action = Some((pid, delta, total_session, should_count, false));
+                    }
+                }
+            } else if let (Some(pid), Some(started), Some(last_flush)) = (
+                tracker.tracking_profile_id.take(),
+                tracker.session_started_at.take(),
+                tracker.last_flushed_at.take(),
+            ) {
+                let delta = now.duration_since(last_flush).as_secs();
+                let total_session = now.duration_since(started).as_secs();
+                let should_count = !tracker.session_counted && total_session >= 15;
+                tracker.session_counted = false;
+                flush_action = Some((pid, delta, total_session, should_count, true));
+            }
+        }
+
+        if let Some((pid, delta, total_session, should_count, ended)) = flush_action {
+            self.persist_playtime_delta(&pid, delta, total_session, should_count);
+            if ended && total_session >= 15 {
+                let pname = self
+                    .store
+                    .get_profile_raw(&pid)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| pid.clone());
+                self.logger.info(
+                    "PLAYTIME_SESSION_ENDED",
+                    &format!("Sessão de jogo encerrada em \"{}\" (+{}s).", pname, total_session),
+                    Some(json!({ "profileId": pid, "sessionSeconds": total_session })),
+                );
+            }
+        }
+    }
+
+    pub fn flush_playtime_on_exit(&self) {
+        let now = Instant::now();
+        let flush_action = {
+            let mut tracker = self.playtime_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(pid), Some(started), Some(last_flush)) = (
+                tracker.tracking_profile_id.take(),
+                tracker.session_started_at.take(),
+                tracker.last_flushed_at.take(),
+            ) {
+                let delta = now.duration_since(last_flush).as_secs();
+                let total_session = now.duration_since(started).as_secs();
+                let should_count = !tracker.session_counted && total_session >= 15;
+                tracker.session_counted = false;
+                Some((pid, delta, total_session, should_count))
+            } else {
+                None
+            }
+        };
+        if let Some((pid, delta, total_session, should_count)) = flush_action {
+            self.persist_playtime_delta(&pid, delta, total_session, should_count);
+        }
+    }
+
+    fn live_playtime_snapshot(&self) -> (Option<String>, u64, u64) {
+        let tracker = self.playtime_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        match (
+            tracker.tracking_profile_id.as_ref(),
+            tracker.session_started_at,
+            tracker.last_flushed_at,
+        ) {
+            (Some(pid), Some(started), Some(last_flush)) => (
+                Some(pid.clone()),
+                now.duration_since(last_flush).as_secs(),
+                now.duration_since(started).as_secs(),
+            ),
+            _ => (None, 0, 0),
+        }
     }
 
     fn resolve_launcher_exe_from_parts(launcher_dir: &str, launcher_exe: &str) -> String {
@@ -1238,6 +1403,9 @@ impl SaveSwitcher {
             .and_then(|v| v.as_str())
             .unwrap_or("unconfigured");
 
+        let (playing_profile_id, live_unflushed_secs, live_session_secs) = self.live_playtime_snapshot();
+        let mut active_playtime_name: Option<String> = None;
+
         let mut profiles_json = Vec::new();
         for p in &raw_profiles {
             let save_dir = self.store.get_profile_save_dir(&p.id);
@@ -1266,6 +1434,15 @@ impl SaveSwitcher {
             let is_active = is_linked
                 || (status_type != "junction" && config.active_profile_id.as_deref() == Some(p.id.as_str()));
             let is_selected = config.selected_profile_id.as_deref() == Some(p.id.as_str());
+            let is_playing_now = playing_profile_id.as_deref() == Some(p.id.as_str());
+            if is_playing_now {
+                active_playtime_name = Some(p.name.clone());
+            }
+            let effective_playtime_secs = if is_playing_now {
+                p.playtime_seconds.saturating_add(live_unflushed_secs)
+            } else {
+                p.playtime_seconds
+            };
             let ach_dir = self.store.get_profile_achievements_dir(&p.id);
             let (ach_unlocked, ach_total) = if ach_dir.join(ACHIEVEMENTS_PROGRESS_FILE).is_file() {
                 count_achievements_progress(&ach_dir)
@@ -1295,6 +1472,11 @@ impl SaveSwitcher {
                 "lastUsedAt": p.last_used_at,
                 "disableTrueKeys": p.disable_true_keys,
                 "disableAchievements": p.disable_achievements,
+                "playtimeSeconds": effective_playtime_secs,
+                "playtimeSessions": p.playtime_sessions,
+                "lastSessionSeconds": if is_playing_now { live_session_secs } else { p.last_session_seconds },
+                "isPlayingNow": is_playing_now,
+                "currentSessionSeconds": if is_playing_now { live_session_secs } else { 0 },
                 "achievementsUnlocked": ach_unlocked,
                 "achievementsTotal": ach_total,
                 "saveDir": save_dir.to_string_lossy(),
@@ -1438,6 +1620,12 @@ impl SaveSwitcher {
             "trueKeysStatus": true_keys_status,
             "achievementsStatus": achievements_status,
             "dlcStatus": dlc_status,
+            "activePlaytime": {
+                "isPlaying": playing_profile_id.is_some(),
+                "profileId": playing_profile_id,
+                "profileName": active_playtime_name,
+                "currentSessionSeconds": live_session_secs
+            },
             "gameSaveStatus": game_status,
             "profiles": profiles_json,
             "backups": backups_json
@@ -1937,6 +2125,18 @@ impl SaveSwitcher {
             let now = Utc::now().to_rfc3339();
             let disable_true_keys = input.get("disableTrueKeys").and_then(|v| v.as_bool());
             let disable_achievements = input.get("disableAchievements").and_then(|v| v.as_bool());
+            let playtime_seconds = input
+                .get("playtimeSeconds")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let playtime_sessions = input
+                .get("playtimeSessions")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let last_session_seconds = input
+                .get("lastSessionSeconds")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             let profile = ProfileMeta {
                 id: id.clone(),
                 name: name.to_string(),
@@ -1949,6 +2149,9 @@ impl SaveSwitcher {
                 last_used_at: None,
                 disable_true_keys,
                 disable_achievements,
+                playtime_seconds,
+                playtime_sessions,
+                last_session_seconds,
             };
             self.store.save_profile_meta(&profile)?;
             if cfg.selected_profile_id.is_none() {
@@ -2031,6 +2234,13 @@ impl SaveSwitcher {
                 touched_achievements = Some(b);
             }
         }
+        if let Some(pt_secs) = input.get("playtimeSeconds").and_then(|v| v.as_u64()) {
+            profile.playtime_seconds = pt_secs;
+            let mut tracker = self.playtime_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if tracker.tracking_profile_id.as_deref() == Some(profile_id) {
+                tracker.last_flushed_at = Some(Instant::now());
+            }
+        }
         profile.updated_at = Utc::now().to_rfc3339();
         self.store.save_profile_meta(&profile)?;
         if touched_true_keys.is_some() || touched_achievements.is_some() {
@@ -2070,7 +2280,10 @@ impl SaveSwitcher {
             "sourceMode": "import",
             "sourceDir": src_save.to_string_lossy(),
             "disableTrueKeys": src.disable_true_keys,
-            "disableAchievements": src.disable_achievements
+            "disableAchievements": src.disable_achievements,
+            "playtimeSeconds": src.playtime_seconds,
+            "playtimeSessions": src.playtime_sessions,
+            "lastSessionSeconds": src.last_session_seconds
         }))?;
         if let Some(new_id) = res.get("profile").and_then(|p| p.get("id")).and_then(|v| v.as_str()) {
             let src_ach = self.store.get_profile_achievements_dir(profile_id);
@@ -2179,7 +2392,10 @@ impl SaveSwitcher {
                     "description": profile.description,
                     "color": profile.color,
                     "disableTrueKeys": profile.disable_true_keys,
-                    "disableAchievements": profile.disable_achievements
+                    "disableAchievements": profile.disable_achievements,
+                    "playtimeSeconds": profile.playtime_seconds,
+                    "playtimeSessions": profile.playtime_sessions,
+                    "lastSessionSeconds": profile.last_session_seconds
                 },
                 "saveFileCount": save_files,
                 "saveTotalBytes": save_bytes,
@@ -2475,6 +2691,22 @@ impl SaveSwitcher {
                 None
             };
 
+            let playtime_seconds = if is_package {
+                pkg_profile.and_then(|p| p.get("playtimeSeconds")).and_then(|v| v.as_u64()).unwrap_or(0)
+            } else {
+                0
+            };
+            let playtime_sessions = if is_package {
+                pkg_profile.and_then(|p| p.get("playtimeSessions")).and_then(|v| v.as_u64()).unwrap_or(0) as u32
+            } else {
+                0
+            };
+            let last_session_seconds = if is_package {
+                pkg_profile.and_then(|p| p.get("lastSessionSeconds")).and_then(|v| v.as_u64()).unwrap_or(0)
+            } else {
+                0
+            };
+
             let profile = ProfileMeta {
                 id: id.clone(),
                 name: final_name.clone(),
@@ -2487,6 +2719,9 @@ impl SaveSwitcher {
                 last_used_at: None,
                 disable_true_keys,
                 disable_achievements,
+                playtime_seconds,
+                playtime_sessions,
+                last_session_seconds,
             };
             self.store.save_profile_meta(&profile)?;
             let mut cfg = self.store.get_config();
@@ -2795,6 +3030,9 @@ impl SaveSwitcher {
                     last_used_at: None,
                     disable_true_keys: None,
                     disable_achievements: None,
+                    playtime_seconds: 0,
+                    playtime_sessions: 0,
+                    last_session_seconds: 0,
                 };
                 self.store.save_profile_meta(&profile)?;
                 self.logger.info("BACKUP_RESTORED_NEW_PROFILE", &format!("Backup restaurado como \"{}\".", name), None);
@@ -4020,6 +4258,7 @@ impl SaveSwitcher {
         }
 
         let launched = launch_executable(&launcher_exe, &cfg.launcher_dir, &cfg.launcher_args)?;
+        self.arm_playtime_tracker(profile_id);
         let exe_name = Path::new(&launcher_exe)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -4174,6 +4413,9 @@ impl SaveSwitcher {
                         last_used_at: None,
                         disable_true_keys: None,
                         disable_achievements: None,
+                        playtime_seconds: 0,
+                        playtime_sessions: 0,
+                        last_session_seconds: 0,
                     })?;
                     steps.push(format!("Save atual preservado como novo perfil \"{}\".", safe_name));
                 }

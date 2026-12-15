@@ -170,6 +170,8 @@
                   <span>•</span>
                   <span id="heroSize">0 B</span>
                   <span>•</span>
+                  <span id="heroPlaytime" title="Playtime estimado acumulado neste perfil">⏱️ 0m</span>
+                  <span>•</span>
                   <span id="heroLastModified">Sem arquivos</span>
                   <span>•</span>
                   <span id="heroLastUsed">Nunca jogado</span>
@@ -272,6 +274,10 @@
               <div class="ach-stat-box">
                 <span class="ach-stat-label">Troféus</span>
                 <strong class="ach-stat-value ach-stat-trophies" id="achStatTrophies">🥇 0 • 🥈 0 • 🥉 0</strong>
+              </div>
+              <div class="ach-stat-box">
+                <span class="ach-stat-label">Playtime Estimado</span>
+                <strong class="ach-stat-value" id="achStatPlaytime">⏱️ 0m</strong>
               </div>
             </div>
             <div class="ach-platinum-pill hidden" id="achPlatinumBadge">💎 PLATINA DESBLOQUEADA!</div>
@@ -653,6 +659,23 @@
           <input type="checkbox" id="pmDisableAchievements" />
           <span>🚫 Iniciar sem Achievements neste perfil</span>
         </label>
+
+        <div class="mt-12">
+          <label class="field-label">⏱️ Playtime estimado (opcional)</label>
+          <div class="playtime-input-row">
+            <label class="playtime-unit-box">
+              <input type="number" id="pmPlaytimeHours" min="0" max="99999" value="0" />
+              <span>horas</span>
+            </label>
+            <label class="playtime-unit-box">
+              <input type="number" id="pmPlaytimeMinutes" min="0" max="59" value="0" />
+              <span>minutos</span>
+            </label>
+          </div>
+          <div class="field-hint">
+            O SaveSwitcher soma automaticamente enquanto você joga com o app aberto. Ajuste aqui para somar horas já jogadas antes.
+          </div>
+        </div>
 
         <!-- Seção de origem (apenas ao criar) -->
         <div id="pmSourceSection">

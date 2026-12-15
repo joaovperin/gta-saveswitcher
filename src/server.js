@@ -150,10 +150,17 @@ function checkExistingInstance(port) {
 }
 
 function createServer(switcher, options = {}) {
-  const { autoShutdown = true } = options;
+  const { autoShutdown = true, trackPlaytime = autoShutdown } = options;
   let lastHeartbeat = Date.now();
   let hadClient = false;
   let closeTimer = null;
+  let playtimeTimer = null;
+  if (trackPlaytime) {
+    playtimeTimer = setInterval(() => {
+      switcher.tickPlaytimeTracker().catch(() => {});
+    }, 10000);
+    if (typeof playtimeTimer.unref === 'function') playtimeTimer.unref();
+  }
 
   const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url, 'http://127.0.0.1');
@@ -442,6 +449,14 @@ function createServer(switcher, options = {}) {
     }, 5000);
     watchdog.unref();
   }
+
+  server.on('close', () => {
+    if (playtimeTimer) {
+      clearInterval(playtimeTimer);
+      playtimeTimer = null;
+    }
+    try { switcher.flushPlaytimeOnExit(); } catch { /* ignore */ }
+  });
 
   return server;
 }

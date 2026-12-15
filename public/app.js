@@ -223,6 +223,17 @@ function formatBytes(bytes) {
   return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
 }
 
+function formatPlaytime(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (s === 0) return '0m';
+  if (s < 60) return '< 1m';
+  const totalMins = Math.floor(s / 60);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours === 0) return `${mins}m`;
+  return `${hours}h ${String(mins).padStart(2, '0')}m`;
+}
+
 // ========================
 // RENDERING
 // ========================
@@ -373,6 +384,15 @@ function renderHero() {
     profile.description || 'Sem observações cadastradas.';
   document.getElementById('heroFiles').textContent = `${profile.fileCount} arquivo(s)`;
   document.getElementById('heroSize').textContent = profile.formattedSize;
+  const heroPtEl = document.getElementById('heroPlaytime');
+  if (heroPtEl) {
+    const ptText = formatPlaytime(profile.playtimeSeconds);
+    const sessions = Number(profile.playtimeSessions) || 0;
+    heroPtEl.textContent = `⏱️ ${ptText}`;
+    heroPtEl.title = sessions > 0
+      ? `Playtime estimado: ${ptText} (${sessions} sessão(ões) rastreada(s))`
+      : `Playtime estimado: ${ptText} (edite no botão Editar do perfil)`;
+  }
   document.getElementById('heroLastModified').textContent = profile.latestMtimeIso
     ? `Save modificado: ${formatDate(profile.latestMtimeIso)}`
     : 'Save vazio';
@@ -381,6 +401,9 @@ function renderHero() {
     : 'Nunca jogado';
 
   const badges = [];
+  if (profile.isPlayingNow) {
+    badges.push(`<span class="badge badge-live">🟢 Jogando agora • ${escapeHtml(formatPlaytime(profile.currentSessionSeconds))}</span>`);
+  }
   if (profile.isLinked) {
     badges.push('<span class="badge badge-success">🔗 Linkado agora na pasta do jogo</span>');
   } else if (profile.isActive) {
@@ -630,16 +653,21 @@ function renderProfilesGrid() {
       ? '<span class="badge badge-warning">🚫 Sem Ach.</span>'
       : '';
 
+    const playingBadge = p.isPlayingNow
+      ? '<span class="badge badge-live">🟢 Jogando</span>'
+      : '';
+
     return `
       <div class="profile-card ${isSelected ? 'selected' : ''}" data-profile-id="${escapeHtml(p.id)}" style="--card-accent: ${escapeHtml(p.color || COLORS[0])}">
         <div class="profile-card-top">
           <div class="profile-card-title">${escapeHtml(p.name)}</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">${statusBadge}${achBadge}${tkBadge}${achOffBadge}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">${playingBadge}${statusBadge}${achBadge}${tkBadge}${achOffBadge}</div>
         </div>
         <div class="profile-card-desc">${escapeHtml(p.description || 'Sem notas')}</div>
         <div class="profile-card-stats">
           <span>📄 ${p.fileCount} arq.</span>
           <span>💾 ${escapeHtml(p.formattedSize)}</span>
+          <span title="Playtime estimado">⏱️ ${escapeHtml(formatPlaytime(p.playtimeSeconds))}</span>
           <span>🕒 ${p.latestMtimeIso ? formatDate(p.latestMtimeIso) : 'Vazio'}</span>
         </div>
         <div class="profile-card-actions">
@@ -887,6 +915,8 @@ function renderAchievementsTab() {
     document.getElementById('achStatScore').textContent = '0 / 1000 G';
     document.getElementById('achStatPercent').textContent = '0%';
     document.getElementById('achStatTrophies').textContent = '🥇 0 • 🥈 0 • 🥉 0';
+    const achPtEmpty = document.getElementById('achStatPlaytime');
+    if (achPtEmpty) achPtEmpty.textContent = '⏱️ 0m';
     document.getElementById('achProgressFill').style.width = '0%';
     document.getElementById('achPlatinumBadge')?.classList.add('hidden');
     listEl.innerHTML = '<div class="empty-state" style="grid-column: 1 / -1;">Crie ou selecione um perfil para visualizar as conquistas.</div>';
@@ -941,6 +971,11 @@ function renderAchievementsTab() {
   document.getElementById('achStatScore').textContent = `${earnedScore} / 1000 G`;
   document.getElementById('achStatPercent').textContent = `${pctTotal}%`;
   document.getElementById('achStatTrophies').textContent = `🥇 ${goldCount} • 🥈 ${silverCount} • 🥉 ${bronzeCount}`;
+  const achPtEl = document.getElementById('achStatPlaytime');
+  if (achPtEl) {
+    const viewingProfile = (appState?.profiles || []).find((p) => p.id === achViewingProfileId);
+    achPtEl.textContent = `⏱️ ${formatPlaytime(viewingProfile?.playtimeSeconds || 0)}`;
+  }
   document.getElementById('achProgressFill').style.width = `${pctTotal}%`;
   document.getElementById('achPlatinumBadge')?.classList.toggle('hidden', unlockedCount < totalCount);
 
@@ -1127,6 +1162,10 @@ function openCreateProfileModal() {
   if (pmTkNew) pmTkNew.checked = Boolean(appState?.config?.disableTrueKeys);
   const pmAchNew = document.getElementById('pmDisableAchievements');
   if (pmAchNew) pmAchNew.checked = Boolean(appState?.config?.disableAchievements);
+  const pmPtHNew = document.getElementById('pmPlaytimeHours');
+  const pmPtMNew = document.getElementById('pmPlaytimeMinutes');
+  if (pmPtHNew) { pmPtHNew.value = '0'; pmPtHNew.dataset.initialH = '0'; }
+  if (pmPtMNew) { pmPtMNew.value = '0'; pmPtMNew.dataset.initialM = '0'; }
   document.getElementById('pmSourceDir').value = '';
   document.getElementById('pmSourcePreview').classList.add('hidden');
   document.getElementById('pmSourceSection').classList.remove('hidden');
@@ -1156,6 +1195,13 @@ function openEditProfileModal(profileId) {
       ? profile.disableAchievements
       : Boolean(appState?.config?.disableAchievements);
   }
+  const totalMins = Math.floor((Number(profile.playtimeSeconds) || 0) / 60);
+  const initH = String(Math.floor(totalMins / 60));
+  const initM = String(totalMins % 60);
+  const pmPtHEdit = document.getElementById('pmPlaytimeHours');
+  const pmPtMEdit = document.getElementById('pmPlaytimeMinutes');
+  if (pmPtHEdit) { pmPtHEdit.value = initH; pmPtHEdit.dataset.initialH = initH; }
+  if (pmPtMEdit) { pmPtMEdit.value = initM; pmPtMEdit.dataset.initialM = initM; }
   document.getElementById('pmSourceSection').classList.add('hidden');
   document.getElementById('pmSubmitBtn').textContent = 'Salvar Alterações';
   renderColorPicker(profile.color || COLORS[0]);
@@ -1837,11 +1883,21 @@ function wireEvents() {
     const color = document.querySelector('#pmColorPicker .color-swatch.active')?.dataset.color || COLORS[0];
     const disableTrueKeys = Boolean(document.getElementById('pmDisableTrueKeys')?.checked);
     const disableAchievements = Boolean(document.getElementById('pmDisableAchievements')?.checked);
+    const pmPtH = document.getElementById('pmPlaytimeHours');
+    const pmPtM = document.getElementById('pmPlaytimeMinutes');
+    const hoursVal = Math.max(0, Math.floor(Number(pmPtH?.value) || 0));
+    const minsVal = Math.max(0, Math.min(59, Math.floor(Number(pmPtM?.value) || 0)));
+    const computedPlaytimeSeconds = hoursVal * 3600 + minsVal * 60;
+    const playtimeChanged = !pmPtH || String(hoursVal) !== pmPtH.dataset.initialH || String(minsVal) !== pmPtM?.dataset.initialM;
 
     if (editId) {
+      const updateBody = { name, description, color, disableTrueKeys, disableAchievements };
+      if (playtimeChanged) {
+        updateBody.playtimeSeconds = computedPlaytimeSeconds;
+      }
       const res = await api(`/api/profiles/${encodeURIComponent(editId)}`, {
         method: 'PUT',
-        body: { name, description, color, disableTrueKeys, disableAchievements },
+        body: updateBody,
         loadingMsg: 'Salvando perfil...'
       });
       if (res) {
@@ -1856,7 +1912,7 @@ function wireEvents() {
 
     const res = await api('/api/profiles', {
       method: 'POST',
-      body: { name, description, color, sourceMode, sourceDir, disableTrueKeys, disableAchievements },
+      body: { name, description, color, sourceMode, sourceDir, disableTrueKeys, disableAchievements, playtimeSeconds: computedPlaytimeSeconds },
       loadingMsg: 'Copiando arquivos de save para o AppData...'
     });
     if (res) {
@@ -2431,6 +2487,34 @@ function startHeartbeat() {
   setInterval(() => {
     fetch('/api/heartbeat', { method: 'POST' }).catch(() => {});
   }, 3000);
+
+  // Atualiza playtime ao vivo silenciosamente quando a aba está visível
+  setInterval(async () => {
+    if (document.hidden) return;
+    if (!document.querySelector('.modal-backdrop:not(.hidden)')) {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.ok && data.state) {
+          const prevPlaying = Boolean(appState?.activePlaytime?.isPlaying);
+          const nextPlaying = Boolean(data.state.activePlaytime?.isPlaying);
+          const prevPt = (appState?.profiles || []).map((p) => `${p.id}:${p.playtimeSeconds}`).join(',');
+          const nextPt = (data.state.profiles || []).map((p) => `${p.id}:${p.playtimeSeconds}`).join(',');
+          if (prevPlaying !== nextPlaying || prevPt !== nextPt) {
+            appState = data.state;
+            renderHero();
+            renderProfilesGrid();
+            if (document.getElementById('tab-achievements')?.classList.contains('active')) {
+              const achPtEl = document.getElementById('achStatPlaytime');
+              const viewing = (appState.profiles || []).find((p) => p.id === achViewingProfileId);
+              if (achPtEl && viewing) achPtEl.textContent = `⏱️ ${formatPlaytime(viewing.playtimeSeconds)}`;
+            }
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }, 15000);
 
   window.addEventListener('beforeunload', () => {
     if (navigator.sendBeacon) {

@@ -463,6 +463,13 @@ fn main() {
         Some(json!({ "dataDir": switcher.store.data_dir.to_string_lossy() })),
     );
 
+    // Monitor leve de playtime em background (verifica a cada 10s se o jogo está aberto)
+    let switcher_playtime = Arc::clone(&switcher);
+    std::thread::spawn(move || loop {
+        switcher_playtime.tick_playtime_tracker();
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    });
+
     let event_loop = EventLoop::new();
     let mut wb = WindowBuilder::new()
         .with_title(format!("GTA VI SaveSwitcher v{}", env!("CARGO_PKG_VERSION")))
@@ -523,6 +530,7 @@ fn main() {
         .build(&window)
         .expect("Falha ao inicializar WebView2 nativo");
 
+    let switcher_exit = Arc::clone(&switcher);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         if let Event::WindowEvent {
@@ -530,6 +538,7 @@ fn main() {
             ..
         } = event
         {
+            switcher_exit.flush_playtime_on_exit();
             *control_flow = ControlFlow::Exit;
         }
     });

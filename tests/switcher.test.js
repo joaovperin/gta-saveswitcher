@@ -845,4 +845,67 @@ test('Exportar e Importar Perfil (.zip): empacota save + achievements + metadado
   }
 });
 
+test('Playtime estimado por perfil: soma sessões automaticamente, permite edição manual e preserva no .zip', async () => {
+  const sb = makeTempSandbox();
+  try {
+    let running = [];
+    const switcher = new SaveSwitcher({
+      dataDir: sb.dataDir,
+      processDetector: async () => running,
+      launcherRunner: (exe, dir) => ({ pid: 5555, executable: exe, cwd: dir })
+    });
+    switcher.updateSettings({
+      gameSaveDir: sb.gameSaveDir,
+      launcherDir: sb.launcherDir,
+      switchMode: 'copy',
+      autoBackupBeforePlay: false
+    });
+
+    const { profile: pA } = await switcher.createProfile({
+      name: 'Campanha Principal',
+      sourceMode: 'import',
+      sourceDir: sb.importA,
+      playtimeSeconds: 3600 // 1h inicial manual
+    });
+
+    // Inicia jogo -> arma tracker
+    await switcher.playProfile(pA.id);
+    const t0 = 1_700_000_000_000;
+    switcher.armPlaytimeTracker(pA.id, t0);
+
+    // Jogo abriu em t0 + 2s
+    running = ['larp.exe'];
+    await switcher.tickPlaytimeTracker(t0 + 2000);
+
+    // Após 45s de jogo -> flush automático (>30s) soma +45s e conta 1 sessão
+    await switcher.tickPlaytimeTracker(t0 + 47000);
+    let stored = switcher.store.getProfileRaw(pA.id);
+    assert.equal(stored.playtimeSeconds, 3645);
+    assert.equal(stored.playtimeSessions, 1);
+
+    // Jogo fechou após mais 15s (sessão total de 60s) -> soma +15s finais
+    running = [];
+    await switcher.tickPlaytimeTracker(t0 + 62000);
+    stored = switcher.store.getProfileRaw(pA.id);
+    assert.equal(stored.playtimeSeconds, 3660);
+    assert.equal(stored.playtimeSessions, 1);
+    assert.equal(stored.lastSessionSeconds, 60);
+
+    // Edição manual por perfil (ex: ajustar para 5h 30m = 19800s)
+    switcher.updateProfile(pA.id, { playtimeSeconds: 19800 });
+    assert.equal(switcher.store.getProfileRaw(pA.id).playtimeSeconds, 19800);
+
+    // Clonar e Exportar/Importar .zip preservam o playtime
+    const { profile: cloned } = await switcher.duplicateProfile(pA.id);
+    assert.equal(cloned.playtimeSeconds, 19800);
+
+    const zipOut = path.join(sb.root, 'pt-share.zip');
+    await switcher.exportProfileZip(pA.id, zipOut);
+    const imp = await switcher.importProfileZip(zipOut);
+    assert.equal(imp.profile.playtimeSeconds, 19800);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 

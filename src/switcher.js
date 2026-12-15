@@ -567,6 +567,120 @@ class SaveSwitcher {
     this.processDetector = options.processDetector || detectRunningGameProcesses;
     this.launcherRunner = options.launcherRunner || launchExecutable;
     this.operationLock = false;
+    this.playtimeTracker = {
+      pendingProfileId: null,
+      pendingArmedAtMs: 0,
+      trackingProfileId: null,
+      sessionStartedAtMs: 0,
+      lastFlushedAtMs: 0,
+      sessionCounted: false
+    };
+  }
+
+  armPlaytimeTracker(profileId, nowMs = Date.now()) {
+    this.playtimeTracker.pendingProfileId = profileId || null;
+    this.playtimeTracker.pendingArmedAtMs = nowMs;
+  }
+
+  persistPlaytimeDelta(profileId, deltaSecs, sessionSecs, countSession) {
+    if (deltaSecs <= 0 && !countSession) return;
+    const profile = this.store.getProfileRaw(profileId);
+    if (!profile) return;
+    const next = {
+      ...profile,
+      playtimeSeconds: Math.max(0, Math.floor(Number(profile.playtimeSeconds) || 0)) + Math.max(0, Math.floor(deltaSecs)),
+      playtimeSessions: Math.max(0, Math.floor(Number(profile.playtimeSessions) || 0)) + (countSession ? 1 : 0),
+      lastSessionSeconds: sessionSecs > 0 ? Math.floor(sessionSecs) : Math.max(0, Math.floor(Number(profile.lastSessionSeconds) || 0))
+    };
+    this.store.saveProfileMeta(next);
+  }
+
+  async tickPlaytimeTracker(nowMs = Date.now()) {
+    const cfg = this.store.getConfig();
+    if (Array.isArray(cfg.launchers) && cfg.launchers.length > 0) {
+      this.syncSelectedLauncherToTopLevel(cfg);
+    }
+    let running = [];
+    try {
+      const detected = await this.processDetector(this.resolveLauncherExePath(cfg));
+      running = Array.isArray(detected) ? detected : [];
+    } catch {
+      running = [];
+    }
+    const isRunning = running.length > 0;
+    const t = this.playtimeTracker;
+
+    if (isRunning) {
+      if (!t.trackingProfileId) {
+        const pendingValid = t.pendingProfileId && (nowMs - t.pendingArmedAtMs) <= 180000;
+        let resolvedId = pendingValid ? t.pendingProfileId : null;
+        if (!resolvedId) {
+          const gs = this.inspectGameSaveStatus(cfg);
+          resolvedId = gs.linkedProfileId || cfg.activeProfileId || null;
+        }
+        if (resolvedId) {
+          t.trackingProfileId = resolvedId;
+          t.sessionStartedAtMs = nowMs;
+          t.lastFlushedAtMs = nowMs;
+          t.sessionCounted = false;
+          t.pendingProfileId = null;
+          t.pendingArmedAtMs = 0;
+        }
+      } else {
+        const deltaSecs = Math.max(0, Math.floor((nowMs - t.lastFlushedAtMs) / 1000));
+        const totalSessionSecs = Math.max(0, Math.floor((nowMs - t.sessionStartedAtMs) / 1000));
+        if (deltaSecs >= 30) {
+          const shouldCount = !t.sessionCounted && totalSessionSecs >= 15;
+          if (shouldCount) t.sessionCounted = true;
+          t.lastFlushedAtMs = nowMs;
+          this.persistPlaytimeDelta(t.trackingProfileId, deltaSecs, totalSessionSecs, shouldCount);
+        }
+      }
+    } else if (t.trackingProfileId) {
+      const pid = t.trackingProfileId;
+      const deltaSecs = Math.max(0, Math.floor((nowMs - t.lastFlushedAtMs) / 1000));
+      const totalSessionSecs = Math.max(0, Math.floor((nowMs - t.sessionStartedAtMs) / 1000));
+      const shouldCount = !t.sessionCounted && totalSessionSecs >= 15;
+      t.trackingProfileId = null;
+      t.sessionStartedAtMs = 0;
+      t.lastFlushedAtMs = 0;
+      t.sessionCounted = false;
+      this.persistPlaytimeDelta(pid, deltaSecs, totalSessionSecs, shouldCount);
+      if (totalSessionSecs >= 15) {
+        const prof = this.store.getProfileRaw(pid);
+        this.logger.info(
+          'PLAYTIME_SESSION_ENDED',
+          `Sessão de jogo encerrada em "${prof ? prof.name : pid}" (+${totalSessionSecs}s).`,
+          { profileId: pid, sessionSeconds: totalSessionSecs }
+        );
+      }
+    }
+  }
+
+  flushPlaytimeOnExit(nowMs = Date.now()) {
+    const t = this.playtimeTracker;
+    if (!t.trackingProfileId) return;
+    const pid = t.trackingProfileId;
+    const deltaSecs = Math.max(0, Math.floor((nowMs - t.lastFlushedAtMs) / 1000));
+    const totalSessionSecs = Math.max(0, Math.floor((nowMs - t.sessionStartedAtMs) / 1000));
+    const shouldCount = !t.sessionCounted && totalSessionSecs >= 15;
+    t.trackingProfileId = null;
+    t.sessionStartedAtMs = 0;
+    t.lastFlushedAtMs = 0;
+    t.sessionCounted = false;
+    this.persistPlaytimeDelta(pid, deltaSecs, totalSessionSecs, shouldCount);
+  }
+
+  getLivePlaytimeSnapshot(nowMs = Date.now()) {
+    const t = this.playtimeTracker;
+    if (!t.trackingProfileId || !t.sessionStartedAtMs) {
+      return { profileId: null, unflushedSecs: 0, sessionSecs: 0 };
+    }
+    return {
+      profileId: t.trackingProfileId,
+      unflushedSecs: Math.max(0, Math.floor((nowMs - t.lastFlushedAtMs) / 1000)),
+      sessionSecs: Math.max(0, Math.floor((nowMs - t.sessionStartedAtMs) / 1000))
+    };
   }
 
   /**
@@ -997,6 +1111,9 @@ class SaveSwitcher {
 
     const gameSaveStatus = this.inspectGameSaveStatus(config, rawProfiles);
 
+    const livePlaytime = this.getLivePlaytimeSnapshot();
+    let activePlaytimeName = null;
+
     const profiles = rawProfiles.map((p) => {
       const saveDir = this.store.getProfileSaveDir(p.id);
       const scan = fs.existsSync(saveDir) ? scanDirectory(saveDir, { ignoreMarker: true }) : {
@@ -1008,6 +1125,12 @@ class SaveSwitcher {
       const isLinked = gameSaveStatus.linkedProfileId === p.id;
       const isActive = isLinked || (gameSaveStatus.type !== 'junction' && config.activeProfileId === p.id);
       const isSelected = config.selectedProfileId === p.id;
+      const isPlayingNow = livePlaytime.profileId === p.id;
+      if (isPlayingNow) activePlaytimeName = p.name;
+      const basePlaytimeSecs = Math.max(0, Math.floor(Number(p.playtimeSeconds) || 0));
+      const effectivePlaytimeSecs = isPlayingNow
+        ? basePlaytimeSecs + livePlaytime.unflushedSecs
+        : basePlaytimeSecs;
       const achDir = this.store.getProfileAchievementsDir(p.id);
       let achStats = { unlocked: 0, total: ACHIEVEMENTS_TOTAL };
       if (fs.existsSync(path.join(achDir, ACHIEVEMENTS_PROGRESS_FILE))) {
@@ -1025,6 +1148,13 @@ class SaveSwitcher {
         ...p,
         disableTrueKeys: typeof p.disableTrueKeys === 'boolean' ? p.disableTrueKeys : null,
         disableAchievements: typeof p.disableAchievements === 'boolean' ? p.disableAchievements : null,
+        playtimeSeconds: effectivePlaytimeSecs,
+        playtimeSessions: Math.max(0, Math.floor(Number(p.playtimeSessions) || 0)),
+        lastSessionSeconds: isPlayingNow
+          ? livePlaytime.sessionSecs
+          : Math.max(0, Math.floor(Number(p.lastSessionSeconds) || 0)),
+        isPlayingNow,
+        currentSessionSeconds: isPlayingNow ? livePlaytime.sessionSecs : 0,
         achievementsUnlocked: achStats.unlocked,
         achievementsTotal: achStats.total,
         saveDir,
@@ -1116,6 +1246,12 @@ class SaveSwitcher {
         return inspectAchievementsStatus(config.launcherDir, config.gameSaveDir, selAchDir, effDisableAch);
       })(),
       dlcStatus: inspectDlcStatus(config.launcherDir),
+      activePlaytime: {
+        isPlaying: Boolean(livePlaytime.profileId),
+        profileId: livePlaytime.profileId,
+        profileName: activePlaytimeName,
+        currentSessionSeconds: livePlaytime.sessionSecs
+      },
       gameSaveStatus,
       profiles,
       backups: backups.map((b) => ({
@@ -1435,7 +1571,7 @@ class SaveSwitcher {
   /**
    * Cria um novo perfil copiando o save selecionado para %APPDATA%\GTAVISaveSwitcher\profiles\<id>\save.
    */
-  async createProfile({ name, description = '', color = '', sourceMode = 'import', sourceDir = '', disableTrueKeys = null, disableAchievements = null }) {
+  async createProfile({ name, description = '', color = '', sourceMode = 'import', sourceDir = '', disableTrueKeys = null, disableAchievements = null, playtimeSeconds = 0, playtimeSessions = 0, lastSessionSeconds = 0 }) {
     return this.withLock('criar um novo perfil', async () => {
       const cleanName = String(name || '').trim();
       if (!cleanName) {
@@ -1551,7 +1687,10 @@ class SaveSwitcher {
           updatedAt: now,
           lastUsedAt: null,
           disableTrueKeys: typeof disableTrueKeys === 'boolean' ? disableTrueKeys : null,
-          disableAchievements: typeof disableAchievements === 'boolean' ? disableAchievements : null
+          disableAchievements: typeof disableAchievements === 'boolean' ? disableAchievements : null,
+          playtimeSeconds: Math.max(0, Math.floor(Number(playtimeSeconds) || 0)),
+          playtimeSessions: Math.max(0, Math.floor(Number(playtimeSessions) || 0)),
+          lastSessionSeconds: Math.max(0, Math.floor(Number(lastSessionSeconds) || 0))
         };
 
         this.store.saveProfileMeta(profile);
@@ -1593,7 +1732,7 @@ class SaveSwitcher {
   /**
    * Atualiza metadados de um perfil existente.
    */
-  updateProfile(profileId, { name, description, color, disableTrueKeys, disableAchievements }) {
+  updateProfile(profileId, { name, description, color, disableTrueKeys, disableAchievements, playtimeSeconds }) {
     const profile = this.store.requireProfile(profileId);
     const next = { ...profile };
 
@@ -1641,6 +1780,12 @@ class SaveSwitcher {
       next.disableAchievements = disableAchievements;
       touchedAchievements = disableAchievements;
     }
+    if (playtimeSeconds !== undefined && playtimeSeconds !== null && Number.isFinite(Number(playtimeSeconds))) {
+      next.playtimeSeconds = Math.max(0, Math.floor(Number(playtimeSeconds)));
+      if (this.playtimeTracker.trackingProfileId === profileId) {
+        this.playtimeTracker.lastFlushedAtMs = Date.now();
+      }
+    }
     next.updatedAt = new Date().toISOString();
 
     this.store.saveProfileMeta(next);
@@ -1679,7 +1824,10 @@ class SaveSwitcher {
       sourceMode: 'import',
       sourceDir: sourceSaveDir,
       disableTrueKeys: typeof sourceProfile.disableTrueKeys === 'boolean' ? sourceProfile.disableTrueKeys : null,
-      disableAchievements: typeof sourceProfile.disableAchievements === 'boolean' ? sourceProfile.disableAchievements : null
+      disableAchievements: typeof sourceProfile.disableAchievements === 'boolean' ? sourceProfile.disableAchievements : null,
+      playtimeSeconds: Math.max(0, Math.floor(Number(sourceProfile.playtimeSeconds) || 0)),
+      playtimeSessions: Math.max(0, Math.floor(Number(sourceProfile.playtimeSessions) || 0)),
+      lastSessionSeconds: Math.max(0, Math.floor(Number(sourceProfile.lastSessionSeconds) || 0))
     });
     const srcAch = this.store.getProfileAchievementsDir(profileId);
     if (created?.profile?.id && fs.existsSync(srcAch)) {
@@ -1767,7 +1915,10 @@ class SaveSwitcher {
             description: profile.description || '',
             color: profile.color || PROFILE_COLORS[0],
             disableTrueKeys: typeof profile.disableTrueKeys === 'boolean' ? profile.disableTrueKeys : null,
-            disableAchievements: typeof profile.disableAchievements === 'boolean' ? profile.disableAchievements : null
+            disableAchievements: typeof profile.disableAchievements === 'boolean' ? profile.disableAchievements : null,
+            playtimeSeconds: Math.max(0, Math.floor(Number(profile.playtimeSeconds) || 0)),
+            playtimeSessions: Math.max(0, Math.floor(Number(profile.playtimeSessions) || 0)),
+            lastSessionSeconds: Math.max(0, Math.floor(Number(profile.lastSessionSeconds) || 0))
           },
           saveFileCount: saveScan.fileCount,
           saveTotalBytes: saveScan.totalBytes,
@@ -1950,7 +2101,10 @@ class SaveSwitcher {
             : null,
           disableAchievements: isPackage && typeof manifest.profile.disableAchievements === 'boolean'
             ? manifest.profile.disableAchievements
-            : null
+            : null,
+          playtimeSeconds: isPackage ? Math.max(0, Math.floor(Number(manifest.profile.playtimeSeconds) || 0)) : 0,
+          playtimeSessions: isPackage ? Math.max(0, Math.floor(Number(manifest.profile.playtimeSessions) || 0)) : 0,
+          lastSessionSeconds: isPackage ? Math.max(0, Math.floor(Number(manifest.profile.lastSessionSeconds) || 0)) : 0
         };
         this.store.saveProfileMeta(profile);
         this.store.updateConfig({ selectedProfileId: id });
@@ -3354,6 +3508,7 @@ class SaveSwitcher {
       }
 
       const launched = this.launcherRunner(launcherExePath, freshCfg.launcherDir, freshCfg.launcherArgs || '');
+      this.armPlaytimeTracker(profileId);
       let launcherLabel = path.basename(launcherExePath);
       if (freshCfg.selectedLauncherId && Array.isArray(freshCfg.launchers)) {
         const sel = freshCfg.launchers.find((l) => l.id === freshCfg.selectedLauncherId);
