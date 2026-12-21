@@ -1,5 +1,6 @@
 use crate::errors::AppError;
 use crate::fs_utils::*;
+use crate::local_achievements;
 use crate::logger::Logger;
 use crate::store::*;
 use crate::windows_ops::*;
@@ -208,6 +209,10 @@ fn detect_achievements_provider(dll_path: Option<&Path>) -> &'static str {
     if !p.is_file() {
         return "unknown";
     }
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name.starts_with(local_achievements::DLL_NAME) {
+        return "local";
+    }
     match fs::read(p) {
         Ok(bytes) => {
             if contains_subslice(&bytes, MERITLINE_MARKER) {
@@ -234,6 +239,7 @@ fn resolve_achievements_mods_dir(launcher_dir: &str) -> Option<PathBuf> {
     for candidate in [&root_mods, &bin_mods] {
         if candidate.join(ACHIEVEMENTS_DLL_NAME).is_file()
             || candidate.join(ACHIEVEMENTS_DISABLED_DLL_NAME).is_file()
+            || local_achievements::is_installed(candidate)
         {
             return Some(candidate.clone());
         }
@@ -245,6 +251,34 @@ fn resolve_achievements_mods_dir(launcher_dir: &str) -> Option<PathBuf> {
         return Some(bin_mods);
     }
     Some(root_mods)
+}
+
+/// A DLL de achievements da pasta `mods` e o nome dela quando pausada.
+fn achievements_dll_paths(mods_dir: &Path) -> (PathBuf, PathBuf) {
+    let active = mods_dir.join(ACHIEVEMENTS_DLL_NAME);
+    let disabled = mods_dir.join(ACHIEVEMENTS_DISABLED_DLL_NAME);
+    if !active.is_file() && !disabled.is_file() && local_achievements::is_installed(mods_dir) {
+        return (
+            mods_dir.join(local_achievements::DLL_NAME),
+            mods_dir.join(local_achievements::DISABLED_DLL_NAME),
+        );
+    }
+    (active, disabled)
+}
+
+fn has_achievements_progress(dir: &Path) -> bool {
+    dir.join(ACHIEVEMENTS_PROGRESS_FILE).is_file() || local_achievements::data_file(dir).is_file()
+}
+
+/// Onde está o progresso do perfil ativo enquanto a pasta do mod ainda não foi ligada a ele.
+fn live_achievements_dir(launcher_dir: &str, game_save_dir: &str) -> Option<PathBuf> {
+    resolve_meritline_achievements_dir()
+        .filter(|d| has_achievements_progress(d))
+        .or_else(|| resolve_game_achievements_dir(game_save_dir).filter(|d| has_achievements_progress(d)))
+        .or_else(|| {
+            resolve_achievements_mods_dir(launcher_dir)
+                .filter(|d| local_achievements::is_installed(d) && has_achievements_progress(d))
+        })
 }
 
 fn read_text_maybe_utf16(path: &Path) -> Option<String> {
@@ -261,9 +295,11 @@ fn read_text_maybe_utf16(path: &Path) -> Option<String> {
 
 fn parse_achievements_progress_entries(dir: &Path) -> Vec<(u32, u8, u64)> {
     let path = dir.join(ACHIEVEMENTS_PROGRESS_FILE);
-    let Some(text) = read_text_maybe_utf16(&path) else {
-        return Vec::new();
-    };
+    let mut text = read_text_maybe_utf16(&path).unwrap_or_default();
+    if let Some(local) = local_achievements::progress_text(dir) {
+        text.push('\n');
+        text.push_str(&local);
+    }
     let mut by_id: std::collections::BTreeMap<u32, (u8, u64)> = std::collections::BTreeMap::new();
     for line in text
         .trim_start_matches('\u{feff}')
@@ -360,8 +396,7 @@ fn inspect_achievements_status(
     let meritline_ach_dir = resolve_meritline_achievements_dir();
 
     let (installed, state, dll_path) = if let Some(ref mdir) = mods_dir {
-        let active = mdir.join(ACHIEVEMENTS_DLL_NAME);
-        let disabled = mdir.join(ACHIEVEMENTS_DISABLED_DLL_NAME);
+        let (active, disabled) = achievements_dll_paths(mdir);
         if active.is_file() {
             (true, "enabled", Some(active))
         } else if disabled.is_file() {
@@ -414,6 +449,21 @@ fn inspect_achievements_status(
         .map(|d| d.join("themes"))
         .or_else(|| meritline_ach_dir.as_ref().map(|d| d.join("themes")));
 
+    // Do mod Local Achievements: a pasta do perfil ou, antes do primeiro Play, a de mods.
+    let local_dir = profile_ach_dir
+        .filter(|d| local_achievements::data_file(d).is_file())
+        .or(mods_dir.as_deref())
+        .filter(|_| provider == "local");
+    let shortcut = local_dir.map(local_achievements::shortcut);
+    let (config_path, log_path, themes_dir) = match local_dir {
+        Some(d) => (
+            Some(local_achievements::data_file(d)),
+            Some(d.join(local_achievements::HOME).join(local_achievements::LOG_FILE)),
+            None,
+        ),
+        None => (config_path, log_path, themes_dir),
+    };
+
     let config_exists = config_path.as_ref().is_some_and(|p| p.is_file());
     let log_exists = log_path.as_ref().is_some_and(|p| p.is_file());
 
@@ -421,6 +471,7 @@ fn inspect_achievements_status(
         "installed": installed,
         "state": state,
         "provider": provider,
+        "shortcut": shortcut,
         "disableOnPlay": disable_on_play,
         "modsDir": mods_dir.map(|p| p.to_string_lossy().to_string()),
         "dllPath": dll_path.map(|p| p.to_string_lossy().to_string()),
@@ -447,7 +498,11 @@ fn copy_achievements_for_share(src: &Path, dst: &Path) -> Result<usize, AppError
     })?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name == ACHIEVEMENTS_LOG_FILE || name.ends_with(".tmp") {
+        if name == ACHIEVEMENTS_LOG_FILE
+            || name == local_achievements::LOG_FILE
+            || name.ends_with(".tmp")
+            || name.ends_with(".pak")
+        {
             continue;
         }
         let from = entry.path();
@@ -690,6 +745,11 @@ pub struct SaveSwitcher {
     pub logger: Logger,
     op_lock: Mutex<()>,
     playtime_tracker: Mutex<PlaytimeTracker>,
+    /// pids de jogo já olhados, e quando foi a última olhada.
+    recipe_watch: Mutex<(Option<Instant>, std::collections::HashSet<u32>)>,
+    cloud_gate: crate::cloud::UploadGate,
+    cloud_was_running: std::sync::atomic::AtomicBool,
+    cloud_exit_pending: Mutex<Option<Instant>>,
 }
 
 impl SaveSwitcher {
@@ -701,7 +761,116 @@ impl SaveSwitcher {
             logger,
             op_lock: Mutex::new(()),
             playtime_tracker: Mutex::new(PlaytimeTracker::default()),
+            recipe_watch: Mutex::new((None, Default::default())),
+            cloud_gate: crate::cloud::UploadGate::default(),
+            cloud_was_running: std::sync::atomic::AtomicBool::new(false),
+            cloud_exit_pending: Mutex::new(None),
         })
+    }
+
+    fn ludusavi_exe(&self, cfg: &AppConfig) -> Option<PathBuf> {
+        crate::cloud::locate_ludusavi(&cfg.ludusavi_path, &crate::cloud::default_candidates())
+    }
+
+    pub fn cloud_status(&self) -> Value {
+        let cfg = self.store.get_config();
+        let exe = self.ludusavi_exe(&cfg);
+        let remote = crate::cloud::ludusavi_config_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|t| crate::cloud::remote_configured(&t))
+            .unwrap_or(false);
+        json!({
+            "enabled": cfg.cloud_sync_enabled,
+            "ludusaviFound": exe.is_some(),
+            "ludusaviPath": exe.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            "remoteConfigured": remote,
+            "running": self.cloud_gate.is_busy(),
+            "last": cfg.last_cloud_sync,
+        })
+    }
+
+    /// Dispara backup + upload numa thread e volta na hora. O progresso aparece em `cloud_status`.
+    pub fn start_cloud_upload(self: &std::sync::Arc<Self>, reason: &str) -> Result<Value, AppError> {
+        let cfg = self.store.get_config();
+        let Some(exe) = self.ludusavi_exe(&cfg) else {
+            return Err(AppError::new(
+                "ERR_LUDUSAVI_NOT_FOUND",
+                "Ludusavi não encontrado",
+                "O YAGL não achou o ludusavi.exe.",
+            )
+            .with_suggestion("Instale com: winget install mtkennerly.ludusavi"));
+        };
+        if !self.cloud_gate.try_begin() {
+            return Ok(json!({ "ok": true, "busy": true, "started": false }));
+        }
+        let sw = std::sync::Arc::clone(self);
+        let reason = reason.to_string();
+        std::thread::spawn(move || {
+            let _gate = sw.cloud_gate.guard();
+            sw.run_cloud_upload(&exe, &reason);
+        });
+        Ok(json!({ "ok": true, "busy": false, "started": true }))
+    }
+
+    /// Corpo do envio (bloqueante). Só chamar com o gate tomado.
+    fn run_cloud_upload(&self, exe: &Path, reason: &str) {
+        let remote = crate::cloud::ludusavi_config_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|t| crate::cloud::remote_configured(&t))
+            .unwrap_or(false);
+        let outcome = if remote {
+            crate::cloud::run_backup(exe, std::time::Duration::from_secs(300))
+        } else {
+            crate::cloud::CloudOutcome::NoRemote
+        };
+
+        let last = LastCloudSync { at: Utc::now().to_rfc3339(), outcome: outcome.clone() };
+        {
+            let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = self.store.get_config();
+            next.last_cloud_sync = Some(last);
+            if let Err(e) = self.store.save_config(&next) {
+                self.logger.warn("CLOUD_SYNC_FAILED", &e.payload.message, None);
+            }
+        }
+        let meta = Some(json!({ "reason": reason, "outcome": outcome }));
+        match outcome {
+            crate::cloud::CloudOutcome::Uploaded | crate::cloud::CloudOutcome::NoChanges => {
+                self.logger.info("CLOUD_SYNC", "Perfis enviados pra nuvem (Ludusavi).", meta)
+            }
+            _ => self.logger.warn("CLOUD_SYNC_FAILED", "Envio pra nuvem não concluído.", meta),
+        }
+    }
+
+    /// Chamado pelo monitor de jogo (não bloqueia): só anota quando o jogo fechou.
+    fn cloud_tick(&self, is_running: bool, cfg: &AppConfig) {
+        use std::sync::atomic::Ordering;
+        let was = self.cloud_was_running.swap(is_running, Ordering::AcqRel);
+        let mut pending = self.cloud_exit_pending.lock().unwrap_or_else(|e| e.into_inner());
+        if is_running {
+            *pending = None;
+        } else if cfg.cloud_sync_enabled && crate::cloud::game_exit_edge(was, is_running) {
+            *pending = Some(Instant::now());
+        }
+    }
+
+    /// Depois do tick: se o jogo está fechado há 10 s+ e segue fechado, envia.
+    pub fn cloud_poll(self: &std::sync::Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        let is_running = self.cloud_was_running.load(Ordering::Acquire);
+        let due = {
+            let mut pending = self.cloud_exit_pending.lock().unwrap_or_else(|e| e.into_inner());
+            let due = crate::cloud::exit_upload_due(pending.map(|t| t.elapsed()), is_running);
+            if due {
+                *pending = None;
+            }
+            due
+        };
+        if due {
+            if let Err(e) = self.start_cloud_upload("game-exit") {
+                self.logger.warn("CLOUD_SYNC_FAILED", &e.payload.message, None);
+            }
+        }
     }
 
     pub fn arm_playtime_tracker(&self, profile_id: &str) {
@@ -814,6 +983,9 @@ impl SaveSwitcher {
                 );
             }
         }
+
+        // depois do playtime, pra o meta.json já ir atualizado
+        self.cloud_tick(is_running, &cfg);
     }
 
     pub fn flush_playtime_on_exit(&self) {
@@ -1118,6 +1290,8 @@ impl SaveSwitcher {
             created_at: now.clone(),
             updated_at: now,
             last_used_at: None,
+            direct_launch: None,
+            launch_mode: String::new(),
         };
 
         let select_after = input
@@ -1194,6 +1368,9 @@ impl SaveSwitcher {
         }
         if let Some(args) = input.get("launcherArgs").and_then(|v| v.as_str()) {
             next.launcher_args = args.trim().to_string();
+        }
+        if let Some(mode) = input.get("launchMode").and_then(|v| v.as_str()) {
+            next.launch_mode = if mode == "direct" { "direct".into() } else { String::new() };
         }
         if let Some(dtk) = input.get("disableTrueKeys").and_then(|v| v.as_bool()) {
             next.disable_true_keys = dtk;
@@ -1406,6 +1583,7 @@ impl SaveSwitcher {
         let (playing_profile_id, live_unflushed_secs, live_session_secs) = self.live_playtime_snapshot();
         let mut active_playtime_name: Option<String> = None;
 
+        let mod_library = crate::mods::list(&self.store.data_dir);
         let mut profiles_json = Vec::new();
         for p in &raw_profiles {
             let save_dir = self.store.get_profile_save_dir(&p.id);
@@ -1444,18 +1622,12 @@ impl SaveSwitcher {
                 p.playtime_seconds
             };
             let ach_dir = self.store.get_profile_achievements_dir(&p.id);
-            let (ach_unlocked, ach_total) = if ach_dir.join(ACHIEVEMENTS_PROGRESS_FILE).is_file() {
+            let (ach_unlocked, ach_total) = if has_achievements_progress(&ach_dir) {
                 count_achievements_progress(&ach_dir)
             } else if is_active {
-                if let Some(mdir) = resolve_meritline_achievements_dir()
-                    .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
-                {
-                    count_achievements_progress(&mdir)
-                } else {
-                    resolve_game_achievements_dir(&config.game_save_dir)
-                        .map(|d| count_achievements_progress(&d))
-                        .unwrap_or((0, ACHIEVEMENTS_TOTAL))
-                }
+                live_achievements_dir(&config.launcher_dir, &config.game_save_dir)
+                    .map(|d| count_achievements_progress(&d))
+                    .unwrap_or((0, ACHIEVEMENTS_TOTAL))
             } else {
                 (0, ACHIEVEMENTS_TOTAL)
             };
@@ -1486,7 +1658,11 @@ impl SaveSwitcher {
                 "latestMtimeIso": scan.latest_mtime_iso,
                 "isLinked": is_linked,
                 "isActive": is_active,
-                "isSelected": is_selected
+                "isSelected": is_selected,
+                "mods": mod_library
+                    .iter()
+                    .map(|m| (m.id.clone(), json!(p.mods.get(&m.id).copied().unwrap_or(m.default_on))))
+                    .collect::<serde_json::Map<String, Value>>()
             }));
         }
 
@@ -1554,7 +1730,16 @@ impl SaveSwitcher {
                 "gameSaveConfigured": l_save_configured,
                 "gameSaveExists": l_save_exists,
                 "gameSaveType": l_save_type,
-                "linkedProfileName": l_linked_profile_name
+                "linkedProfileName": l_linked_profile_name,
+                "modsDir": crate::mods::slot_dir(Path::new(l.launcher_dir.trim()), "mods").to_string_lossy(),
+                "pluginsDir": crate::mods::slot_dir(Path::new(l.launcher_dir.trim()), "plugins").to_string_lossy(),
+                "launchMode": if l.launch_mode == "direct" { "direct" } else { "launcher" },
+                "directLaunch": l.direct_launch.as_ref().map(|d| json!({
+                    "exe": d.exe,
+                    "capturedAt": d.captured_at,
+                    "vars": d.env.len(),
+                    "exeExists": Path::new(&d.exe).exists()
+                }))
             }));
         }
 
@@ -1628,7 +1813,11 @@ impl SaveSwitcher {
             },
             "gameSaveStatus": game_status,
             "profiles": profiles_json,
-            "backups": backups_json
+            "backups": backups_json,
+            "mods": self.mods_state(&config, &mod_library),
+            "gameRunning": self.running_and_learn(&resolved_exe),
+            "photos": self.list_photos(),
+            "photosDir": self.photos_dir().to_string_lossy()
         }))
     }
 
@@ -1837,8 +2026,37 @@ impl SaveSwitcher {
             next.auto_backup_before_play = ab;
         }
 
+        if let Some(sd) = input.get("steamDeck").and_then(|v| v.as_bool()) {
+            next.steam_deck = sd;
+        }
+        if let Some(r) = input.get("steamDeckResolution").and_then(|v| v.as_str()) {
+            next.steam_deck_resolution = crate::resolution::normalize_resolution(r).ok_or_else(|| {
+                AppError::new(
+                    "ERR_INVALID_CONFIG",
+                    "Resolução do Steam Deck inválida",
+                    &format!("\"{}\" não é uma resolução. Use LARGURAxALTURA, por exemplo 1280x800.", r.trim()),
+                )
+            })?;
+        }
+        if let Some(m) = input.get("steamDeckUpscalerMode").and_then(|v| v.as_str()) {
+            next.steam_deck_upscaler_mode = crate::resolution::normalize_upscaler_mode(m).ok_or_else(|| {
+                AppError::new(
+                    "ERR_INVALID_CONFIG",
+                    "Modo do DLSS inválido",
+                    &format!("\"{}\" não é um modo do upscaler.", m.trim()),
+                )
+            })?;
+        }
         if let Some(da) = input.get("disableAds").and_then(|v| v.as_bool()) {
             next.disable_ads = da;
+        }
+
+        if let Some(cs) = input.get("cloudSyncEnabled").and_then(|v| v.as_bool()) {
+            next.cloud_sync_enabled = cs;
+        }
+
+        if let Some(lp) = input.get("ludusaviPath").and_then(|v| v.as_str()) {
+            next.ludusavi_path = lp.trim().to_string();
         }
 
         if let Some(mb) = input.get("maxAutoBackups").and_then(|v| v.as_u64()) {
@@ -2152,6 +2370,7 @@ impl SaveSwitcher {
                 playtime_seconds,
                 playtime_sessions,
                 last_session_seconds,
+                mods: Default::default(),
             };
             self.store.save_profile_meta(&profile)?;
             if cfg.selected_profile_id.is_none() {
@@ -2354,25 +2573,28 @@ impl SaveSwitcher {
             if is_active
                 && !ach_src
                     .as_ref()
-                    .is_some_and(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
+                    .is_some_and(|d| has_achievements_progress(d))
             {
-                if let Some(mdir) = resolve_meritline_achievements_dir()
-                    .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
-                {
-                    ach_src = Some(mdir);
-                } else if let Some(gdir) = resolve_game_achievements_dir(&cfg.game_save_dir)
-                    .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
-                {
-                    ach_src = Some(gdir);
+                if let Some(live) = live_achievements_dir(&cfg.launcher_dir, &cfg.game_save_dir) {
+                    ach_src = Some(live);
                 }
             }
+            // A pasta `mods` tem mais que o progresso: dela sai só a do Local Achievements.
+            let from_mods = ach_src.is_some() && ach_src == resolve_achievements_mods_dir(&cfg.launcher_dir);
 
             let mut ach_files_copied = 0usize;
             let mut ach_unlocked = 0usize;
             let mut ach_total = ACHIEVEMENTS_TOTAL;
             if let Some(ref src_ach) = ach_src {
                 let staging_ach = staging_dir.join("achievements");
-                ach_files_copied = copy_achievements_for_share(src_ach, &staging_ach)?;
+                ach_files_copied = if from_mods {
+                    copy_achievements_for_share(
+                        &src_ach.join(local_achievements::HOME),
+                        &staging_ach.join(local_achievements::HOME),
+                    )?
+                } else {
+                    copy_achievements_for_share(src_ach, &staging_ach)?
+                };
                 if ach_files_copied == 0 {
                     let _ = fs::remove_dir_all(&staging_ach);
                 } else {
@@ -2722,6 +2944,7 @@ impl SaveSwitcher {
                 playtime_seconds,
                 playtime_sessions,
                 last_session_seconds,
+                mods: Default::default(),
             };
             self.store.save_profile_meta(&profile)?;
             let mut cfg = self.store.get_config();
@@ -2828,6 +3051,14 @@ impl SaveSwitcher {
                         }
                     }
                 }
+            }
+        }
+
+        let mut launcher_dirs: Vec<String> = cfg.launchers.iter().map(|l| l.launcher_dir.clone()).collect();
+        launcher_dirs.push(cfg.launcher_dir.clone());
+        for dir in launcher_dirs {
+            if let Some(mods_dir) = resolve_achievements_mods_dir(&dir) {
+                local_achievements::detach(&mods_dir, &profile_ach)?;
             }
         }
 
@@ -3033,6 +3264,7 @@ impl SaveSwitcher {
                     playtime_seconds: 0,
                     playtime_sessions: 0,
                     last_session_seconds: 0,
+                    mods: Default::default(),
                 };
                 self.store.save_profile_meta(&profile)?;
                 self.logger.info("BACKUP_RESTORED_NEW_PROFILE", &format!("Backup restaurado como \"{}\".", name), None);
@@ -3523,7 +3755,16 @@ impl SaveSwitcher {
     pub fn switch_profile(&self, profile_id: &str, input: &Value) -> Result<Value, AppError> {
         let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.apply_requested_launcher_override(input)?;
-        self.switch_profile_unlocked(profile_id, input, "PRE_SWITCH")
+        let mut res = self.switch_profile_unlocked(profile_id, input, "PRE_SWITCH")?;
+        if !res.get("requiresConfirmation").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let cfg = self.store.get_config();
+            if let Some(step) = self.apply_mods_unlocked(&cfg, profile_id, false)? {
+                if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                    steps.push(json!(step));
+                }
+            }
+        }
+        Ok(res)
     }
 
     fn apply_truekeys_preference(
@@ -3686,8 +3927,7 @@ impl SaveSwitcher {
         let Some(mods_dir) = resolve_achievements_mods_dir(&cfg.launcher_dir) else {
             return Ok(None);
         };
-        let active_dll = mods_dir.join(ACHIEVEMENTS_DLL_NAME);
-        let disabled_dll = mods_dir.join(ACHIEVEMENTS_DISABLED_DLL_NAME);
+        let (active_dll, disabled_dll) = achievements_dll_paths(&mods_dir);
         let active_exists = active_dll.is_file();
         let disabled_exists = disabled_dll.is_file();
 
@@ -3701,13 +3941,17 @@ impl SaveSwitcher {
         let is_meritline = provider == "meritline";
         let mod_label = if is_meritline {
             "Meritline Achievements"
+        } else if provider == "local" {
+            "Local Achievements"
         } else {
             "Achievements"
         };
         let shortcut_label = if is_meritline {
-            "PS / Guide / Ctrl+Shift+F8"
+            "PS / Guide / Ctrl+Shift+F8".to_string()
+        } else if provider == "local" {
+            format!("{} no jogo", local_achievements::shortcut(&mods_dir))
         } else {
-            "F11 no jogo"
+            "F11 no jogo".to_string()
         };
 
         match (active_exists, disabled_exists, disable_achievements) {
@@ -3720,7 +3964,7 @@ impl SaveSwitcher {
                                 "ERR_GAME_RUNNING",
                                 "Feche o jogo para alternar o mod de Achievements",
                                 format!(
-                                    "Processo(s) em execução: {}. Não é possível desativar Achievements.dll com o jogo aberto.",
+                                    "Processo(s) em execução: {}. Não é possível desativar o mod de Achievements com o jogo aberto.",
                                     running.join(", ")
                                 ),
                             )
@@ -3734,11 +3978,11 @@ impl SaveSwitcher {
                     let _ = fs::remove_file(&disabled_dll);
                 }
                 fs::rename(&active_dll, &disabled_dll).map_err(|e| {
-                    AppError::from_io(e, "pausar Achievements.dll", Some(&active_dll.to_string_lossy()))
+                    AppError::from_io(e, "pausar o mod de Achievements", Some(&active_dll.to_string_lossy()))
                 })?;
                 self.logger.info(
                     "ACHIEVEMENTS_DISABLED",
-                    &format!("Mod {} desativado temporariamente (Achievements.dll.disabled).", mod_label),
+                    &format!("Mod {} desativado temporariamente (.dll.disabled).", mod_label),
                     Some(json!({ "modsDir": mods_dir.to_string_lossy(), "provider": provider })),
                 );
                 Ok(Some(format!("🚫 {} desativado para esta sessão", mod_label)))
@@ -3752,7 +3996,7 @@ impl SaveSwitcher {
                                 "ERR_GAME_RUNNING",
                                 "Feche o jogo para alternar o mod de Achievements",
                                 format!(
-                                    "Processo(s) em execução: {}. Não é possível reativar Achievements.dll com o jogo aberto.",
+                                    "Processo(s) em execução: {}. Não é possível reativar o mod de Achievements com o jogo aberto.",
                                     running.join(", ")
                                 ),
                             )
@@ -3763,11 +4007,11 @@ impl SaveSwitcher {
                     }
                 }
                 fs::rename(&disabled_dll, &active_dll).map_err(|e| {
-                    AppError::from_io(e, "reativar Achievements.dll", Some(&disabled_dll.to_string_lossy()))
+                    AppError::from_io(e, "reativar o mod de Achievements", Some(&disabled_dll.to_string_lossy()))
                 })?;
                 self.logger.info(
                     "ACHIEVEMENTS_ENABLED",
-                    &format!("Mod {} reativado (Achievements.dll).", mod_label),
+                    &format!("Mod {} reativado.", mod_label),
                     Some(json!({ "modsDir": mods_dir.to_string_lossy(), "provider": provider })),
                 );
                 Ok(Some(format!("🏆 {} ativado ({})", mod_label, shortcut_label)))
@@ -3775,6 +4019,53 @@ impl SaveSwitcher {
             (false, true, true) => Ok(Some(format!("🚫 {} mantido desativado", mod_label))),
             (true, _, false) => Ok(Some(format!("🏆 {} ativo ({})", mod_label, shortcut_label))),
             _ => Ok(None),
+        }
+    }
+
+    /// Liga a pasta do mod Local Achievements ao perfil. Uma falha aqui não desfaz a troca do save.
+    fn sync_local_achievements(
+        &self,
+        cfg: &AppConfig,
+        target_profile: &ProfileMeta,
+        previous_profile_id: Option<&str>,
+    ) -> Option<String> {
+        let mods_dir = resolve_achievements_mods_dir(&cfg.launcher_dir)?;
+        let target = self.store.get_profile_achievements_dir(&target_profile.id);
+        let junction_mode = cfg.switch_mode == "junction";
+        if !local_achievements::is_installed(&mods_dir)
+            || (junction_mode && local_achievements::is_linked(&mods_dir, &target))
+        {
+            return None;
+        }
+        if !detect_running_game_processes(&self.resolve_launcher_exe(cfg)).is_empty() {
+            self.logger.warn(
+                "LOCAL_ACHIEVEMENTS_SKIPPED",
+                "Jogo aberto: a pasta do Local Achievements não foi trocada.",
+                None,
+            );
+            return Some("⚠️ Local Achievements não foi trocado porque o jogo está aberto".into());
+        }
+        let previous = previous_profile_id
+            .filter(|id| self.store.get_profile_raw(id).is_some())
+            .map(|id| self.store.get_profile_achievements_dir(id));
+        match local_achievements::activate(&mods_dir, &target, previous.as_deref(), junction_mode) {
+            Ok(true) => {
+                self.logger.info(
+                    "LOCAL_ACHIEVEMENTS_LINKED",
+                    &format!("Progresso do Local Achievements isolado para \"{}\".", target_profile.name),
+                    Some(json!({
+                        "modsDir": mods_dir.to_string_lossy(),
+                        "profileAchievementsDir": target.to_string_lossy()
+                    })),
+                );
+                Some(format!("🏆 Local Achievements isolado para \"{}\"", target_profile.name))
+            }
+            Ok(false) => None,
+            Err(err) => {
+                self.logger
+                    .warn("LOCAL_ACHIEVEMENTS_FAILED", &err.payload.message, Some(err.to_response_json()));
+                Some(format!("⚠️ Local Achievements não foi isolado: {}", err.payload.message))
+            }
         }
     }
 
@@ -3927,6 +4218,28 @@ impl SaveSwitcher {
             Self::sync_selected_launcher_to_top_level(&mut cfg);
         }
         let status = inspect_achievements_status(&cfg.launcher_dir, &cfg.game_save_dir, None, false);
+        if status.get("provider").and_then(|v| v.as_str()) == Some("local") {
+            let path = cfg
+                .selected_profile_id
+                .as_deref()
+                .map(|id| local_achievements::data_file(&self.store.get_profile_achievements_dir(id)))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    resolve_achievements_mods_dir(&cfg.launcher_dir).map(|d| local_achievements::data_file(&d))
+                })
+                .filter(|p| p.is_file())
+                .ok_or_else(|| {
+                    AppError::new(
+                        "ERR_ACHIEVEMENTS_DIR_NOT_FOUND",
+                        "Arquivo do Local Achievements ainda não existe",
+                        "Abra o jogo uma vez com o mod Local Achievements para gerar o local_achievements.txt.",
+                    )
+                    .with_status(404)
+                })?;
+            let path_str = path.to_string_lossy().to_string();
+            open_file_default(&path_str)?;
+            return Ok(path_str);
+        }
         let is_meritline = status.get("provider").and_then(|v| v.as_str()) == Some("meritline");
         let target_dir = cfg
             .selected_profile_id
@@ -3987,6 +4300,15 @@ impl SaveSwitcher {
             Self::sync_selected_launcher_to_top_level(&mut cfg);
         }
         let mut candidates = Vec::new();
+        if let Some(mods_dir) =
+            resolve_achievements_mods_dir(&cfg.launcher_dir).filter(|d| local_achievements::is_installed(d))
+        {
+            let log = Path::new(local_achievements::HOME).join(local_achievements::LOG_FILE);
+            if let Some(ref pid) = cfg.selected_profile_id {
+                candidates.push(self.store.get_profile_achievements_dir(pid).join(&log));
+            }
+            candidates.push(mods_dir.join(&log));
+        }
         if let Some(ref pid) = cfg.selected_profile_id {
             candidates.push(self.store.get_profile_achievements_dir(pid).join(ACHIEVEMENTS_LOG_FILE));
         }
@@ -4032,15 +4354,9 @@ impl SaveSwitcher {
 
         let profile_ach_dir = self.store.get_profile_achievements_dir(&profile.id);
         let mut progress_dir = profile_ach_dir.clone();
-        if !profile_ach_dir.join(ACHIEVEMENTS_PROGRESS_FILE).is_file() && is_active {
-            if let Some(mdir) = resolve_meritline_achievements_dir()
-                .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
-            {
-                progress_dir = mdir;
-            } else if let Some(gdir) = resolve_game_achievements_dir(&cfg.game_save_dir)
-                .filter(|d| d.join(ACHIEVEMENTS_PROGRESS_FILE).is_file())
-            {
-                progress_dir = gdir;
+        if !has_achievements_progress(&profile_ach_dir) && is_active {
+            if let Some(live) = live_achievements_dir(&cfg.launcher_dir, &cfg.game_save_dir) {
+                progress_dir = live;
             }
         }
 
@@ -4112,41 +4428,6 @@ impl SaveSwitcher {
             "pinned": pinned,
             "pinnedIds": pinned_ids
         }))
-    }
-
-    fn ensure_dlcs_enabled_for_launcher(&self, launcher_dir: &str) -> Option<String> {
-        let trimmed = launcher_dir.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let base = Path::new(trimmed);
-        if !base.is_dir() || (!base.join("options.ini").is_file() && !base.join("bin").is_dir()) {
-            return None;
-        }
-        let before = inspect_dlc_status(trimmed);
-        if before.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return None;
-        }
-        let options_path = base.join("options.ini");
-        let extra_env_path = base.join("bin").join("extra-env.txt");
-        if let Err(err) = update_options_ini_licenses(&options_path, true) {
-            self.logger.warn("DLC_APPLY_FAILED", &err.payload.message, None);
-            return None;
-        }
-        if let Err(err) = update_extra_env_owned(&extra_env_path, true) {
-            self.logger.warn("DLC_APPLY_FAILED", &err.payload.message, None);
-            return None;
-        }
-        self.logger.info(
-            "DLC_ENABLED",
-            "DLCs ativadas automaticamente em options.ini (licenses = all) e bin\\extra-env.txt (LARP_OWNED).",
-            Some(json!({
-                "launcherDir": trimmed,
-                "optionsPath": options_path.to_string_lossy(),
-                "extraEnvPath": extra_env_path.to_string_lossy()
-            })),
-        );
-        Some("🎁 DLCs garantidas em options.ini e bin\\extra-env.txt".into())
     }
 
     pub fn set_dlc_enabled(&self, enabled: bool) -> Result<Value, AppError> {
@@ -4251,13 +4532,52 @@ impl SaveSwitcher {
             }
         }
 
-        if let Some(dlc_step) = self.ensure_dlcs_enabled_for_launcher(&cfg.launcher_dir) {
+        if let Some(step) = self.apply_mods_unlocked(&cfg, profile_id, false)? {
             if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
-                steps.push(json!(dlc_step));
+                steps.push(json!(step));
             }
         }
 
-        let launched = launch_executable(&launcher_exe, &cfg.launcher_dir, &cfg.launcher_args)?;
+        // DLCs: não mexemos em options.ini / extra-env.txt ao jogar. Só o botão de DLC
+        // (set_dlc_enabled) escreve esses arquivos, quando a pessoa pede.
+
+        let deck = crate::resolution::Deck {
+            resolution: crate::resolution::normalize_resolution(&cfg.steam_deck_resolution)
+                .unwrap_or_else(|| crate::resolution::DEFAULT_RESOLUTION.into()),
+            upscaler_mode: crate::resolution::normalize_upscaler_mode(&cfg.steam_deck_upscaler_mode).unwrap_or_default(),
+        };
+        let launcher_dir = Path::new(cfg.launcher_dir.trim());
+        let settings_ini = crate::resolution::settings_ini(launcher_dir, &cfg.game_save_dir);
+        match crate::resolution::apply(launcher_dir, &settings_ini, cfg.steam_deck.then_some(&deck)) {
+            Ok(Some(step)) => {
+                self.logger.info("STEAM_DECK", &step, None);
+                if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                    steps.push(json!(step));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(AppError::new("ERR_STEAM_DECK", "Não consegui mudar a resolução (Steam Deck)", e)
+                    .with_suggestion("Feche o jogo e o launcher e tente de novo."));
+            }
+        }
+
+        let mut direct_note: Option<String> = None;
+        let launched = match self.try_direct_launch(&cfg) {
+            Some(Ok((name, pid))) => {
+                direct_note = Some(format!("Jogo aberto direto, sem o launcher: {}", name));
+                self.logger.info("GAME_LAUNCHED_DIRECT", &format!("{} aberto direto (pid {}).", name, pid), None);
+                json!({ "pid": pid, "direct": true })
+            }
+            Some(Err(e)) => {
+                self.logger.warn("GAME_LAUNCH_DIRECT_FAILED", &format!("Não abri direto ({}); usando o launcher.", e), None);
+                if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                    steps.push(json!(format!("Não deu para abrir direto ({}): fui pelo launcher.", e)));
+                }
+                launch_executable(&launcher_exe, &cfg.launcher_dir, &cfg.launcher_args)?
+            }
+            None => launch_executable(&launcher_exe, &cfg.launcher_dir, &cfg.launcher_args)?,
+        };
         self.arm_playtime_tracker(profile_id);
         let exe_name = Path::new(&launcher_exe)
             .file_name()
@@ -4272,7 +4592,7 @@ impl SaveSwitcher {
             let _ = self.store.save_config(&cfg);
         }
         if let Some(steps) = res.get_mut("steps").and_then(|v| v.as_array_mut()) {
-            steps.push(json!(format!("Launcher iniciado: {}", launcher_label)));
+            steps.push(json!(direct_note.clone().unwrap_or_else(|| format!("Launcher iniciado: {}", launcher_label))));
         }
         if let Some(obj) = res.as_object_mut() {
             obj.insert("launched".into(), launched);
@@ -4416,6 +4736,7 @@ impl SaveSwitcher {
                         playtime_seconds: 0,
                         playtime_sessions: 0,
                         last_session_seconds: 0,
+                        mods: Default::default(),
                     })?;
                     steps.push(format!("Save atual preservado como novo perfil \"{}\".", safe_name));
                 }
@@ -4523,6 +4844,9 @@ impl SaveSwitcher {
         )? {
             steps.push(ach_step);
         }
+        if let Some(step) = self.sync_local_achievements(&cfg, &target_profile, previous_profile_id.as_deref()) {
+            steps.push(step);
+        }
 
         target_profile.last_used_at = Some(now_iso.clone());
         target_profile.updated_at = now_iso.clone();
@@ -4567,5 +4891,483 @@ fn describe_backup_reason(reason: &str, profile_name: &str) -> String {
         "PRE_RESTORE" => "Backup de segurança antes de restaurar outro backup".into(),
         "POST_SESSION" => format!("Backup pós-sessão de \"{}\"", profile_name),
         _ => format!("Backup ({}) de \"{}\"", reason, profile_name),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Biblioteca de mods (ver mods.rs) e fechar o jogo.
+// ---------------------------------------------------------------------------
+impl SaveSwitcher {
+    fn mods_error(e: String) -> AppError {
+        AppError::new("ERR_MODS", "Não deu pra mexer nos mods", e)
+            .with_suggestion("Feche o jogo e tente de novo. Nada foi apagado: o que sai da build fica na biblioteca ou em .saveswitcher-mods-backup, dentro da build.")
+    }
+
+    fn require_mod(&self, id: &str) -> Result<crate::mods::ModMeta, AppError> {
+        crate::mods::get(&self.store.data_dir, id).ok_or_else(|| {
+            AppError::new("ERR_MOD_NOT_FOUND", "Mod não encontrado", format!("O mod \"{}\" não está na biblioteca.", id))
+                .with_status(404)
+        })
+    }
+
+    fn fail_if_game_running(&self, cfg: &AppConfig) -> Result<(), AppError> {
+        let running = detect_running_game_processes(&self.resolve_launcher_exe(cfg));
+        if running.is_empty() {
+            return Ok(());
+        }
+        Err(AppError::new(
+            "ERR_GAME_RUNNING",
+            "O jogo está aberto",
+            format!("{} está rodando. Com o jogo aberto as DLLs ficam presas.", running.join(", ")),
+        )
+        .with_status(409)
+        .with_suggestion("Feche o jogo (tem o botão Fechar jogo na tela Jogar) e tente de novo."))
+    }
+
+    pub(crate) fn mods_state(&self, cfg: &AppConfig, library: &[crate::mods::ModMeta]) -> Value {
+        let data = &self.store.data_dir;
+        let build = cfg.launcher_dir.trim();
+        let build_ok = !build.is_empty() && Path::new(build).is_dir();
+        let list: Vec<Value> = library
+            .iter()
+            .map(|m| {
+                let (files, bytes) = crate::mods::size_of(data, m);
+                let lib = crate::mods::files_dir(data, &m.id);
+                let binaries: Vec<String> = crate::mods::walk(&lib)
+                    .into_iter()
+                    .filter(|r| crate::mods::is_binary(r))
+                    .map(|r| r.to_string_lossy().to_string())
+                    .collect();
+                json!({
+                    "id": m.id,
+                    "name": m.name,
+                    "description": m.description,
+                    "slot": m.slot,
+                    "key": m.key,
+                    "defaultOn": m.default_on,
+                    "source": m.source,
+                    "addedAt": m.added_at,
+                    "updatedAt": m.updated_at,
+                    "fileCount": files,
+                    "sizeBytes": bytes,
+                    "formattedSize": format_bytes(bytes),
+                    "binaries": binaries,
+                    "fingerprint": crate::mods::library_fingerprint(data, m),
+                    "configFile": crate::mods::config_file(data, m).map(|p| p.to_string_lossy().to_string()),
+                    "folder": lib.to_string_lossy(),
+                    "inBuild": if build_ok { crate::mods::status_in(data, Path::new(build), m) } else { "off" }
+                })
+            })
+            .collect();
+        json!(list)
+    }
+
+    fn profile_mod_plan(&self, profile_id: &str) -> Vec<(crate::mods::ModMeta, bool)> {
+        let chosen = self
+            .store
+            .get_profile_raw(profile_id)
+            .map(|p| p.mods)
+            .unwrap_or_default();
+        crate::mods::list(&self.store.data_dir)
+            .into_iter()
+            .map(|m| {
+                let on = chosen.get(&m.id).copied().unwrap_or(m.default_on);
+                (m, on)
+            })
+            .collect()
+    }
+
+    /// Deixa a build ativa com os mods do perfil. Com o jogo aberto não mexe em nada.
+    fn apply_mods_unlocked(&self, cfg: &AppConfig, profile_id: &str, fail_if_running: bool) -> Result<Option<String>, AppError> {
+        let plan = self.profile_mod_plan(profile_id);
+        if plan.is_empty() {
+            return Ok(None);
+        }
+        let build = cfg.launcher_dir.trim();
+        if build.is_empty() || !Path::new(build).is_dir() {
+            return Ok(None);
+        }
+        let running = detect_running_game_processes(&self.resolve_launcher_exe(cfg));
+        if !running.is_empty() {
+            if fail_if_running {
+                self.fail_if_game_running(cfg)?;
+            }
+            return Ok(Some("Mods não mexidos: o jogo está aberto.".into()));
+        }
+        let report = crate::mods::apply(&self.store.data_dir, Path::new(build), &plan).map_err(Self::mods_error)?;
+        let step = format!("Mods: {} ligado(s), {} desligado(s).", report.on.len(), report.off.len());
+        self.logger.info(
+            "MODS_APPLIED",
+            &format!("{} Build {}.", step, build),
+            Some(json!(report)),
+        );
+        Ok(Some(step))
+    }
+
+    /// Os mods das builds cadastradas (ou de uma pasta / .zip), juntos por mod.
+    pub fn scan_mods(&self, input: &Value) -> Result<Value, AppError> {
+        let data = &self.store.data_dir;
+        let library = crate::mods::list(data);
+        let mut found: Vec<(Option<&LauncherProfile>, crate::mods::Candidate)> = Vec::new();
+        let cfg = self.store.get_config();
+
+        let source_path = input.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        if !source_path.is_empty() {
+            let mut dir = PathBuf::from(source_path);
+            if dir.is_file() && dir.extension().map(|e| e.to_string_lossy().to_lowercase()) == Some("zip".into()) {
+                let dest = crate::mods::library_dir(data)
+                    .join(".chegando")
+                    .join(Utc::now().format("%Y%m%d-%H%M%S").to_string());
+                extract_zip_safe(&dir, &dest)?;
+                dir = dest;
+            }
+            if !dir.is_dir() {
+                return Err(AppError::new("ERR_PATH_NOT_FOUND", "Pasta não encontrada", format!("\"{}\" não existe.", source_path)).with_status(404));
+            }
+            for c in crate::mods::scan_source(&dir) {
+                found.push((None, c));
+            }
+        } else {
+            for l in &cfg.launchers {
+                let d = l.launcher_dir.trim();
+                if d.is_empty() || !Path::new(d).is_dir() {
+                    continue;
+                }
+                for c in crate::mods::scan_build(Path::new(d)) {
+                    found.push((Some(l), c));
+                }
+            }
+        }
+
+        let mut by_key: Vec<(String, Vec<Value>, String, String)> = Vec::new();
+        for (l, c) in &found {
+            let place = json!({
+                "launcherId": l.map(|l| l.id.clone()),
+                "launcherName": l.map(|l| l.name.clone()).unwrap_or_else(|| "Pasta escolhida".into()),
+                "dir": c.dir,
+                "entries": c.entries,
+                "binaries": c.binaries,
+                "sizeBytes": c.size_bytes,
+                "formattedSize": format_bytes(c.size_bytes),
+                "newestMs": c.newest_ms,
+                "fingerprint": c.fingerprint
+            });
+            match by_key.iter_mut().find(|(k, _, _, _)| k == &c.key) {
+                Some(entry) => entry.1.push(place),
+                None => by_key.push((c.key.clone(), vec![place], c.name.clone(), c.slot.clone())),
+            }
+        }
+        let candidates: Vec<Value> = by_key
+            .into_iter()
+            .map(|(key, mut places, name, slot)| {
+                places.sort_by_key(|p| -(p.get("newestMs").and_then(|v| v.as_i64()).unwrap_or(0)));
+                let lib = library.iter().find(|m| m.key == key);
+                let lib_fp = lib.map(|m| crate::mods::library_fingerprint(data, m));
+                let versions = {
+                    let mut fps: Vec<&str> = places.iter().filter_map(|p| p.get("fingerprint").and_then(|v| v.as_str())).collect();
+                    fps.sort();
+                    fps.dedup();
+                    fps.len()
+                };
+                json!({
+                    "key": key,
+                    "name": lib.map(|m| m.name.clone()).unwrap_or(name),
+                    "slot": slot,
+                    "places": places,
+                    "versions": versions,
+                    "libraryId": lib.map(|m| m.id.clone()),
+                    "libraryFingerprint": lib_fp
+                })
+            })
+            .collect();
+        Ok(json!({ "candidates": candidates }))
+    }
+
+    pub fn import_mod(&self, input: &Value) -> Result<crate::mods::ModMeta, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = input.get("dir").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let slot = key.split(':').next().unwrap_or("mods").to_string();
+        let cand = crate::mods::scan_slot(Path::new(&dir), &slot)
+            .into_iter()
+            .find(|c| c.key == key)
+            .ok_or_else(|| {
+                AppError::new("ERR_MOD_NOT_FOUND", "Mod não encontrado", format!("Não achei \"{}\" em \"{}\".", key, dir)).with_status(404)
+            })?;
+        let source = input.get("sourceLabel").and_then(|v| v.as_str()).unwrap_or(&dir).to_string();
+        let name = input.get("name").and_then(|v| v.as_str());
+        let m = crate::mods::import(&self.store.data_dir, &cand, name, &source).map_err(Self::mods_error)?;
+        self.logger.info("MOD_IMPORTED", &format!("Mod \"{}\" na biblioteca (de {}).", m.name, source), None);
+        Ok(m)
+    }
+
+    pub fn update_mod(&self, id: &str, input: &Value) -> Result<crate::mods::ModMeta, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.require_mod(id)?;
+        if let Some(n) = input.get("name").and_then(|v| v.as_str()) {
+            let n = n.trim();
+            if n.is_empty() || n.chars().count() > 60 {
+                return Err(AppError::new("ERR_INVALID_NAME", "Nome inválido", "O nome deve ter entre 1 e 60 caracteres."));
+            }
+            m.name = n.to_string();
+        }
+        if let Some(d) = input.get("description").and_then(|v| v.as_str()) {
+            m.description = d.trim().chars().take(300).collect();
+        }
+        if let Some(b) = input.get("defaultOn").and_then(|v| v.as_bool()) {
+            m.default_on = b;
+        }
+        m.updated_at = Utc::now().to_rfc3339();
+        crate::mods::save(&self.store.data_dir, &m).map_err(Self::mods_error)?;
+        Ok(m)
+    }
+
+    /// Tira o mod de todas as builds e da biblioteca (os arquivos vão para mods\.antigos).
+    pub fn delete_mod(&self, id: &str) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let m = self.require_mod(id)?;
+        let cfg = self.store.get_config();
+        self.fail_if_game_running(&cfg)?;
+        let mut builds = 0;
+        for l in &cfg.launchers {
+            let d = l.launcher_dir.trim();
+            if d.is_empty() || !Path::new(d).is_dir() {
+                continue;
+            }
+            let r = crate::mods::apply(&self.store.data_dir, Path::new(d), &[(m.clone(), false)]).map_err(Self::mods_error)?;
+            if r.removed > 0 {
+                builds += 1;
+            }
+        }
+        crate::mods::remove(&self.store.data_dir, id).map_err(Self::mods_error)?;
+        self.logger.info("MOD_REMOVED", &format!("Mod \"{}\" saiu da biblioteca e de {} build(s).", m.name, builds), None);
+        Ok(json!({ "name": m.name, "builds": builds }))
+    }
+
+    /// Liga ou desliga mods num perfil: {modId, enabled} ou {all: true/false}.
+    /// Se for o perfil escolhido, a build ativa já é arrumada (se o jogo estiver fechado).
+    pub fn set_profile_mods(&self, profile_id: &str, input: &Value) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = self.store.require_profile(profile_id)?;
+        let library = crate::mods::list(&self.store.data_dir);
+        if let Some(all) = input.get("all").and_then(|v| v.as_bool()) {
+            for m in &library {
+                p.mods.insert(m.id.clone(), all);
+            }
+        } else {
+            let id = input.get("modId").and_then(|v| v.as_str()).unwrap_or("");
+            let on = input.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let m = self.require_mod(id)?;
+            p.mods.insert(m.id, on);
+        }
+        p.mods.retain(|k, _| library.iter().any(|m| &m.id == k));
+        p.updated_at = Utc::now().to_rfc3339();
+        self.store.save_profile_meta(&p)?;
+
+        let cfg = self.store.get_config();
+        let applied = if cfg.selected_profile_id.as_deref() == Some(profile_id) {
+            match self.apply_mods_unlocked(&cfg, profile_id, false) {
+                Ok(step) => step,
+                Err(e) => Some(format!("Fica pro próximo Jogar: {}", e.payload.message)),
+            }
+        } else {
+            None
+        };
+        Ok(json!({ "applied": applied }))
+    }
+
+    pub fn apply_mods_now(&self) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.store.get_config();
+        let pid = cfg.selected_profile_id.clone().ok_or_else(|| {
+            AppError::new("ERR_NO_PROFILE", "Escolha um perfil", "Nenhum perfil está escolhido.")
+        })?;
+        let step = self.apply_mods_unlocked(&cfg, &pid, true)?;
+        Ok(json!({ "applied": step }))
+    }
+
+    pub fn open_mod(&self, id: &str, what: &str) -> Result<String, AppError> {
+        let m = self.require_mod(id)?;
+        if what == "config" {
+            if let Some(f) = crate::mods::config_file(&self.store.data_dir, &m) {
+                let s = f.to_string_lossy().to_string();
+                open_file_default(&s)?;
+                return Ok(s);
+            }
+        }
+        let dir = crate::mods::files_dir(&self.store.data_dir, &m.id).to_string_lossy().to_string();
+        open_in_explorer(&dir)?;
+        Ok(dir)
+    }
+
+    /// Pede pro jogo fechar, como o X da janela (sem matar o processo).
+    pub fn close_game(&self) -> Result<Value, AppError> {
+        let cfg = self.store.get_config();
+        let running = detect_running_game_processes(&self.resolve_launcher_exe(&cfg));
+        if running.is_empty() {
+            return Ok(json!({ "closed": [], "message": "O jogo já está fechado." }));
+        }
+        request_close_processes(&running);
+        self.logger.info("GAME_CLOSE_REQUESTED", &format!("Pedido de fechar: {}.", running.join(", ")), None);
+        Ok(json!({ "closed": running }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fotos: o que a pessoa pôr em <dados>\imagens vira fundo da tela Jogar.
+// ---------------------------------------------------------------------------
+pub fn photo_content_type(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase();
+    if n.contains('/') || n.contains('\\') || n.contains("..") || n.starts_with('.') {
+        return None;
+    }
+    match n.rsplit('.').next()? {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+impl SaveSwitcher {
+    pub fn photos_dir(&self) -> PathBuf {
+        self.store.data_dir.join("imagens")
+    }
+
+    pub fn list_photos(&self) -> Vec<String> {
+        let dir = self.photos_dir();
+        let _ = fs::create_dir_all(&dir);
+        let mut out: Vec<String> = fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| photo_content_type(n).is_some())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|n| n.to_lowercase());
+        out
+    }
+
+    /// (tipo, bytes) de uma foto pelo nome, só de dentro da pasta imagens.
+    pub fn photo(&self, name: &str) -> Option<(&'static str, Vec<u8>)> {
+        let ctype = photo_content_type(name)?;
+        fs::read(self.photos_dir().join(name)).ok().map(|b| (ctype, b))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Abrir o jogo direto (sem a janela do launcher do port)
+// ---------------------------------------------------------------------------
+impl SaveSwitcher {
+    fn running_and_learn(&self, resolved_exe: &str) -> Vec<String> {
+        let running = detect_running_game_processes(resolved_exe);
+        self.learn_direct_launch(&running);
+        running
+    }
+
+    fn mark_recipe_seen(&self, pid: u32) {
+        self.recipe_watch.lock().unwrap_or_else(|e| e.into_inner()).1.insert(pid);
+    }
+
+    /// Quando um vodka.exe/larp.exe aberto pelo launcher está rodando, copia
+    /// como ele foi aberto para a build dele. Olha no máximo a cada 20 s e
+    /// cada processo uma vez só.
+    pub fn learn_direct_launch(&self, running: &[String]) {
+        let has_game = running
+            .iter()
+            .any(|n| crate::direct_launch::GAME_EXES.contains(&n.to_lowercase().as_str()));
+        if !has_game {
+            return;
+        }
+        {
+            let mut w = self.recipe_watch.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = w.0 {
+                if t.elapsed() < std::time::Duration::from_secs(20) {
+                    return;
+                }
+            }
+            w.0 = Some(Instant::now());
+        }
+        let me = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        for g in crate::direct_launch::running_games() {
+            if self.recipe_watch.lock().unwrap_or_else(|e| e.into_inner()).1.contains(&g.pid) {
+                continue;
+            }
+            if g.parent_name.to_lowercase() == me {
+                // Fomos nós que abrimos: nada novo para aprender.
+                self.mark_recipe_seen(g.pid);
+                continue;
+            }
+            let Ok(_guard) = self.op_lock.try_lock() else {
+                return;
+            };
+            let mut cfg = self.store.get_config();
+            let exe_norm = normalize_win_path(&g.path);
+            let best = cfg
+                .launchers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let d = normalize_win_path(&l.launcher_dir);
+                    (!d.is_empty() && exe_norm.starts_with(&format!("{}\\", d))).then_some((i, d.len()))
+                })
+                .max_by_key(|(_, len)| *len)
+                .map(|(i, _)| i);
+            let Some(idx) = best else {
+                self.mark_recipe_seen(g.pid);
+                continue;
+            };
+            let scratch = self.store.data_dir.join("tmp");
+            match crate::direct_launch::capture(g.pid, &scratch, &Utc::now().to_rfc3339()) {
+                Ok(recipe) => {
+                    self.mark_recipe_seen(g.pid);
+                    let same = cfg.launchers[idx]
+                        .direct_launch
+                        .as_ref()
+                        .map(|o| o.exe == recipe.exe && o.args == recipe.args && o.env == recipe.env)
+                        .unwrap_or(false);
+                    if !same {
+                        let name = cfg.launchers[idx].name.clone();
+                        let vars = recipe.env.len();
+                        cfg.launchers[idx].direct_launch = Some(recipe);
+                        if self.store.save_config(&cfg).is_ok() {
+                            self.logger.info(
+                                "DIRECT_LAUNCH_LEARNED",
+                                &format!("Copiei como o launcher abre \"{}\" ({} configurações). O Jogar agora abre direto.", name, vars),
+                                None,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.mark_recipe_seen(g.pid);
+                    self.logger.warn("DIRECT_LAUNCH_CAPTURE", &format!("Não copiei a receita: {}", e), None);
+                }
+            }
+        }
+    }
+
+    /// Abre o jogo direto só se a build pediu isso ("direct") e tem receita.
+    /// O padrão é o launcher da build, que lê a config dela: o YAGL não força nada.
+    /// Devolve None quando é para usar o launcher.
+    fn try_direct_launch(&self, cfg: &crate::store::AppConfig) -> Option<Result<(String, u32), String>> {
+        let id = cfg.selected_launcher_id.as_ref()?;
+        let l = cfg.launchers.iter().find(|l| &l.id == id)?;
+        if l.launch_mode != "direct" {
+            return None;
+        }
+        let recipe = l.direct_launch.as_ref()?;
+        if !Path::new(&recipe.exe).exists() {
+            return None;
+        }
+        Some(
+            crate::direct_launch::launch(recipe, Path::new(l.launcher_dir.trim()))
+                .map(|pid| (l.name.clone(), pid)),
+        )
     }
 }

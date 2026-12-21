@@ -226,6 +226,7 @@ pub fn detect_running_game_processes(launcher_exe_path: &str) -> Vec<String> {
         "playgtavi.exe",
         "playgta6.exe",
         "larp.exe",
+        "vodka.exe",
         "game_scarlett_master.exe",
     ]
     .into_iter()
@@ -434,5 +435,15 @@ pub fn launch_executable(
         )
         .with_status(500)
         .with_suggestion("Verifique se o executável/script não está bloqueado pelo antivírus e se você tem permissão para abri-lo.")),
+    }
+}
+
+/// Manda fechar os processos pelo nome, do jeito que o X da janela faz (taskkill sem /F).
+pub fn request_close_processes(names: &[String]) {
+    for n in names {
+        let _ = Command::new("taskkill.exe")
+            .args(["/IM", n.as_str()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     }
 }
