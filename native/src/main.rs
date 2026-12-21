@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cloud;
 mod errors;
 mod fs_utils;
+mod local_achievements;
 mod logger;
+mod mods;
+mod direct_launch;
+mod resolution;
 mod store;
 mod switcher;
 mod windows_ops;
@@ -15,9 +20,9 @@ use switcher::SaveSwitcher;
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoop},
+    event_loop::{ControlFlow, EventLoopBuilder},
     platform::windows::WindowBuilderExtWindows,
-    window::{Icon, Theme, WindowBuilder},
+    window::{Fullscreen, Icon, Theme, WindowBuilder},
 };
 use wry::WebViewBuilder;
 
@@ -148,7 +153,7 @@ fn json_response(status: u16, value: Value) -> Response<Vec<u8>> {
 }
 
 fn handle_api(
-    switcher: &SaveSwitcher,
+    switcher: &Arc<SaveSwitcher>,
     method: &str,
     path: &str,
     query: &str,
@@ -285,6 +290,56 @@ fn handle_api(
             Ok((200, res))
         }
 
+        ("POST", "/api/mods/scan") => {
+            let mut req = body.clone();
+            match body.get("pick").and_then(|v| v.as_str()) {
+                Some("zip") => match windows_ops::pick_zip_file("Escolha o .zip do mod", "") {
+                    Some(p) => req["path"] = json!(p),
+                    None => return Ok((200, json!({ "ok": true, "cancelled": true }))),
+                },
+                Some("folder") => match windows_ops::pick_folder("Escolha a pasta do mod", "") {
+                    Some(p) => req["path"] = json!(p),
+                    None => return Ok((200, json!({ "ok": true, "cancelled": true }))),
+                },
+                _ => {}
+            }
+            let mut res = switcher.scan_mods(&req)?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            Ok((200, res))
+        }
+
+        ("POST", "/api/mods/import") => {
+            let m = switcher.import_mod(&body)?;
+            Ok((201, json!({ "ok": true, "mod": m, "state": switcher.get_state()? })))
+        }
+
+        ("POST", "/api/mods/apply") => {
+            let res = switcher.apply_mods_now()?;
+            Ok((200, json!({ "ok": true, "applied": res["applied"], "state": switcher.get_state()? })))
+        }
+
+        ("POST", "/api/game/close") => {
+            let res = switcher.close_game()?;
+            Ok((200, json!({ "ok": true, "closed": res["closed"], "message": res["message"] })))
+        }
+
+        ("GET", "/api/cloud/status") => Ok((200, json!({ "ok": true, "cloud": switcher.cloud_status() }))),
+
+        ("POST", "/api/cloud/upload") => Ok((200, switcher.start_cloud_upload("manual")?)),
+
+        ("POST", "/api/cloud/open-ludusavi") => {
+            let path = switcher.cloud_status()["ludusaviPath"].as_str().unwrap_or("").to_string();
+            if path.is_empty() {
+                return Err(AppError::new("ERR_LUDUSAVI_NOT_FOUND", "Ludusavi não encontrado", "O YAGL não achou o ludusavi.exe."));
+            }
+            std::process::Command::new(&path)
+                .spawn()
+                .map_err(|e| AppError::new("ERR_LUDUSAVI_OPEN", "Não deu pra abrir o Ludusavi", e.to_string()))?;
+            Ok((200, json!({ "ok": true })))
+        }
+
         ("POST", "/api/backups") => {
             let backup = switcher.create_manual_backup(&body)?;
             Ok((201, json!({ "ok": true, "backup": backup, "state": switcher.get_state()? })))
@@ -351,6 +406,25 @@ fn handle_api(
                 return Ok((200, res));
             }
 
+            if segs.len() == 4 && segs[0] == "api" && segs[1] == "profiles" && segs[3] == "mods" && method == "POST" {
+                let res = switcher.set_profile_mods(segs[2], &body)?;
+                return Ok((200, json!({ "ok": true, "applied": res["applied"], "state": switcher.get_state()? })));
+            }
+            if segs.len() == 3 && segs[0] == "api" && segs[1] == "mods" {
+                if method == "PUT" {
+                    let m = switcher.update_mod(segs[2], &body)?;
+                    return Ok((200, json!({ "ok": true, "mod": m, "state": switcher.get_state()? })));
+                }
+                if method == "DELETE" {
+                    let res = switcher.delete_mod(segs[2])?;
+                    return Ok((200, json!({ "ok": true, "removed": res, "state": switcher.get_state()? })));
+                }
+            }
+            if segs.len() == 4 && segs[0] == "api" && segs[1] == "mods" && segs[3] == "open" && method == "POST" {
+                let what = body.get("what").and_then(|v| v.as_str()).unwrap_or("folder");
+                let path = switcher.open_mod(segs[2], what)?;
+                return Ok((200, json!({ "ok": true, "path": path })));
+            }
             if segs.len() == 4 && segs[0] == "api" && segs[1] == "profiles" && segs[3] == "export" && method == "POST" {
                 let id = url_decode(segs[2]);
                 let profile = switcher.store.require_profile(&id)?;
@@ -453,7 +527,76 @@ fn handle_api(
     }
 }
 
+/// Só na versão de teste: SAVESWITCHER_PREVIEW=porta serve a tela de public/ num navegador, com os dados de SAVESWITCHER_DATA (uma cópia).
+#[cfg(debug_assertions)]
+fn preview(port: &str) {
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+    let data = std::env::var_os("SAVESWITCHER_DATA").map(PathBuf::from).expect("SAVESWITCHER_DATA");
+    let sw = Arc::new(SaveSwitcher::new(Some(data)).expect("dados"));
+    let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("public");
+    let listener = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).expect("porta");
+    for stream in listener.incoming().flatten() {
+        let sw = Arc::clone(&sw);
+        let public = public.clone();
+        std::thread::spawn(move || {
+            let mut stream = stream;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let (head_end, len) = loop {
+                let n = match stream.read(&mut chunk) { Ok(0) | Err(_) => return, Ok(n) => n };
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                    let len = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    break (i + 4, len);
+                }
+            };
+            while buf.len() < head_end + len {
+                let n = match stream.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => n };
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let mut first = head.lines().next().unwrap_or("").split(' ');
+            let method = first.next().unwrap_or("GET").to_string();
+            let target = first.next().unwrap_or("/").to_string();
+            let (path, query) = target.split_once('?').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((target.clone(), String::new()));
+            let body = buf[head_end..].to_vec();
+            let (status, ctype, bytes) = if path.starts_with("/api/") {
+                let r = handle_api(&sw, &method, &path, &query, &body);
+                (r.status().as_u16(), "application/json; charset=utf-8".to_string(), r.body().clone())
+            } else if let Some(photo) = path.strip_prefix("/img/").and_then(|n| sw.photo(&percent_decode(n))) {
+                (200, photo.0.to_string(), photo.1)
+            } else {
+                let name = if path == "/" { "index.html".to_string() } else { path.trim_start_matches('/').to_string() };
+                let ctype = if name.ends_with(".css") { "text/css" } else if name.ends_with(".js") { "application/javascript" } else if name.ends_with(".png") { "image/png" } else { "text/html" };
+                match std::fs::read(public.join(&name)) { Ok(b) => (200, format!("{ctype}; charset=utf-8"), b), Err(_) => (404, "text/plain".into(), b"Not Found".to_vec()) }
+            };
+            let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes());
+            let _ = stream.write_all(&bytes);
+        });
+    }
+}
+
+/// O YAGL abre em tela cheia com `--fullscreen` (ou -fullscreen, /fullscreen, --fs):
+/// pra abrir pelo Apollo / Moonlight já ocupando a tela. F11 alterna enquanto roda.
+fn wants_fullscreen() -> bool {
+    std::env::args().skip(1).any(|a| {
+        let a = a.trim().trim_start_matches(['-', '/']).to_ascii_lowercase();
+        a == "fullscreen" || a == "fs"
+    })
+}
+
+/// Pedidos da página que só a thread da janela pode atender.
+enum UiEvent {
+    ToggleFullscreen,
+}
+
 fn main() {
+    #[cfg(debug_assertions)]
+    if let Ok(port) = std::env::var("SAVESWITCHER_PREVIEW") {
+        return preview(&port);
+    }
     let switcher = Arc::new(
         SaveSwitcher::new(None).expect("Falha ao inicializar pasta de dados no AppData"),
     );
@@ -467,18 +610,24 @@ fn main() {
     let switcher_playtime = Arc::clone(&switcher);
     std::thread::spawn(move || loop {
         switcher_playtime.tick_playtime_tracker();
+        switcher_playtime.cloud_poll();
         std::thread::sleep(std::time::Duration::from_secs(10));
     });
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
+    let ui_proxy = event_loop.create_proxy();
+    let start_fullscreen = wants_fullscreen();
     let mut wb = WindowBuilder::new()
-        .with_title(format!("GTA VI SaveSwitcher v{}", env!("CARGO_PKG_VERSION")))
+        .with_title(format!("YAGL v{}", env!("CARGO_PKG_VERSION")))
         .with_inner_size(LogicalSize::new(1220.0, 810.0))
         .with_min_inner_size(LogicalSize::new(900.0, 620.0))
         .with_theme(Some(Theme::Dark));
 
     if let Some(icon) = build_window_icon() {
         wb = wb.with_window_icon(Some(icon));
+    }
+    if start_fullscreen {
+        wb = wb.with_fullscreen(Some(Fullscreen::Borderless(None)));
     }
 
     let window = wb.build(&event_loop).expect("Falha ao criar janela nativa");
@@ -497,6 +646,10 @@ fn main() {
                     "/" | "/index.html" => ("text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec()),
                     "/styles.css" => ("text/css; charset=utf-8", STYLES_CSS.as_bytes().to_vec()),
                     "/app.js" => ("application/javascript; charset=utf-8", APP_JS.as_bytes().to_vec()),
+                    p if p.starts_with("/img/") && switcher_proto.photo(&percent_decode(&p[5..])).is_some() => {
+                        let (t, b) = switcher_proto.photo(&percent_decode(&p[5..])).unwrap();
+                        (t, b)
+                    }
                     _ => {
                         let resp = Response::builder()
                             .status(StatusCode::NOT_FOUND)
@@ -517,6 +670,17 @@ fn main() {
                 return;
             }
 
+            if path == "/api/window/fullscreen" {
+                let _ = ui_proxy.send_event(UiEvent::ToggleFullscreen);
+                let resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", "application/json")
+                    .body(br#"{"ok":true}"#.to_vec())
+                    .unwrap();
+                responder.respond(resp);
+                return;
+            }
+
             // API roda em thread separada para nunca travar a UI (diálogos de pasta, cópias grandes, backups)
             let sw = Arc::clone(&switcher_proto);
             std::thread::spawn(move || {
@@ -531,8 +695,16 @@ fn main() {
         .expect("Falha ao inicializar WebView2 nativo");
 
     let switcher_exit = Arc::clone(&switcher);
+    if start_fullscreen {
+        switcher.logger.info("APP_FULLSCREEN", "Aberto em tela cheia (--fullscreen).", None);
+    }
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        if let Event::UserEvent(UiEvent::ToggleFullscreen) = event {
+            let next = if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
+            window.set_fullscreen(next);
+            return;
+        }
         if let Event::WindowEvent {
             event: WindowEvent::CloseRequested,
             ..
@@ -542,4 +714,23 @@ fn main() {
             *control_flow = ControlFlow::Exit;
         }
     });
+}
+
+/// "%20" e companhia de volta para o nome do arquivo.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && s.is_char_boundary(i + 1) && s.is_char_boundary(i + 3) {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }

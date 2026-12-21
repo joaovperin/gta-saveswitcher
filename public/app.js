@@ -1,22 +1,5 @@
 'use strict';
-
-const COLORS = ['#ff2e93', '#00e5ff', '#ff9f1c', '#9b5de5', '#00f5a0', '#ff595e'];
-
-let appState = null;
-let selectedProfileId = null;
-let selectedLauncherId = null;
-let lastErrorPayload = null;
-let pendingConfirmAction = null;
-let pendingRestoreBackup = null;
-let cachedLogs = [];
-let achViewingProfileId = null;
-let achFilter = 'all';
-let achSort = 'game';
-let achSearch = '';
-let achLang = (() => {
-  try { return localStorage.getItem('gtavi_saveswitcher_ach_lang') === 'en' ? 'en' : 'pt'; } catch { return 'pt'; }
-})();
-let cachedAchievementsData = null;
+// YAGL — Yet Another GTA VI Launcher
 
 const ACHIEVEMENTS_CATALOG = [
   { id: 1, score: 5, pt: ['Como no paraíso', 'Conclua a missão “Grande pescaria”.'], en: ['Like paradise', 'Complete the “Big Catch” mission.'] },
@@ -75,2120 +58,6 @@ const ACHIEVEMENTS_CATALOG = [
   { id: 54, score: 15, pt: ['Estou chegando', 'Registre 10 veículos no aplicativo Scooter Bros.'], en: ["I'll be there soon", 'Register 10 vehicles using the Scooter Bros app.'] }
 ];
 
-// ========================
-// API & ERROR HANDLING
-// ========================
-async function api(url, options = {}) {
-  const { method = 'GET', body = null, loadingMsg = null } = options;
-  if (loadingMsg) showLoading(loadingMsg);
-  try {
-    const res = await fetch(url, {
-      method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined
-    });
-    const data = await res.json().catch(() => ({
-      ok: false,
-      error: {
-        code: 'ERR_INVALID_RESPONSE',
-        title: 'Resposta inesperada do servidor local',
-        message: `O servidor respondeu com status HTTP ${res.status}.`,
-        suggestion: 'Recarregue a janela (F5) ou reinicie o GTA VI SaveSwitcher.'
-      }
-    }));
-
-    if (!res.ok || !data.ok) {
-      showErrorModal(data.error || {
-        code: 'ERR_REQUEST_FAILED',
-        title: 'Falha na operação',
-        message: 'Não foi possível concluir a ação solicitada.'
-      });
-      return null;
-    }
-
-    if (data.state) {
-      appState = data.state;
-      renderAll();
-    }
-    return data;
-  } catch (err) {
-    showErrorModal({
-      code: 'ERR_CONNECTION_LOST',
-      title: 'Conexão perdida com o serviço local',
-      message: 'Não foi possível comunicar com o servidor local do GTA VI SaveSwitcher.',
-      suggestion: 'Feche esta janela e abra novamente pelo atalho "GTA VI SaveSwitcher".',
-      details: { originalMessage: err.message }
-    });
-    return null;
-  } finally {
-    if (loadingMsg) hideLoading();
-  }
-}
-
-function showErrorModal(err) {
-  lastErrorPayload = err;
-  document.getElementById('emTitle').textContent = err.title || 'Erro na operação';
-  document.getElementById('emCode').textContent = err.code || 'ERR_UNKNOWN';
-  document.getElementById('emMessage').textContent = err.message || 'Algo deu errado.';
-
-  const rbEl = document.getElementById('emRollback');
-  if (err.rollbackStatus === 'RESTORED') {
-    rbEl.textContent = '✓ Rollback automático concluído: seus arquivos originais foram restaurados intactos.';
-    rbEl.classList.remove('hidden');
-  } else if (err.rollbackStatus && err.rollbackStatus.startsWith('FAILED_ROLLBACK_AT:')) {
-    rbEl.textContent = `⚠️ Atenção: seus arquivos originais ficaram salvos em ${err.rollbackStatus.replace('FAILED_ROLLBACK_AT:', '')}`;
-    rbEl.classList.remove('hidden');
-  } else {
-    rbEl.classList.add('hidden');
-  }
-
-  const sugWrap = document.getElementById('emSuggestionWrap');
-  if (err.suggestion) {
-    document.getElementById('emSuggestion').textContent = err.suggestion;
-    sugWrap.classList.remove('hidden');
-  } else {
-    sugWrap.classList.add('hidden');
-  }
-
-  document.getElementById('emTechDetails').textContent = JSON.stringify(err, null, 2);
-  openModal('errorModal');
-}
-
-function showToast(title, message = '', type = 'success') {
-  const container = document.getElementById('toastContainer');
-  const el = document.createElement('div');
-  el.className = `toast ${type === 'warn' ? 'toast-warn' : ''}`;
-  el.innerHTML = `<strong>${escapeHtml(title)}</strong>${message ? `<p>${escapeHtml(message)}</p>` : ''}`;
-  container.appendChild(el);
-  setTimeout(() => {
-    el.style.opacity = '0';
-    el.style.transform = 'translateY(8px)';
-    el.style.transition = 'all 0.25s ease';
-    setTimeout(() => el.remove(), 260);
-  }, 5200);
-}
-
-function showLoading(text = 'Processando...') {
-  document.getElementById('loadingText').textContent = text;
-  document.getElementById('loadingOverlay').classList.remove('hidden');
-}
-
-function hideLoading() {
-  document.getElementById('loadingOverlay').classList.add('hidden');
-}
-
-function openModal(id) {
-  document.getElementById(id).classList.remove('hidden');
-}
-
-function closeModal(id) {
-  document.getElementById(id).classList.add('hidden');
-}
-
-// ========================
-// FORMATTING HELPERS
-// ========================
-function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function formatDate(iso) {
-  if (!iso) return '—';
-  try {
-    return new Date(iso).toLocaleString('pt-BR', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit'
-    });
-  } catch {
-    return iso;
-  }
-}
-
-function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let idx = 0;
-  let val = bytes;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
-}
-
-function formatPlaytime(seconds) {
-  const s = Math.max(0, Math.floor(Number(seconds) || 0));
-  if (s === 0) return '0m';
-  if (s < 60) return '< 1m';
-  const totalMins = Math.floor(s / 60);
-  const hours = Math.floor(totalMins / 60);
-  const mins = totalMins % 60;
-  if (hours === 0) return `${mins}m`;
-  return `${hours}h ${String(mins).padStart(2, '0')}m`;
-}
-
-// ========================
-// RENDERING
-// ========================
-function renderAll() {
-  if (!appState) return;
-  const { config, profiles, backups, launchers = [], gameSaveStatus, launcherStatus } = appState;
-
-  if (!selectedProfileId || !profiles.some((p) => p.id === selectedProfileId)) {
-    selectedProfileId = config.selectedProfileId || (profiles[0] ? profiles[0].id : null);
-  }
-
-  selectedLauncherId = appState.selectedLauncherId || config.selectedLauncherId || (launchers[0] ? launchers[0].id : null);
-
-  // Versão do SaveSwitcher
-  if (appState.appVersion) {
-    const versionTag = `v${appState.appVersion}`;
-    const sidebarVer = document.getElementById('sidebarAppVersion');
-    if (sidebarVer) sidebarVer.textContent = versionTag;
-    const secretSummary = document.getElementById('secretSettingsSummary');
-    if (secretSummary) secretSummary.textContent = `${versionTag} • Opções internas`;
-    document.title = `GTA VI SaveSwitcher ${versionTag}`;
-  }
-
-  // Sidebar counters & mode
-  document.getElementById('navProfileCount').textContent = profiles.length;
-  document.getElementById('navLauncherCount').textContent = launchers.length;
-  document.getElementById('navBackupCount').textContent = backups.length;
-  const selProfileForNav = profiles.find((p) => p.id === selectedProfileId) || profiles[0];
-  const navAchEl = document.getElementById('navAchievementsCount');
-  if (navAchEl) {
-    const u = Number(selProfileForNav?.achievementsUnlocked) || 0;
-    const t = Number(selProfileForNav?.achievementsTotal) || 54;
-    navAchEl.textContent = `${u}/${t}`;
-  }
-  document.getElementById('sidebarModeValue').textContent =
-    config.switchMode === 'junction' ? '🔗 Junction NTFS' : '📦 Cópia Segura';
-
-  const needsSetup = !gameSaveStatus.configured || !launcherStatus.exeExists;
-  document.getElementById('navSettingsAlert').classList.toggle('hidden', !needsSetup);
-
-  renderSetupAndStatusBanners();
-  renderStatusStrip();
-  renderHero();
-  renderHeroLauncherPicker();
-  renderHeroTrueKeysToggle();
-  renderHeroAchievementsToggle();
-  renderProfilesGrid();
-  renderLaunchersGrid();
-  renderBackups();
-  renderSettingsForm();
-  syncAchievementsProfilePicker();
-  if (document.getElementById('tab-achievements')?.classList.contains('active')) {
-    loadAchievementsTab(achViewingProfileId || selectedProfileId);
-  }
-}
-
-function renderSetupAndStatusBanners() {
-  const { gameSaveStatus, launcherStatus } = appState;
-  const setupBanner = document.getElementById('setupBanner');
-  const missing = [];
-  if (!gameSaveStatus.configured) missing.push('a pasta do save do jogo');
-  if (!launcherStatus.exeExists) missing.push('a pasta/executável do launcher');
-
-  if (missing.length > 0) {
-    document.getElementById('setupBannerText').textContent =
-      `Configure ${missing.join(' e ')} nas Configurações para usar o botão Play.`;
-    setupBanner.classList.remove('hidden');
-  } else {
-    setupBanner.classList.add('hidden');
-  }
-
-  const gBanner = document.getElementById('gameStatusBanner');
-  const btnSync = document.getElementById('btnBannerSync');
-  if (gameSaveStatus.unsyncedChanges) {
-    const diff = gameSaveStatus.unsyncedChanges;
-    document.getElementById('gameStatusBannerTitle').textContent =
-      `Progresso novo detectado na pasta do jogo (${diff.totalChanged} arquivo(s) alterado(s))`;
-    document.getElementById('gameStatusBannerText').textContent =
-      `Último perfil usado: "${diff.lastProfileName}". Última modificação: ${formatDate(diff.afterLatestMtimeIso)}. Sincronize antes de trocar de perfil.`;
-    btnSync.classList.remove('hidden');
-    gBanner.classList.remove('hidden');
-  } else if (gameSaveStatus.warning) {
-    document.getElementById('gameStatusBannerTitle').textContent = 'Aviso sobre a pasta de saves do jogo';
-    document.getElementById('gameStatusBannerText').textContent = gameSaveStatus.warning;
-    btnSync.classList.add('hidden');
-    gBanner.classList.remove('hidden');
-  } else {
-    gBanner.classList.add('hidden');
-  }
-}
-
-function renderStatusStrip() {
-  const { gameSaveStatus, launcherStatus, profiles, backups } = appState;
-  let typeLabel = 'Não configurada';
-  if (gameSaveStatus.configured) {
-    if (gameSaveStatus.type === 'junction') {
-      typeLabel = gameSaveStatus.junctionBroken ? '⚠️ Junction quebrado' : '🔗 Link Simbólico (Junction)';
-    } else if (gameSaveStatus.type === 'directory') {
-      typeLabel = `📁 Pasta Real (${gameSaveStatus.fileCount} arq.)`;
-    } else if (gameSaveStatus.type === 'missing') {
-      typeLabel = '📭 Ainda não criada (será criada ao ativar)';
-    } else {
-      typeLabel = '⚠️ Inválida';
-    }
-  }
-  document.getElementById('statusGameType').textContent = typeLabel;
-
-  const activeProfile = profiles.find((p) => p.isActive);
-  document.getElementById('statusActiveProfile').textContent = activeProfile
-    ? `${activeProfile.isLinked ? '🔗 ' : '✓ '}${activeProfile.name}`
-    : 'Nenhum ativado ainda';
-
-  const exeBase = launcherStatus.resolvedExe
-    ? launcherStatus.resolvedExe.split(/[\\/]/).pop()
-    : '';
-  if (launcherStatus.selectedLauncherName) {
-    document.getElementById('statusLauncher').textContent = launcherStatus.exeExists
-      ? `✓ ${launcherStatus.selectedLauncherName} (${exeBase})`
-      : `⚠️ ${launcherStatus.selectedLauncherName} (exe ausente)`;
-  } else {
-    document.getElementById('statusLauncher').textContent = launcherStatus.exeExists
-      ? `✓ ${exeBase}`
-      : '⚠️ Não configurado';
-  }
-
-  document.getElementById('statusLastBackup').textContent = backups.length > 0
-    ? formatDate(backups[0].createdAt)
-    : 'Nenhum ainda';
-}
-
-function renderHero() {
-  const profile = appState.profiles.find((p) => p.id === selectedProfileId);
-  const heroEmpty = document.getElementById('heroEmpty');
-  const heroContent = document.getElementById('heroContent');
-
-  if (!profile) {
-    heroEmpty.classList.remove('hidden');
-    heroContent.classList.add('hidden');
-    return;
-  }
-
-  heroEmpty.classList.add('hidden');
-  heroContent.classList.remove('hidden');
-
-  document.getElementById('heroColorBar').style.background = profile.color || COLORS[0];
-  document.getElementById('heroName').textContent = profile.name;
-  document.getElementById('heroDescription').textContent =
-    profile.description || 'Sem observações cadastradas.';
-  document.getElementById('heroFiles').textContent = `${profile.fileCount} arquivo(s)`;
-  document.getElementById('heroSize').textContent = profile.formattedSize;
-  const heroPtEl = document.getElementById('heroPlaytime');
-  if (heroPtEl) {
-    const ptText = formatPlaytime(profile.playtimeSeconds);
-    const sessions = Number(profile.playtimeSessions) || 0;
-    heroPtEl.textContent = `⏱️ ${ptText}`;
-    heroPtEl.title = sessions > 0
-      ? `Playtime estimado: ${ptText} (${sessions} sessão(ões) rastreada(s))`
-      : `Playtime estimado: ${ptText} (edite no botão Editar do perfil)`;
-  }
-  document.getElementById('heroLastModified').textContent = profile.latestMtimeIso
-    ? `Save modificado: ${formatDate(profile.latestMtimeIso)}`
-    : 'Save vazio';
-  document.getElementById('heroLastUsed').textContent = profile.lastUsedAt
-    ? `Último Play: ${formatDate(profile.lastUsedAt)}`
-    : 'Nunca jogado';
-
-  const badges = [];
-  if (profile.isPlayingNow) {
-    badges.push(`<span class="badge badge-live">🟢 Jogando agora • ${escapeHtml(formatPlaytime(profile.currentSessionSeconds))}</span>`);
-  }
-  if (profile.isLinked) {
-    badges.push('<span class="badge badge-success">🔗 Linkado agora na pasta do jogo</span>');
-  } else if (profile.isActive) {
-    badges.push('<span class="badge badge-cyan">✓ Ativo na pasta do jogo</span>');
-  } else {
-    badges.push('<span class="badge badge-neutral">Pronto para ativar</span>');
-  }
-  const achTotal = Number(profile.achievementsTotal) || 54;
-  const achUnlocked = Number(profile.achievementsUnlocked) || 0;
-  if (appState?.achievementsStatus?.installed || achUnlocked > 0) {
-    badges.push(`<span class="badge badge-gold badge-clickable" data-open-achievements="${escapeHtml(profile.id)}" title="Ver lista de achievements deste perfil">🏆 ${achUnlocked}/${achTotal}</span>`);
-  }
-  document.getElementById('heroBadges').innerHTML = badges.join('');
-}
-
-function renderHeroLauncherPicker() {
-  const select = document.getElementById('heroLauncherSelect');
-  if (!select || !appState) return;
-  const launchers = appState.launchers || [];
-  if (launchers.length === 0) {
-    const fallbackExe = appState.launcherStatus?.exeExists
-      ? appState.launcherStatus.resolvedExe.split(/[\\/]/).pop()
-      : 'Nenhum launcher configurado';
-    select.innerHTML = `<option value="">${escapeHtml(fallbackExe)}</option>`;
-    select.disabled = true;
-    return;
-  }
-  select.disabled = false;
-  select.innerHTML = launchers.map((l) => {
-    const exeName = l.resolvedExe ? l.resolvedExe.split(/[\\/]/).pop() : (l.launcherExe || 'sem exe');
-    const warn = l.exeExists ? '' : '⚠️ ';
-    return `<option value="${escapeHtml(l.id)}" ${l.id === selectedLauncherId ? 'selected' : ''}>${warn}${escapeHtml(l.name)} — ${escapeHtml(exeName)}</option>`;
-  }).join('');
-}
-
-function renderHeroTrueKeysToggle() {
-  const row = document.getElementById('heroTrueKeysRow');
-  const wrap = document.getElementById('heroTrueKeysToggle');
-  const input = document.getElementById('heroEnableTrueKeys');
-  const label = document.getElementById('heroTrueKeysLabel');
-  const hint = document.getElementById('heroTrueKeysHint');
-  const iniBtn = document.getElementById('btnHeroOpenTrueKeysIni');
-  if (!row || !wrap || !input || !appState) return;
-
-  const tk = appState.trueKeysStatus || { installed: false, state: 'not_installed', disableOnPlay: false, iniExists: false };
-  const selectedProfile = (appState.profiles || []).find((p) => p.id === selectedProfileId);
-  const disableOnPlay = typeof selectedProfile?.disableTrueKeys === 'boolean'
-    ? selectedProfile.disableTrueKeys
-    : Boolean(appState.config?.disableTrueKeys);
-  const shouldShow = Boolean(tk.installed || tk.iniExists || disableOnPlay);
-  row.classList.toggle('hidden', !shouldShow);
-  if (!shouldShow) return;
-
-  if (iniBtn) {
-    iniBtn.classList.toggle('hidden', !tk.iniExists);
-  }
-
-  const enabled = !disableOnPlay;
-  input.checked = enabled;
-  wrap.classList.toggle('is-disabled-mode', !enabled);
-  if (enabled) {
-    label.textContent = '⌨️ TrueKeys: ATIVO';
-    hint.textContent = tk.state === 'disabled'
-      ? 'Será reativado ao clicar em Jogar'
-      : 'Salvo neste perfil (desligue p/ controle)';
-  } else {
-    label.textContent = '🎮 TrueKeys: DESATIVADO';
-    hint.textContent = tk.state === 'enabled'
-      ? 'Será desativado ao clicar em Jogar'
-      : 'Salvo neste perfil (Modo Controle)';
-  }
-}
-
-function renderHeroAchievementsToggle() {
-  const row = document.getElementById('heroAchievementsRow');
-  const wrap = document.getElementById('heroAchievementsToggle');
-  const input = document.getElementById('heroEnableAchievements');
-  const label = document.getElementById('heroAchievementsLabel');
-  const hint = document.getElementById('heroAchievementsHint');
-  const cfgBtn = document.getElementById('btnHeroOpenAchievementsConfig');
-  const logBtn = document.getElementById('btnHeroOpenAchievementsLog');
-  if (!row || !wrap || !input || !appState) return;
-
-  const ach = appState.achievementsStatus || { installed: false, state: 'not_installed', provider: 'unknown', disableOnPlay: false, configExists: false, logExists: false };
-  const selectedProfile = (appState.profiles || []).find((p) => p.id === selectedProfileId);
-  const disableOnPlay = typeof selectedProfile?.disableAchievements === 'boolean'
-    ? selectedProfile.disableAchievements
-    : Boolean(appState.config?.disableAchievements);
-  const shouldShow = Boolean(ach.installed || ach.configExists || disableOnPlay);
-  row.classList.toggle('hidden', !shouldShow);
-  if (!shouldShow) return;
-
-  const isMeritline = ach.provider === 'meritline';
-  const modTitle = isMeritline ? 'Meritline' : 'Achievements';
-  const shortcutHint = isMeritline ? 'PS / Guide / Ctrl+Shift+F8' : 'F11 no jogo';
-  wrap.title = isMeritline
-    ? 'Liga ou desliga o Meritline Achievements (PS / Xbox Guide / Ctrl+Shift+F8) para este perfil'
-    : 'Liga ou desliga o mod Achievements (F11 no jogo) para este perfil';
-
-  if (cfgBtn) {
-    cfgBtn.classList.toggle('hidden', !(ach.installed || ach.configExists));
-    cfgBtn.textContent = isMeritline ? '🎨 temas' : '📝 .ini';
-    cfgBtn.title = isMeritline
-      ? 'Abrir pasta de temas do Meritline (settings ficam no overlay: PS / Guide / Ctrl+Shift+F8)'
-      : 'Abrir config.ini do mod Achievements';
-  }
-  if (logBtn) {
-    logBtn.classList.toggle('hidden', !ach.logExists);
-  }
-
-  const enabled = !disableOnPlay;
-  input.checked = enabled;
-  wrap.classList.toggle('is-disabled-mode', !enabled);
-  const unlocked = Number(selectedProfile?.achievementsUnlocked) || 0;
-  const total = Number(selectedProfile?.achievementsTotal) || 54;
-  if (enabled) {
-    label.textContent = `🏆 ${modTitle}: ATIVO (${unlocked}/${total})`;
-    hint.textContent = ach.state === 'disabled'
-      ? `Será reativado ao clicar em Jogar (${shortcutHint})`
-      : `${shortcutHint} • progresso isolado por perfil`;
-  } else {
-    label.textContent = `🚫 ${modTitle}: DESATIVADO`;
-    hint.textContent = ach.state === 'enabled'
-      ? 'Será pausado ao clicar em Jogar'
-      : `Salvo neste perfil (${modTitle} pausado)`;
-  }
-}
-
-function renderLaunchersGrid() {
-  const grid = document.getElementById('launchersGrid');
-  if (!grid || !appState) return;
-  const launchers = appState.launchers || [];
-
-  if (launchers.length === 0) {
-    grid.innerHTML = `
-      <div class="empty-state" style="grid-column: 1 / -1;">
-        Nenhum perfil de launcher cadastrado ainda. Clique em <strong>"＋ Novo Launcher"</strong> para cadastrar diferentes builds (ex: Gizzmo v4, Larp Original) e alternar rapidamente!
-      </div>
-    `;
-    return;
-  }
-
-  grid.innerHTML = launchers.map((l) => {
-    const isSelected = l.id === selectedLauncherId;
-    const statusBadges = [];
-    if (isSelected) {
-      statusBadges.push('<span class="badge badge-cyan">✓ Ativo</span>');
-    }
-    if (l.exeExists) {
-      statusBadges.push('<span class="badge badge-success">Pronto</span>');
-    } else {
-      statusBadges.push('<span class="badge badge-warning">⚠️ Exe ausente</span>');
-    }
-    if (l.disableTrueKeys) {
-      statusBadges.push('<span class="badge badge-warning">🎮 Sem TrueKeys</span>');
-    }
-    if (l.disableAchievements) {
-      statusBadges.push('<span class="badge badge-warning">🚫 Sem Ach.</span>');
-    }
-
-    let saveStateText = 'Não configurada';
-    if (l.gameSaveConfigured) {
-      if (l.gameSaveType === 'junction') {
-        saveStateText = l.linkedProfileName ? `🔗 ${l.linkedProfileName}` : '🔗 Junction';
-      } else if (l.gameSaveType === 'directory') {
-        saveStateText = '📁 Pasta real';
-      } else if (l.gameSaveType === 'missing') {
-        saveStateText = '📭 A criar';
-      } else {
-        saveStateText = '⚠️ Inválida';
-      }
-    }
-
-    return `
-      <div class="launcher-card ${isSelected ? 'selected' : ''}" data-launcher-id="${escapeHtml(l.id)}" style="--card-accent: ${escapeHtml(l.color || COLORS[1])}">
-        <div class="profile-card-top">
-          <div class="profile-card-title">${escapeHtml(l.name)}</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">${statusBadges.join('')}</div>
-        </div>
-        <div class="profile-card-desc">${escapeHtml(l.description || 'Sem notas')}</div>
-        <div class="launcher-card-paths">
-          <div class="launcher-path-row">
-            <span class="launcher-path-label">🚀 Script/Exe:</span>
-            <span class="launcher-path-val" title="${escapeHtml(l.resolvedExe || l.launcherExe)}">${escapeHtml(l.launcherExe || '—')}</span>
-          </div>
-          <div class="launcher-path-row">
-            <span class="launcher-path-label">📂 Pasta:</span>
-            <span class="launcher-path-val" title="${escapeHtml(l.launcherDir)}">${escapeHtml(l.launcherDir || '—')}</span>
-          </div>
-          <div class="launcher-path-row">
-            <span class="launcher-path-label">💾 Saves:</span>
-            <span class="launcher-path-val" title="${escapeHtml(l.gameSaveDir)}">${escapeHtml(l.gameSaveDir || 'Não configurada')}</span>
-          </div>
-          ${l.launcherArgs ? `
-            <div class="launcher-path-row">
-              <span class="launcher-path-label">⚙️ Args:</span>
-              <span class="launcher-path-val" title="${escapeHtml(l.launcherArgs)}">${escapeHtml(l.launcherArgs)}</span>
-            </div>
-          ` : ''}
-        </div>
-        <div class="profile-card-stats">
-          <span>${escapeHtml(saveStateText)}</span>
-          <span>🕒 ${l.lastUsedAt ? `Usado: ${formatDate(l.lastUsedAt)}` : 'Nunca iniciado'}</span>
-        </div>
-        <div class="profile-card-actions">
-          <button class="icon-btn" data-launcher-action="edit" data-id="${escapeHtml(l.id)}" title="Editar launcher">✏️ Editar</button>
-          <button class="icon-btn" data-launcher-action="clone" data-id="${escapeHtml(l.id)}" title="Clonar launcher">🧬 Clonar</button>
-          <button class="icon-btn" data-launcher-action="open" data-id="${escapeHtml(l.id)}" title="Abrir pasta do launcher no Explorer">📂</button>
-          <button class="icon-btn danger" data-launcher-action="delete" data-id="${escapeHtml(l.id)}" title="Excluir launcher" style="margin-left:auto;">🗑️</button>
-        </div>
-      </div>
-    `;
-  }).join('');
-}
-
-function renderProfilesGrid() {
-  const grid = document.getElementById('profilesGrid');
-  const { profiles } = appState;
-
-  if (profiles.length === 0) {
-    grid.innerHTML = `
-      <div class="empty-state" style="grid-column: 1 / -1;">
-        Nenhum perfil criado ainda. Clique em <strong>"＋ Novo Perfil"</strong> para importar seu save pro AppData!
-      </div>
-    `;
-    return;
-  }
-
-  grid.innerHTML = profiles.map((p) => {
-    const isSelected = p.id === selectedProfileId;
-    const statusBadge = p.isLinked
-      ? '<span class="badge badge-success">🔗 Linkado</span>'
-      : p.isActive
-        ? '<span class="badge badge-cyan">✓ Ativo</span>'
-        : '';
-    const tkBadge = p.disableTrueKeys === true
-      ? '<span class="badge badge-warning">🎮 Controle</span>'
-      : p.disableTrueKeys === false
-        ? '<span class="badge badge-neutral">⌨️ TrueKeys</span>'
-        : '';
-    const achTotal = Number(p.achievementsTotal) || 54;
-    const achUnlocked = Number(p.achievementsUnlocked) || 0;
-    const achBadge = (appState?.achievementsStatus?.installed || achUnlocked > 0)
-      ? `<span class="badge badge-gold badge-clickable" data-open-achievements="${escapeHtml(p.id)}" title="Ver achievements deste perfil">🏆 ${achUnlocked}/${achTotal}</span>`
-      : '';
-    const achOffBadge = p.disableAchievements === true
-      ? '<span class="badge badge-warning">🚫 Sem Ach.</span>'
-      : '';
-
-    const playingBadge = p.isPlayingNow
-      ? '<span class="badge badge-live">🟢 Jogando</span>'
-      : '';
-
-    return `
-      <div class="profile-card ${isSelected ? 'selected' : ''}" data-profile-id="${escapeHtml(p.id)}" style="--card-accent: ${escapeHtml(p.color || COLORS[0])}">
-        <div class="profile-card-top">
-          <div class="profile-card-title">${escapeHtml(p.name)}</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">${playingBadge}${statusBadge}${achBadge}${tkBadge}${achOffBadge}</div>
-        </div>
-        <div class="profile-card-desc">${escapeHtml(p.description || 'Sem notas')}</div>
-        <div class="profile-card-stats">
-          <span>📄 ${p.fileCount} arq.</span>
-          <span>💾 ${escapeHtml(p.formattedSize)}</span>
-          <span title="Playtime estimado">⏱️ ${escapeHtml(formatPlaytime(p.playtimeSeconds))}</span>
-          <span>🕒 ${p.latestMtimeIso ? formatDate(p.latestMtimeIso) : 'Vazio'}</span>
-        </div>
-        <div class="profile-card-actions">
-          <button class="icon-btn" data-action="edit" data-id="${escapeHtml(p.id)}" title="Editar perfil">✏️ Editar</button>
-          <button class="icon-btn" data-action="clone" data-id="${escapeHtml(p.id)}" title="Clonar perfil">🧬 Clonar</button>
-          <button class="icon-btn" data-action="export" data-id="${escapeHtml(p.id)}" title="Exportar perfil como .zip (save + achievements)">📤</button>
-          <button class="icon-btn" data-action="open" data-id="${escapeHtml(p.id)}" title="Abrir pasta no Explorer">📂</button>
-          <button class="icon-btn danger" data-action="delete" data-id="${escapeHtml(p.id)}" title="Excluir perfil (cria backup antes)" style="margin-left:auto;">🗑️</button>
-        </div>
-      </div>
-    `;
-  }).join('');
-}
-
-function renderBackups() {
-  const { backups, config } = appState;
-  const totalBytes = backups.reduce((acc, b) => acc + (b.totalBytes || 0), 0);
-
-  document.getElementById('backupTotalCount').textContent = backups.length;
-  document.getElementById('backupTotalSize').textContent = formatBytes(totalBytes);
-  document.getElementById('backupRetentionLabel').textContent = `Últimos ${config.maxAutoBackups} automáticos`;
-
-  const list = document.getElementById('backupsList');
-  if (backups.length === 0) {
-    list.innerHTML = `
-      <div class="empty-state">
-        Nenhum backup criado ainda. Backups automáticos são gerados sempre que você troca de perfil ou clica em Jogar!
-      </div>
-    `;
-    return;
-  }
-
-  list.innerHTML = backups.map((b) => {
-    const typeBadge = b.manual
-      ? '<span class="badge badge-cyan">Manual / Protegido</span>'
-      : '<span class="badge badge-neutral">Automático</span>';
-    return `
-      <div class="backup-item">
-        <div class="backup-info">
-          <div class="backup-title-row">
-            <strong>${escapeHtml(b.note || b.profileName)}</strong>
-            ${typeBadge}
-            <span class="badge">${escapeHtml(b.reason)}</span>
-          </div>
-          <div class="backup-meta">
-            📅 ${formatDate(b.createdAt)} • 👤 ${escapeHtml(b.profileName || 'Jogo')} • 📄 ${b.fileCount} arq. • 💾 ${escapeHtml(b.formattedSize)}
-          </div>
-        </div>
-        <div class="backup-actions">
-          <button class="btn btn-secondary btn-sm" data-restore-backup="${escapeHtml(b.id)}">♻️ Restaurar</button>
-          <button class="btn btn-danger btn-sm" data-delete-backup="${escapeHtml(b.id)}">🗑️</button>
-        </div>
-      </div>
-    `;
-  }).join('');
-}
-
-function renderSettingsForm() {
-  const { config, gameSaveStatus, launcherStatus, dataDir } = appState;
-
-  document.getElementById('cfgGameSaveDir').value = config.gameSaveDir || '';
-  document.getElementById('cfgLauncherDir').value = config.launcherDir || '';
-  document.getElementById('cfgLauncherExe').value = config.launcherExe || '';
-  document.getElementById('cfgLauncherArgs').value = config.launcherArgs || '';
-  const cfgDisableTrueKeysEl = document.getElementById('cfgDisableTrueKeys');
-  if (cfgDisableTrueKeysEl) {
-    cfgDisableTrueKeysEl.checked = Boolean(config.disableTrueKeys);
-  }
-  const cfgOpenIniBtn = document.getElementById('btnSettingsOpenTrueKeysIni');
-  if (cfgOpenIniBtn) {
-    cfgOpenIniBtn.classList.toggle('hidden', !appState.trueKeysStatus?.iniExists);
-  }
-  const cfgDisableAchEl = document.getElementById('cfgDisableAchievements');
-  if (cfgDisableAchEl) {
-    cfgDisableAchEl.checked = Boolean(config.disableAchievements);
-  }
-  const cfgOpenAchCfgBtn = document.getElementById('btnSettingsOpenAchievementsConfig');
-  if (cfgOpenAchCfgBtn) {
-    const isMeritline = appState.achievementsStatus?.provider === 'meritline';
-    cfgOpenAchCfgBtn.classList.toggle('hidden', !(appState.achievementsStatus?.installed || appState.achievementsStatus?.configExists));
-    cfgOpenAchCfgBtn.textContent = isMeritline ? '🎨 temas' : '📝 config.ini';
-    cfgOpenAchCfgBtn.title = isMeritline
-      ? 'Abrir pasta de temas do Meritline'
-      : 'Abrir config.ini de Achievements';
-  }
-  const cfgOpenAchLogBtn = document.getElementById('btnSettingsOpenAchievementsLog');
-  if (cfgOpenAchLogBtn) {
-    cfgOpenAchLogBtn.classList.toggle('hidden', !appState.achievementsStatus?.logExists);
-  }
-  document.getElementById('cfgAutoBackup').checked = Boolean(config.autoBackupBeforePlay);
-  document.getElementById('cfgMaxBackups').value = config.maxAutoBackups || 25;
-  document.getElementById('cfgDataDir').textContent = dataDir;
-  const disableAdsEl = document.getElementById('cfgDisableAds');
-  if (disableAdsEl) {
-    disableAdsEl.checked = Boolean(config.disableAds);
-  }
-  setAdsVisibility(Boolean(config.disableAds));
-
-  const modeRadio = document.querySelector(`input[name="switchMode"][value="${config.switchMode}"]`);
-  if (modeRadio) modeRadio.checked = true;
-
-  // Badges de validação
-  const gsBadge = document.getElementById('cfgGameSaveBadge');
-  if (!gameSaveStatus.configured) {
-    gsBadge.className = 'badge badge-warning';
-    gsBadge.textContent = 'Pendente';
-    document.getElementById('cfgGameSaveHint').textContent = '';
-  } else if (gameSaveStatus.type === 'junction') {
-    gsBadge.className = 'badge badge-success';
-    gsBadge.textContent = '🔗 Junction Ativo';
-    document.getElementById('cfgGameSaveHint').textContent =
-      `Apontando para: ${gameSaveStatus.junctionTarget || '—'}`;
-  } else {
-    gsBadge.className = 'badge badge-cyan';
-    gsBadge.textContent = gameSaveStatus.exists ? '✓ Pasta Encontrada' : 'Será criada ao jogar';
-    document.getElementById('cfgGameSaveHint').textContent = gameSaveStatus.exists
-      ? `${gameSaveStatus.fileCount} arquivo(s) (${gameSaveStatus.formattedSize})`
-      : 'A pasta ainda não existe — será criada/linkada automaticamente no primeiro Play.';
-  }
-
-  const lBadge = document.getElementById('cfgLauncherBadge');
-  if (launcherStatus.exeExists) {
-    lBadge.className = 'badge badge-success';
-    lBadge.textContent = '✓ Pronto';
-  } else if (launcherStatus.dirConfigured) {
-    lBadge.className = 'badge badge-warning';
-    lBadge.textContent = 'Selecione o .exe';
-  } else {
-    lBadge.className = 'badge badge-warning';
-    lBadge.textContent = 'Pendente';
-  }
-
-  const settingsBanner = document.getElementById('settingsLauncherBanner');
-  if (settingsBanner) {
-    if (launcherStatus.selectedLauncherName) {
-      document.getElementById('settingsLauncherBannerTitle').textContent =
-        `Editando o launcher selecionado: ${launcherStatus.selectedLauncherName}`;
-      settingsBanner.classList.remove('hidden');
-    } else {
-      settingsBanner.classList.add('hidden');
-    }
-  }
-
-  populateLauncherDropdown(launcherStatus.detectedExecutables || [], config.launcherExe);
-}
-
-function populateLauncherDropdown(executables, currentValue = '') {
-  const select = document.getElementById('cfgLauncherExeSelect');
-  if (!executables || executables.length === 0) {
-    select.classList.add('hidden');
-    select.innerHTML = '';
-    return;
-  }
-  select.classList.remove('hidden');
-  select.innerHTML = '<option value="">— Detectados na pasta —</option>' +
-    executables.map((e) => `<option value="${escapeHtml(e.relPath)}" ${e.relPath === currentValue ? 'selected' : ''}>${escapeHtml(e.relPath)}</option>`).join('');
-}
-
-function foldText(str) {
-  return String(str || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
-function getTrophyTier(score) {
-  if (score >= 40) return { key: 'gold', icon: '🥇', label: achLang === 'en' ? 'Gold' : 'Ouro' };
-  if (score >= 20) return { key: 'silver', icon: '🥈', label: achLang === 'en' ? 'Silver' : 'Prata' };
-  return { key: 'bronze', icon: '🥉', label: 'Bronze' };
-}
-
-function formatUnixSeconds(ts) {
-  if (!ts || ts <= 1) return '';
-  try {
-    return new Date(ts * 1000).toLocaleString('pt-BR', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit'
-    });
-  } catch {
-    return '';
-  }
-}
-
-function syncAchievementsProfilePicker() {
-  const select = document.getElementById('achProfileSelect');
-  if (!select || !appState) return;
-  const profiles = appState.profiles || [];
-  if (profiles.length === 0) {
-    achViewingProfileId = null;
-    select.innerHTML = '<option value="">Nenhum perfil criado</option>';
-    select.disabled = true;
-    return;
-  }
-  if (!achViewingProfileId || !profiles.some((p) => p.id === achViewingProfileId)) {
-    achViewingProfileId = selectedProfileId || profiles[0].id;
-  }
-  select.disabled = false;
-  select.innerHTML = profiles.map((p) => {
-    const u = Number(p.achievementsUnlocked) || 0;
-    const t = Number(p.achievementsTotal) || 54;
-    return `<option value="${escapeHtml(p.id)}" ${p.id === achViewingProfileId ? 'selected' : ''}>${escapeHtml(p.name)} (${u}/${t})</option>`;
-  }).join('');
-}
-
-async function loadAchievementsTab(profileId = null) {
-  syncAchievementsProfilePicker();
-  const targetId = profileId || achViewingProfileId || selectedProfileId || appState?.profiles?.[0]?.id;
-  if (!targetId) {
-    cachedAchievementsData = null;
-    renderAchievementsTab();
-    return;
-  }
-  achViewingProfileId = targetId;
-  const select = document.getElementById('achProfileSelect');
-  if (select && select.value !== targetId) select.value = targetId;
-
-  const res = await api(`/api/profiles/${encodeURIComponent(targetId)}/achievements`);
-  if (res) {
-    cachedAchievementsData = res;
-    renderAchievementsTab();
-  }
-}
-
-function openAchievementsForProfile(profileId) {
-  if (profileId) {
-    achViewingProfileId = profileId;
-  }
-  switchTab('achievements');
-}
-
-function renderAchievementsTab() {
-  const listEl = document.getElementById('achList');
-  if (!listEl) return;
-
-  const langBtn = document.getElementById('btnAchToggleLang');
-  if (langBtn) {
-    langBtn.textContent = achLang === 'en' ? '🌐 EN' : '🌐 PT-BR';
-  }
-
-  if (!cachedAchievementsData) {
-    document.getElementById('achStatUnlocked').textContent = '0 / 54';
-    document.getElementById('achStatScore').textContent = '0 / 1000 G';
-    document.getElementById('achStatPercent').textContent = '0%';
-    document.getElementById('achStatTrophies').textContent = '🥇 0 • 🥈 0 • 🥉 0';
-    const achPtEmpty = document.getElementById('achStatPlaytime');
-    if (achPtEmpty) achPtEmpty.textContent = '⏱️ 0m';
-    document.getElementById('achProgressFill').style.width = '0%';
-    document.getElementById('achPlatinumBadge')?.classList.add('hidden');
-    listEl.innerHTML = '<div class="empty-state" style="grid-column: 1 / -1;">Crie ou selecione um perfil para visualizar as conquistas.</div>';
-    return;
-  }
-
-  const entryMap = new Map();
-  for (const e of (cachedAchievementsData.entries || [])) {
-    entryMap.set(Number(e.id), e);
-  }
-  const pinnedSet = new Set((cachedAchievementsData.pinnedIds || []).map(Number));
-
-  let unlockedCount = 0;
-  let earnedScore = 0;
-  let goldCount = 0;
-  let silverCount = 0;
-  let bronzeCount = 0;
-  let lockedCount = 0;
-  let pinnedCount = 0;
-
-  const rows = ACHIEVEMENTS_CATALOG.map((item) => {
-    const entry = entryMap.get(item.id) || { id: item.id, pct: 0, unlockedAt: 0 };
-    const unlocked = entry.pct >= 100 || entry.unlockedAt > 0;
-    const pinned = pinnedSet.has(item.id);
-    const tier = getTrophyTier(item.score);
-    const [title, desc] = achLang === 'en' ? item.en : item.pt;
-    if (unlocked) {
-      unlockedCount += 1;
-      earnedScore += item.score;
-      if (tier.key === 'gold') goldCount += 1;
-      else if (tier.key === 'silver') silverCount += 1;
-      else bronzeCount += 1;
-    } else {
-      lockedCount += 1;
-    }
-    if (pinned) pinnedCount += 1;
-    return {
-      ...item,
-      title,
-      desc,
-      tier,
-      pct: unlocked ? 100 : (Number(entry.pct) || 0),
-      unlockedAt: Number(entry.unlockedAt) || 0,
-      unlocked,
-      pinned
-    };
-  });
-
-  const totalCount = ACHIEVEMENTS_CATALOG.length;
-  const pctTotal = Math.round((unlockedCount / totalCount) * 100);
-  document.getElementById('achStatUnlocked').textContent = `${unlockedCount} / ${totalCount}`;
-  document.getElementById('achStatScore').textContent = `${earnedScore} / 1000 G`;
-  document.getElementById('achStatPercent').textContent = `${pctTotal}%`;
-  document.getElementById('achStatTrophies').textContent = `🥇 ${goldCount} • 🥈 ${silverCount} • 🥉 ${bronzeCount}`;
-  const achPtEl = document.getElementById('achStatPlaytime');
-  if (achPtEl) {
-    const viewingProfile = (appState?.profiles || []).find((p) => p.id === achViewingProfileId);
-    achPtEl.textContent = `⏱️ ${formatPlaytime(viewingProfile?.playtimeSeconds || 0)}`;
-  }
-  document.getElementById('achProgressFill').style.width = `${pctTotal}%`;
-  document.getElementById('achPlatinumBadge')?.classList.toggle('hidden', unlockedCount < totalCount);
-
-  // Atualiza contadores nas pílulas de filtro
-  const filterCounts = { all: totalCount, unlocked: unlockedCount, locked: lockedCount, pinned: pinnedCount };
-  const filterLabels = { all: 'Todos', unlocked: 'Desbloqueados', locked: 'Bloqueados', pinned: '📌 Fixados' };
-  document.querySelectorAll('#achFilterGroup .ach-filter-btn').forEach((btn) => {
-    const f = btn.dataset.achFilter;
-    btn.classList.toggle('active', f === achFilter);
-    btn.textContent = `${filterLabels[f]} (${filterCounts[f] ?? 0})`;
-  });
-
-  const q = foldText(achSearch.trim());
-  let filtered = rows.filter((r) => {
-    if (achFilter === 'unlocked' && !r.unlocked) return false;
-    if (achFilter === 'locked' && r.unlocked) return false;
-    if (achFilter === 'pinned' && !r.pinned) return false;
-    if (q) {
-      const hay = foldText(`${r.pt[0]} ${r.pt[1]} ${r.en[0]} ${r.en[1]} #${r.id}`);
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  if (achSort === 'unlocked') {
-    filtered.sort((a, b) => Number(b.unlocked) - Number(a.unlocked) || (b.unlockedAt - a.unlockedAt) || (b.pct - a.pct) || (a.id - b.id));
-  } else if (achSort === 'score') {
-    filtered.sort((a, b) => (b.score - a.score) || (a.id - b.id));
-  } else if (achSort === 'name') {
-    filtered.sort((a, b) => a.title.localeCompare(b.title, achLang === 'en' ? 'en' : 'pt-BR'));
-  } else {
-    filtered.sort((a, b) => a.id - b.id);
-  }
-
-  if (filtered.length === 0) {
-    listEl.innerHTML = `<div class="empty-state" style="grid-column: 1 / -1;">Nenhuma conquista encontrada para o filtro atual.</div>`;
-    return;
-  }
-
-  listEl.innerHTML = filtered.map((r) => {
-    const dateStr = r.unlocked ? formatUnixSeconds(r.unlockedAt) : '';
-    const partialBar = (!r.unlocked && r.pct > 0)
-      ? `<div class="ach-partial-wrap"><div class="ach-partial-track"><div class="ach-partial-fill" style="width:${r.pct}%"></div></div><span class="ach-partial-pct">${r.pct}%</span></div>`
-      : '';
-    return `
-      <div class="ach-card ${r.unlocked ? 'is-unlocked' : 'is-locked'} tier-${r.tier.key}">
-        <div class="ach-icon-box" title="${escapeHtml(r.tier.label)}">${r.unlocked ? r.tier.icon : '🔒'}</div>
-        <div class="ach-body">
-          <div class="ach-top-row">
-            <div class="ach-title">${escapeHtml(r.title)}</div>
-            <div class="ach-right-pills">
-              <span class="ach-score-pill">${r.score} G</span>
-              <button type="button" class="ach-pin-btn ${r.pinned ? 'is-pinned' : ''}" data-ach-pin="${r.id}" title="${r.pinned ? 'Desafixar conquista' : 'Fixar conquista (sincroniza com o Meritline)'}">📌</button>
-            </div>
-          </div>
-          <div class="ach-desc">${escapeHtml(r.desc)}</div>
-          ${partialBar}
-          <div class="ach-meta-row">
-            <span>#${r.id} • ${escapeHtml(r.tier.label)}</span>
-            ${r.unlocked
-              ? `<span class="ach-unlocked-date">✓ Desbloqueado${dateStr ? ` em ${escapeHtml(dateStr)}` : ''}</span>`
-              : '<span>Bloqueado</span>'}
-          </div>
-        </div>
-      </div>
-    `;
-  }).join('');
-}
-
-async function loadLogs() {
-  const data = await api('/api/logs?limit=200');
-  if (!data) return;
-  cachedLogs = data.logs || [];
-  renderLogs();
-}
-
-function renderLogs() {
-  const filter = document.getElementById('logFilter').value;
-  const container = document.getElementById('logsContainer');
-  const filtered = filter === 'ALL' ? cachedLogs : cachedLogs.filter((l) => l.level === filter);
-
-  if (filtered.length === 0) {
-    container.innerHTML = '<div class="empty-state">Nenhum registro encontrado para este filtro.</div>';
-    return;
-  }
-
-  container.innerHTML = filtered.map((l) => `
-    <div class="log-row">
-      <span class="log-time">${escapeHtml(formatDate(l.timestamp))}</span>
-      <span class="log-level ${escapeHtml(l.level)}">${escapeHtml(l.level)}</span>
-      <div class="log-msg">
-        <span class="log-event">[${escapeHtml(l.event)}]</span>
-        <span>${escapeHtml(l.message)}</span>
-      </div>
-    </div>
-  `).join('');
-}
-
-// ========================
-// LAUNCHER MODAL
-// ========================
-function renderLauncherColorPicker(activeColor) {
-  const wrap = document.getElementById('lmColorPicker');
-  wrap.innerHTML = COLORS.map((c) => `
-    <button type="button" class="color-swatch ${c === activeColor ? 'active' : ''}" data-color="${c}" style="background:${c}"></button>
-  `).join('');
-}
-
-function populateLmLauncherDropdown(executables, currentValue = '') {
-  const select = document.getElementById('lmLauncherExeSelect');
-  if (!executables || executables.length === 0) {
-    select.classList.add('hidden');
-    select.innerHTML = '';
-    return;
-  }
-  select.classList.remove('hidden');
-  select.innerHTML = '<option value="">— Detectados na pasta —</option>' +
-    executables.map((e) => `<option value="${escapeHtml(e.relPath)}" ${e.relPath === currentValue ? 'selected' : ''}>${escapeHtml(e.relPath)}</option>`).join('');
-}
-
-function openCreateLauncherModal() {
-  document.getElementById('launcherModalTitle').textContent = 'Novo Launcher / Build';
-  document.getElementById('lmLauncherId').value = '';
-  document.getElementById('lmName').value = '';
-  document.getElementById('lmDescription').value = '';
-  document.getElementById('lmLauncherDir').value = '';
-  document.getElementById('lmLauncherExe').value = '';
-  document.getElementById('lmLauncherArgs').value = '';
-  const lmTkNew = document.getElementById('lmDisableTrueKeys');
-  if (lmTkNew) lmTkNew.checked = false;
-  const lmAchNew = document.getElementById('lmDisableAchievements');
-  if (lmAchNew) lmAchNew.checked = false;
-  document.getElementById('lmGameSaveDir').value = appState?.config?.gameSaveDir || '';
-  populateLmLauncherDropdown([], '');
-  document.getElementById('lmSubmitBtn').textContent = 'Criar e Selecionar Launcher';
-  renderLauncherColorPicker(COLORS[((appState?.launchers?.length || 0) + 1) % COLORS.length]);
-  openModal('launcherModal');
-}
-
-async function openEditLauncherModal(launcherId) {
-  const launcher = (appState?.launchers || []).find((l) => l.id === launcherId);
-  if (!launcher) return;
-  document.getElementById('launcherModalTitle').textContent = `Editar Launcher — ${launcher.name}`;
-  document.getElementById('lmLauncherId').value = launcher.id;
-  document.getElementById('lmName').value = launcher.name;
-  document.getElementById('lmDescription').value = launcher.description || '';
-  document.getElementById('lmLauncherDir').value = launcher.launcherDir || '';
-  document.getElementById('lmLauncherExe').value = launcher.launcherExe || '';
-  document.getElementById('lmLauncherArgs').value = launcher.launcherArgs || '';
-  const lmTkEdit = document.getElementById('lmDisableTrueKeys');
-  if (lmTkEdit) lmTkEdit.checked = Boolean(launcher.disableTrueKeys);
-  const lmAchEdit = document.getElementById('lmDisableAchievements');
-  if (lmAchEdit) lmAchEdit.checked = Boolean(launcher.disableAchievements);
-  document.getElementById('lmGameSaveDir').value = launcher.gameSaveDir || '';
-  document.getElementById('lmSubmitBtn').textContent = 'Salvar Alterações';
-  renderLauncherColorPicker(launcher.color || COLORS[1]);
-  populateLmLauncherDropdown([], launcher.launcherExe || '');
-  openModal('launcherModal');
-
-  if (launcher.launcherDir) {
-    const scan = await api('/api/scan-launcher', { method: 'POST', body: { dir: launcher.launcherDir } });
-    if (scan && scan.executables) {
-      populateLmLauncherDropdown(scan.executables, launcher.launcherExe || '');
-    }
-  }
-}
-
-// ========================
-// PROFILE MODAL
-// ========================
-function renderColorPicker(activeColor) {
-  const wrap = document.getElementById('pmColorPicker');
-  wrap.innerHTML = COLORS.map((c) => `
-    <button type="button" class="color-swatch ${c === activeColor ? 'active' : ''}" data-color="${c}" style="background:${c}"></button>
-  `).join('');
-}
-
-function openCreateProfileModal() {
-  document.getElementById('profileModalTitle').textContent = 'Novo Perfil de Save';
-  document.getElementById('pmProfileId').value = '';
-  document.getElementById('pmName').value = '';
-  document.getElementById('pmDescription').value = '';
-  const pmTkNew = document.getElementById('pmDisableTrueKeys');
-  if (pmTkNew) pmTkNew.checked = Boolean(appState?.config?.disableTrueKeys);
-  const pmAchNew = document.getElementById('pmDisableAchievements');
-  if (pmAchNew) pmAchNew.checked = Boolean(appState?.config?.disableAchievements);
-  const pmPtHNew = document.getElementById('pmPlaytimeHours');
-  const pmPtMNew = document.getElementById('pmPlaytimeMinutes');
-  if (pmPtHNew) { pmPtHNew.value = '0'; pmPtHNew.dataset.initialH = '0'; }
-  if (pmPtMNew) { pmPtMNew.value = '0'; pmPtMNew.dataset.initialM = '0'; }
-  document.getElementById('pmSourceDir').value = '';
-  document.getElementById('pmSourcePreview').classList.add('hidden');
-  document.getElementById('pmSourceSection').classList.remove('hidden');
-  document.querySelector('input[name="pmSourceMode"][value="import"]').checked = true;
-  document.getElementById('pmImportDirGroup').classList.remove('hidden');
-  document.getElementById('pmSubmitBtn').textContent = 'Criar Perfil e Copiar pro AppData';
-  renderColorPicker(COLORS[(appState?.profiles?.length || 0) % COLORS.length]);
-  openModal('profileModal');
-}
-
-function openEditProfileModal(profileId) {
-  const profile = appState.profiles.find((p) => p.id === profileId);
-  if (!profile) return;
-  document.getElementById('profileModalTitle').textContent = `Editar Perfil — ${profile.name}`;
-  document.getElementById('pmProfileId').value = profile.id;
-  document.getElementById('pmName').value = profile.name;
-  document.getElementById('pmDescription').value = profile.description || '';
-  const pmTkEdit = document.getElementById('pmDisableTrueKeys');
-  if (pmTkEdit) {
-    pmTkEdit.checked = typeof profile.disableTrueKeys === 'boolean'
-      ? profile.disableTrueKeys
-      : Boolean(appState?.config?.disableTrueKeys);
-  }
-  const pmAchEdit = document.getElementById('pmDisableAchievements');
-  if (pmAchEdit) {
-    pmAchEdit.checked = typeof profile.disableAchievements === 'boolean'
-      ? profile.disableAchievements
-      : Boolean(appState?.config?.disableAchievements);
-  }
-  const totalMins = Math.floor((Number(profile.playtimeSeconds) || 0) / 60);
-  const initH = String(Math.floor(totalMins / 60));
-  const initM = String(totalMins % 60);
-  const pmPtHEdit = document.getElementById('pmPlaytimeHours');
-  const pmPtMEdit = document.getElementById('pmPlaytimeMinutes');
-  if (pmPtHEdit) { pmPtHEdit.value = initH; pmPtHEdit.dataset.initialH = initH; }
-  if (pmPtMEdit) { pmPtMEdit.value = initM; pmPtMEdit.dataset.initialM = initM; }
-  document.getElementById('pmSourceSection').classList.add('hidden');
-  document.getElementById('pmSubmitBtn').textContent = 'Salvar Alterações';
-  renderColorPicker(profile.color || COLORS[0]);
-  openModal('profileModal');
-}
-
-async function previewProfileSourceDir(dirPath) {
-  const previewEl = document.getElementById('pmSourcePreview');
-  if (!dirPath || !dirPath.trim()) {
-    previewEl.classList.add('hidden');
-    return;
-  }
-  const res = await api('/api/preview-folder', {
-    method: 'POST',
-    body: { path: dirPath }
-  });
-  if (!res || !res.preview) {
-    previewEl.classList.add('hidden');
-    return;
-  }
-  const p = res.preview;
-  previewEl.innerHTML = `
-    <strong>✓ Pasta válida encontrada!</strong>
-    ${p.autoDetectedSubdir ? `<br/><span style="color:#00e5ff;">🔍 Pasta real de saves detectada automaticamente em: <code>${escapeHtml(p.path)}</code></span>` : ''}
-    <br/>Serão copiados <strong>${p.fileCount} arquivo(s)</strong> (${escapeHtml(p.formattedSize)}) para o AppData.
-    ${p.latestMtimeIso ? `<br/>Última modificação: ${formatDate(p.latestMtimeIso)}` : ''}
-    ${p.fileCount === 0 ? '<br/><span style="color:#ffb703;">Atenção: esta pasta está vazia no momento.</span>' : ''}
-  `;
-  previewEl.classList.remove('hidden');
-}
-
-// ========================
-// PLAY / SWITCH / CONFIRM FLOW
-// ========================
-async function triggerProfileAction(mode, profileId, extraBody = {}) {
-  const endpoint = mode === 'play'
-    ? `/api/profiles/${encodeURIComponent(profileId)}/play`
-    : `/api/profiles/${encodeURIComponent(profileId)}/switch`;
-
-  const payload = { ...extraBody };
-  if (selectedLauncherId && !payload.launcherId) {
-    payload.launcherId = selectedLauncherId;
-  }
-
-  const loadingMsg = mode === 'play'
-    ? 'Validando saves, criando backup e iniciando o Launcher...'
-    : 'Aplicando perfil e criando backup de segurança...';
-
-  const res = await api(endpoint, { method: 'POST', body: payload, loadingMsg });
-  if (!res) return;
-
-  if (res.requiresConfirmation) {
-    openConfirmationModal(res.confirmation, (resolution, newProfileName) => {
-      triggerProfileAction(mode, profileId, { resolution, newProfileName });
-    });
-    return;
-  }
-
-  const summary = (res.steps || []).join(' • ');
-  showToast(
-    mode === 'play' ? `🎮 GTA VI iniciado com "${res.profile.name}"!` : `✓ Perfil "${res.profile.name}" ativado!`,
-    summary
-  );
-}
-
-function openConfirmationModal(conf, onConfirm) {
-  pendingConfirmAction = onConfirm;
-  document.getElementById('cmTitle').textContent = conf.title || 'Confirmação necessária';
-  document.getElementById('cmDescription').textContent = conf.description || '';
-
-  const detailsEl = document.getElementById('cmDetails');
-  const detailLines = [];
-  if (conf.lastProfileName) detailLines.push(`<div><strong>Último perfil usado:</strong> ${escapeHtml(conf.lastProfileName)}</div>`);
-  if (conf.targetProfileName) detailLines.push(`<div><strong>Perfil selecionado:</strong> ${escapeHtml(conf.targetProfileName)}</div>`);
-  if (conf.fileCount !== undefined) detailLines.push(`<div><strong>Pasta do jogo agora:</strong> ${conf.fileCount} arquivo(s) (${escapeHtml(conf.formattedSize || '')})</div>`);
-  if (conf.latestMtimeIso) detailLines.push(`<div><strong>Timestamp mais recente:</strong> ${formatDate(conf.latestMtimeIso)}</div>`);
-  if (conf.diff) {
-    detailLines.push(`<div><strong>Alterações detectadas:</strong> +${conf.diff.addedCount} novo(s), ~${conf.diff.modifiedCount} modificado(s), -${conf.diff.removedCount} removido(s)</div>`);
-    if (conf.diff.sampleChanged && conf.diff.sampleChanged.length > 0) {
-      detailLines.push(`<div><strong>Arquivos:</strong> <code>${escapeHtml(conf.diff.sampleChanged.join(', '))}</code></div>`);
-    }
-  }
-
-  if (detailLines.length > 0) {
-    detailsEl.innerHTML = detailLines.join('');
-    detailsEl.classList.remove('hidden');
-  } else {
-    detailsEl.classList.add('hidden');
-  }
-
-  const optsWrap = document.getElementById('cmOptions');
-  const options = conf.options || [];
-  optsWrap.innerHTML = options.map((opt, i) => `
-    <label class="cm-option">
-      <input type="radio" name="cmOption" value="${escapeHtml(opt.id)}" ${opt.recommended || i === 0 ? 'checked' : ''} />
-      <div>
-        <strong>${escapeHtml(opt.label)}</strong>
-        <span>${escapeHtml(opt.description || '')}</span>
-      </div>
-    </label>
-  `).join('');
-
-  const newNameWrap = document.getElementById('cmNewProfileNameWrap');
-  const newNameInput = document.getElementById('cmNewProfileName');
-  newNameInput.value = `Save Preservado ${new Date().toLocaleDateString('pt-BR').replace(/\//g, '-')}`;
-
-  const toggleNewName = () => {
-    const chosen = document.querySelector('input[name="cmOption"]:checked')?.value;
-    newNameWrap.classList.toggle('hidden', chosen !== 'import_as_new_profile');
-  };
-  optsWrap.querySelectorAll('input[name="cmOption"]').forEach((r) => r.addEventListener('change', toggleNewName));
-  toggleNewName();
-
-  openModal('confirmModal');
-}
-
-async function handleSyncSession() {
-  const res = await api('/api/sync-session', {
-    method: 'POST',
-    body: { confirm: false },
-    loadingMsg: 'Verificando timestamps da pasta de saves...'
-  });
-  if (!res) return;
-
-  if (res.upToDate) {
-    showToast('Tudo sincronizado!', res.message);
-    return;
-  }
-
-  if (res.needsConfirmation) {
-    const conf = {
-      title: res.mode === 'junction'
-        ? 'Sessão em Modo Link Simbólico (Junction)'
-        : 'Confirmar Sincronização da Sessão (Validação de Timestamp)',
-      description: res.message + (res.warningOlder ? ' ⚠️ ATENÇÃO: Os arquivos da pasta do jogo parecem MAIS ANTIGOS do que o perfil no AppData!' : ''),
-      lastProfileName: res.profileName,
-      diff: res.diff || null,
-      latestMtimeIso: res.latestMtimeIso || res.diff?.afterLatestMtimeIso,
-      options: [
-        {
-          id: 'confirm_sync',
-          label: res.mode === 'junction'
-            ? `Criar backup pós-sessão de "${res.profileName}" agora`
-            : `Confirmar: copiar progresso para "${res.profileName}" (com backup prévio)`,
-          description: res.mode === 'junction'
-            ? 'Salva um snapshot de segurança na aba Backups.'
-            : 'Faz backup do estado antigo do perfil antes de atualizar com os arquivos mais recentes.',
-          recommended: true
-        }
-      ]
-    };
-
-    openConfirmationModal(conf, async () => {
-      const done = await api('/api/sync-session', {
-        method: 'POST',
-        body: { confirm: true, targetProfileId: res.profileId },
-        loadingMsg: 'Sincronizando e criando backup de segurança...'
-      });
-      if (done) {
-        showToast('Sessão verificada com sucesso!', done.message);
-      }
-    });
-  }
-}
-
-// ========================
-// RESTORE BACKUP MODAL
-// ========================
-function openRestoreBackupModal(backupId) {
-  const backup = appState.backups.find((b) => b.id === backupId);
-  if (!backup) return;
-  pendingRestoreBackup = backup;
-
-  document.getElementById('rmSummary').textContent =
-    `Backup de "${backup.profileName}" criado em ${formatDate(backup.createdAt)} (${backup.fileCount} arquivo(s), ${backup.formattedSize}). Escolha onde restaurar:`;
-
-  const origExists = appState.profiles.some((p) => p.id === backup.profileId);
-  const options = [];
-  if (origExists) {
-    options.push({
-      id: 'original_profile',
-      label: `Restaurar no perfil original ("${backup.profileName}")`,
-      description: 'Substitui os arquivos do perfil no AppData por este backup (após criar backup de segurança).',
-      recommended: true
-    });
-  }
-  options.push({
-    id: 'new_profile',
-    label: 'Restaurar como um NOVO perfil',
-    description: 'Cria um perfil separado no AppData sem mexer nos perfis existentes.',
-    recommended: !origExists
-  });
-  if (appState.gameSaveStatus.configured) {
-    options.push({
-      id: 'game_dir',
-      label: 'Restaurar diretamente na pasta do jogo',
-      description: 'Coloca os arquivos deste backup direto na pasta de saves do GTA VI.',
-      recommended: false
-    });
-  }
-
-  const wrap = document.getElementById('rmOptions');
-  wrap.innerHTML = options.map((opt, idx) => `
-    <label class="cm-option">
-      <input type="radio" name="rmOption" value="${opt.id}" ${opt.recommended || idx === 0 ? 'checked' : ''} />
-      <div>
-        <strong>${escapeHtml(opt.label)}</strong>
-        <span>${escapeHtml(opt.description)}</span>
-      </div>
-    </label>
-  `).join('');
-
-  const newNameWrap = document.getElementById('rmNewNameWrap');
-  const newNameInput = document.getElementById('rmNewProfileName');
-  newNameInput.value = `${backup.profileName} (Restaurado)`;
-
-  const toggle = () => {
-    const v = document.querySelector('input[name="rmOption"]:checked')?.value;
-    newNameWrap.classList.toggle('hidden', v !== 'new_profile');
-  };
-  wrap.querySelectorAll('input[name="rmOption"]').forEach((r) => r.addEventListener('change', toggle));
-  toggle();
-
-  openModal('restoreModal');
-}
-
-// ========================
-// EVENT LISTENERS
-// ========================
-function switchTab(tabName) {
-  document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
-  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabName}`));
-  if (tabName === 'logs') loadLogs();
-  if (tabName === 'achievements') loadAchievementsTab(achViewingProfileId || selectedProfileId);
-}
-
-function wireEvents() {
-  // Navegação
-  document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-  });
-
-  document.getElementById('btnGoToSettings').addEventListener('click', () => switchTab('settings'));
-  document.getElementById('btnSettingsGoLaunchers').addEventListener('click', () => switchTab('launchers'));
-
-  // Launchers / Builds
-  document.getElementById('btnNewLauncher').addEventListener('click', openCreateLauncherModal);
-  document.getElementById('btnHeroManageLaunchers').addEventListener('click', () => switchTab('launchers'));
-
-  document.getElementById('heroLauncherSelect').addEventListener('change', async (e) => {
-    const id = e.target.value;
-    if (!id) return;
-    const res = await api(`/api/launchers/${encodeURIComponent(id)}/select`, {
-      method: 'POST',
-      body: {},
-      loadingMsg: 'Alternando launcher ativo...'
-    });
-    if (res && res.launcher) {
-      showToast(`🚀 Launcher ativo: ${res.launcher.name}`, res.launcher.launcherExe || res.launcher.launcherDir);
-    }
-  });
-
-  document.getElementById('heroEnableTrueKeys')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const disableTrueKeys = !enabled;
-    const selectedProfile = (appState?.profiles || []).find((p) => p.id === selectedProfileId);
-    const res = selectedProfile
-      ? await api(`/api/profiles/${encodeURIComponent(selectedProfile.id)}`, {
-          method: 'PUT',
-          body: { disableTrueKeys }
-        })
-      : await api('/api/settings', {
-          method: 'POST',
-          body: { disableTrueKeys }
-        });
-    if (res) {
-      const tkState = res.state?.trueKeysStatus?.state;
-      const scopeLabel = selectedProfile ? `Salvo no perfil "${selectedProfile.name}". ` : '';
-      if (disableTrueKeys) {
-        showToast(
-          '🎮 TrueKeys desativado (Modo Controle)',
-          scopeLabel + (tkState === 'disabled'
-            ? 'DLL original restaurada. Pode jogar com o controle normalmente.'
-            : 'Será aplicado automaticamente ao clicar em Jogar (feche o jogo se estiver aberto).')
-        );
-      } else {
-        showToast(
-          '⌨️ TrueKeys ativado (Teclado/Mouse)',
-          scopeLabel + (tkState === 'enabled'
-            ? 'TrueKeys pronto para iniciar com o jogo.'
-            : 'Será reativado automaticamente ao clicar em Jogar.')
-        );
-      }
-    }
-  });
-
-  const openTrueKeysIni = async () => {
-    const res = await api('/api/open-truekeys-ini', { method: 'POST', body: {} });
-    if (res && res.path) {
-      showToast('📝 truekeys.ini aberto', res.path);
-    }
-  };
-  document.getElementById('btnHeroOpenTrueKeysIni')?.addEventListener('click', openTrueKeysIni);
-  document.getElementById('btnSettingsOpenTrueKeysIni')?.addEventListener('click', openTrueKeysIni);
-
-  document.getElementById('heroEnableAchievements')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const disableAchievements = !enabled;
-    const selectedProfile = (appState?.profiles || []).find((p) => p.id === selectedProfileId);
-    const res = selectedProfile
-      ? await api(`/api/profiles/${encodeURIComponent(selectedProfile.id)}`, {
-          method: 'PUT',
-          body: { disableAchievements }
-        })
-      : await api('/api/settings', {
-          method: 'POST',
-          body: { disableAchievements }
-        });
-    if (res) {
-      const achState = res.state?.achievementsStatus?.state;
-      const isMeritline = res.state?.achievementsStatus?.provider === 'meritline';
-      const shortcutText = isMeritline ? 'PS / Guide / Ctrl+Shift+F8' : 'F11';
-      const scopeLabel = selectedProfile ? `Salvo no perfil "${selectedProfile.name}". ` : '';
-      if (disableAchievements) {
-        showToast(
-          '🚫 Achievements desativado',
-          scopeLabel + (achState === 'disabled'
-            ? 'Achievements.dll pausada para esta build.'
-            : 'Será pausado automaticamente ao clicar em Jogar.')
-        );
-      } else {
-        showToast(
-          isMeritline ? '🏆 Meritline Achievements ativado' : '🏆 Achievements ativado',
-          scopeLabel + (achState === 'enabled'
-            ? `Achievements.dll pronta (atalho: ${shortcutText}).`
-            : 'Será reativado automaticamente ao clicar em Jogar.')
-        );
-      }
-    }
-  });
-
-  const openAchievementsConfig = async () => {
-    const res = await api('/api/open-achievements-config', { method: 'POST', body: {} });
-    if (res && res.path) {
-      const isMeritline = appState?.achievementsStatus?.provider === 'meritline';
-      showToast(
-        isMeritline ? '🎨 Pasta de temas do Meritline aberta' : '📝 config.ini de Achievements aberto',
-        res.path
-      );
-    }
-  };
-  const openAchievementsLog = async () => {
-    const res = await api('/api/open-achievements-log', { method: 'POST', body: {} });
-    if (res && res.path) {
-      showToast('📄 achievements.log aberto', res.path);
-    }
-  };
-  document.getElementById('btnHeroOpenAchievementsConfig')?.addEventListener('click', openAchievementsConfig);
-  document.getElementById('btnSettingsOpenAchievementsConfig')?.addEventListener('click', openAchievementsConfig);
-  document.getElementById('btnHeroOpenAchievementsLog')?.addEventListener('click', openAchievementsLog);
-  document.getElementById('btnSettingsOpenAchievementsLog')?.addEventListener('click', openAchievementsLog);
-
-  // Badges clicáveis 🏆 X/54 -> abrem a aba Achievements direto no perfil
-  document.addEventListener('click', (e) => {
-    const achBadge = e.target.closest('[data-open-achievements]');
-    if (!achBadge) return;
-    e.stopPropagation();
-    openAchievementsForProfile(achBadge.dataset.openAchievements);
-  });
-
-  // Aba Achievements
-  document.getElementById('achProfileSelect')?.addEventListener('change', (e) => {
-    if (e.target.value) loadAchievementsTab(e.target.value);
-  });
-  document.getElementById('btnRefreshAchievements')?.addEventListener('click', async () => {
-    await api('/api/state');
-    await loadAchievementsTab(achViewingProfileId || selectedProfileId);
-    showToast('🏆 Achievements atualizados');
-  });
-  document.getElementById('btnAchToggleLang')?.addEventListener('click', () => {
-    achLang = achLang === 'pt' ? 'en' : 'pt';
-    try { localStorage.setItem('gtavi_saveswitcher_ach_lang', achLang); } catch { /* ignore */ }
-    renderAchievementsTab();
-  });
-  document.getElementById('achFilterGroup')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-ach-filter]');
-    if (!btn) return;
-    achFilter = btn.dataset.achFilter;
-    renderAchievementsTab();
-  });
-  document.getElementById('achSearchInput')?.addEventListener('input', (e) => {
-    achSearch = e.target.value || '';
-    renderAchievementsTab();
-  });
-  document.getElementById('achSortSelect')?.addEventListener('change', (e) => {
-    achSort = e.target.value || 'game';
-    renderAchievementsTab();
-  });
-  document.getElementById('achList')?.addEventListener('click', async (e) => {
-    const pinBtn = e.target.closest('[data-ach-pin]');
-    if (!pinBtn || !achViewingProfileId) return;
-    const id = Number.parseInt(pinBtn.dataset.achPin, 10);
-    if (!Number.isFinite(id)) return;
-    const res = await api(`/api/profiles/${encodeURIComponent(achViewingProfileId)}/achievements/pin`, {
-      method: 'POST',
-      body: { id }
-    });
-    if (res && cachedAchievementsData) {
-      cachedAchievementsData.pinnedIds = res.pinnedIds || [];
-      renderAchievementsTab();
-    }
-  });
-
-  document.getElementById('lmColorPicker').addEventListener('click', (e) => {
-    const btn = e.target.closest('.color-swatch');
-    if (!btn) return;
-    document.querySelectorAll('#lmColorPicker .color-swatch').forEach((s) => s.classList.remove('active'));
-    btn.classList.add('active');
-  });
-
-  document.getElementById('btnPickLmLauncherDir').addEventListener('click', async () => {
-    const res = await api('/api/pick-folder', {
-      method: 'POST',
-      body: {
-        title: 'Selecione a pasta do Launcher / Build',
-        initialDir: document.getElementById('lmLauncherDir').value || appState?.config?.launcherDir || ''
-      }
-    });
-    if (res && res.path) {
-      document.getElementById('lmLauncherDir').value = res.path;
-      const scan = await api('/api/scan-launcher', { method: 'POST', body: { dir: res.path } });
-      if (scan && scan.executables) {
-        populateLmLauncherDropdown(scan.executables, scan.executables[0]?.relPath || '');
-        if (scan.executables.length > 0) {
-          document.getElementById('lmLauncherExe').value = scan.executables[0].relPath;
-        }
-      }
-    }
-  });
-
-  document.getElementById('lmLauncherExeSelect').addEventListener('change', (e) => {
-    if (e.target.value) {
-      document.getElementById('lmLauncherExe').value = e.target.value;
-    }
-  });
-
-  document.getElementById('btnPickLmLauncherFile').addEventListener('click', async () => {
-    const res = await api('/api/pick-file', {
-      method: 'POST',
-      body: {
-        title: 'Selecione o executável ou script do Launcher (.cmd / .exe)',
-        initialDir: document.getElementById('lmLauncherDir').value || appState?.config?.launcherDir || ''
-      }
-    });
-    if (res && res.path) {
-      document.getElementById('lmLauncherExe').value = res.path;
-      if (!document.getElementById('lmLauncherDir').value.trim()) {
-        const idx = Math.max(res.path.lastIndexOf('\\'), res.path.lastIndexOf('/'));
-        if (idx > 0) document.getElementById('lmLauncherDir').value = res.path.slice(0, idx);
-      }
-    }
-  });
-
-  document.getElementById('btnPickLmGameSaveDir').addEventListener('click', async () => {
-    const res = await api('/api/pick-folder', {
-      method: 'POST',
-      body: {
-        title: 'Selecione a pasta de saves desta Build',
-        initialDir: document.getElementById('lmGameSaveDir').value || appState?.config?.gameSaveDir || ''
-      }
-    });
-    if (res && res.path) {
-      document.getElementById('lmGameSaveDir').value = res.path;
-    }
-  });
-
-  document.getElementById('launcherForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const editId = document.getElementById('lmLauncherId').value;
-    const payload = {
-      name: document.getElementById('lmName').value.trim(),
-      description: document.getElementById('lmDescription').value.trim(),
-      color: document.querySelector('#lmColorPicker .color-swatch.active')?.dataset.color || COLORS[1],
-      launcherDir: document.getElementById('lmLauncherDir').value.trim(),
-      launcherExe: document.getElementById('lmLauncherExe').value.trim(),
-      launcherArgs: document.getElementById('lmLauncherArgs').value.trim(),
-      disableTrueKeys: Boolean(document.getElementById('lmDisableTrueKeys')?.checked),
-      disableAchievements: Boolean(document.getElementById('lmDisableAchievements')?.checked),
-      gameSaveDir: document.getElementById('lmGameSaveDir').value.trim()
-    };
-
-    if (editId) {
-      const res = await api(`/api/launchers/${encodeURIComponent(editId)}`, {
-        method: 'PUT',
-        body: payload,
-        loadingMsg: 'Salvando launcher...'
-      });
-      if (res) {
-        closeModal('launcherModal');
-        showToast('Launcher atualizado!', `"${res.launcher.name}" salvo com sucesso.`);
-      }
-      return;
-    }
-
-    const res = await api('/api/launchers', {
-      method: 'POST',
-      body: { ...payload, selectAfterCreate: true },
-      loadingMsg: 'Validando e criando launcher...'
-    });
-    if (res) {
-      closeModal('launcherModal');
-      showToast(`🚀 Launcher "${res.launcher.name}" criado!`, 'Selecionado como launcher ativo.');
-    }
-  });
-
-  document.getElementById('launchersGrid').addEventListener('click', async (e) => {
-    const actionBtn = e.target.closest('[data-launcher-action]');
-    if (actionBtn) {
-      e.stopPropagation();
-      const action = actionBtn.dataset.launcherAction;
-      const id = actionBtn.dataset.id;
-      const launcher = (appState?.launchers || []).find((l) => l.id === id);
-      if (!launcher) return;
-
-      if (action === 'edit') {
-        openEditLauncherModal(id);
-      } else if (action === 'clone') {
-        const res = await api(`/api/launchers/${encodeURIComponent(id)}/duplicate`, {
-          method: 'POST',
-          body: {},
-          loadingMsg: `Clonando "${launcher.name}"...`
-        });
-        if (res) {
-          showToast('Launcher clonado!', `Criado "${res.launcher.name}".`);
-        }
-      } else if (action === 'export') {
-        await exportProfileById(id);
-      } else if (action === 'open') {
-        if (launcher.launcherDir) {
-          api('/api/open-explorer', { method: 'POST', body: { path: launcher.launcherDir } });
-        }
-      } else if (action === 'delete') {
-        openConfirmationModal({
-          title: `Excluir o launcher "${launcher.name}"?`,
-          description: 'Isso remove apenas o atalho/configuração deste launcher do SaveSwitcher. Nenhum arquivo da build ou save será apagado do computador.',
-          options: [
-            {
-              id: 'confirm_delete_launcher',
-              label: `Sim, remover "${launcher.name}" da lista`,
-              description: 'Seus arquivos da build e seus perfis de save continuam intactos.',
-              recommended: true
-            }
-          ]
-        }, async () => {
-          const res = await api(`/api/launchers/${encodeURIComponent(id)}`, {
-            method: 'DELETE',
-            loadingMsg: `Removendo "${launcher.name}"...`
-          });
-          if (res) {
-            showToast('Launcher removido', `"${launcher.name}" foi removido da lista.`);
-          }
-        });
-      }
-      return;
-    }
-
-    const card = e.target.closest('.launcher-card');
-    if (card) {
-      const id = card.dataset.launcherId;
-      if (id === selectedLauncherId) return;
-      const res = await api(`/api/launchers/${encodeURIComponent(id)}/select`, {
-        method: 'POST',
-        body: {},
-        loadingMsg: 'Alternando launcher ativo...'
-      });
-      if (res && res.launcher) {
-        showToast(`🚀 Launcher ativo: ${res.launcher.name}`, res.launcher.launcherExe || res.launcher.launcherDir);
-      }
-    }
-  });
-
-  // Fechar modais
-  document.querySelectorAll('[data-close-modal]').forEach((btn) => {
-    btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
-  });
-
-  // Abrir pastas no Explorer
-  document.getElementById('btnOpenAppData').addEventListener('click', () => {
-    if (appState) api('/api/open-explorer', { method: 'POST', body: { path: appState.dataDir } });
-  });
-  document.getElementById('btnSettingsOpenAppData').addEventListener('click', () => {
-    if (appState) api('/api/open-explorer', { method: 'POST', body: { path: appState.dataDir } });
-  });
-  document.getElementById('btnOpenBackupsFolder').addEventListener('click', () => {
-    if (appState) api('/api/open-explorer', { method: 'POST', body: { path: appState.backupsDir } });
-  });
-
-  // Criar / Importar perfil
-  document.getElementById('btnNewProfile').addEventListener('click', openCreateProfileModal);
-  document.getElementById('btnHeroCreateProfile').addEventListener('click', openCreateProfileModal);
-
-  const exportProfileById = async (profileId) => {
-    const profile = (appState?.profiles || []).find((p) => p.id === profileId);
-    const label = profile ? `"${profile.name}"` : 'perfil';
-    const res = await api(`/api/profiles/${encodeURIComponent(profileId)}/export`, {
-      method: 'POST',
-      body: {},
-      loadingMsg: `Compactando ${label} em .zip...`
-    });
-    if (res && !res.cancelled) {
-      const achInfo = res.includesAchievements
-        ? ` + 🏆 ${res.achievementsUnlocked}/${res.achievementsTotal || 54} achievements`
-        : '';
-      showToast(
-        `📤 Perfil "${res.profileName}" exportado!`,
-        `${res.formattedZipSize} (${res.saveFiles} arq. de save${achInfo}) salvo em ${res.zipPath}`
-      );
-    }
-  };
-
-  const importProfileFromZip = async () => {
-    const res = await api('/api/profiles/import-zip', {
-      method: 'POST',
-      body: {},
-      loadingMsg: 'Extraindo e importando perfil (.zip)...'
-    });
-    if (res && !res.cancelled && res.profile) {
-      selectedProfileId = res.profile.id;
-      const achInfo = res.importedAchievements
-        ? ` + 🏆 ${res.achievementsUnlocked}/${res.achievementsTotal || 54} achievements`
-        : '';
-      showToast(
-        `📥 Perfil "${res.profile.name}" importado!`,
-        `${res.copiedFiles} arquivo(s) (${res.formattedSize})${achInfo} prontos para jogar.`
-      );
-    }
-  };
-
-  document.getElementById('btnImportProfileZip')?.addEventListener('click', importProfileFromZip);
-  document.getElementById('btnHeroImportProfileZip')?.addEventListener('click', importProfileFromZip);
-
-  document.getElementById('pmColorPicker').addEventListener('click', (e) => {
-    const btn = e.target.closest('.color-swatch');
-    if (!btn) return;
-    document.querySelectorAll('#pmColorPicker .color-swatch').forEach((s) => s.classList.remove('active'));
-    btn.classList.add('active');
-  });
-
-  document.querySelectorAll('input[name="pmSourceMode"]').forEach((radio) => {
-    radio.addEventListener('change', () => {
-      const mode = document.querySelector('input[name="pmSourceMode"]:checked').value;
-      document.getElementById('pmImportDirGroup').classList.toggle('hidden', mode !== 'import');
-    });
-  });
-
-  document.getElementById('btnPickProfileSource').addEventListener('click', async () => {
-    const res = await api('/api/pick-folder', {
-      method: 'POST',
-      body: {
-        title: 'Selecione a pasta onde está o save deste perfil',
-        initialDir: document.getElementById('pmSourceDir').value || appState?.config?.gameSaveDir || ''
-      }
-    });
-    if (res && res.path) {
-      document.getElementById('pmSourceDir').value = res.path;
-      previewProfileSourceDir(res.path);
-    }
-  });
-
-  document.getElementById('pmSourceDir').addEventListener('blur', (e) => {
-    if (e.target.value.trim()) previewProfileSourceDir(e.target.value.trim());
-  });
-
-  document.getElementById('profileForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const editId = document.getElementById('pmProfileId').value;
-    const name = document.getElementById('pmName').value.trim();
-    const description = document.getElementById('pmDescription').value.trim();
-    const color = document.querySelector('#pmColorPicker .color-swatch.active')?.dataset.color || COLORS[0];
-    const disableTrueKeys = Boolean(document.getElementById('pmDisableTrueKeys')?.checked);
-    const disableAchievements = Boolean(document.getElementById('pmDisableAchievements')?.checked);
-    const pmPtH = document.getElementById('pmPlaytimeHours');
-    const pmPtM = document.getElementById('pmPlaytimeMinutes');
-    const hoursVal = Math.max(0, Math.floor(Number(pmPtH?.value) || 0));
-    const minsVal = Math.max(0, Math.min(59, Math.floor(Number(pmPtM?.value) || 0)));
-    const computedPlaytimeSeconds = hoursVal * 3600 + minsVal * 60;
-    const playtimeChanged = !pmPtH || String(hoursVal) !== pmPtH.dataset.initialH || String(minsVal) !== pmPtM?.dataset.initialM;
-
-    if (editId) {
-      const updateBody = { name, description, color, disableTrueKeys, disableAchievements };
-      if (playtimeChanged) {
-        updateBody.playtimeSeconds = computedPlaytimeSeconds;
-      }
-      const res = await api(`/api/profiles/${encodeURIComponent(editId)}`, {
-        method: 'PUT',
-        body: updateBody,
-        loadingMsg: 'Salvando perfil...'
-      });
-      if (res) {
-        closeModal('profileModal');
-        showToast('Perfil atualizado!', `"${name}" salvo com sucesso.`);
-      }
-      return;
-    }
-
-    const sourceMode = document.querySelector('input[name="pmSourceMode"]:checked').value;
-    const sourceDir = document.getElementById('pmSourceDir').value.trim();
-
-    const res = await api('/api/profiles', {
-      method: 'POST',
-      body: { name, description, color, sourceMode, sourceDir, disableTrueKeys, disableAchievements, playtimeSeconds: computedPlaytimeSeconds },
-      loadingMsg: 'Copiando arquivos de save para o AppData...'
-    });
-    if (res) {
-      selectedProfileId = res.profile.id;
-      closeModal('profileModal');
-      showToast(
-        `Perfil "${res.profile.name}" criado!`,
-        `${res.copiedFiles} arquivo(s) (${res.formattedSize}) copiados para o AppData.`
-      );
-    }
-  });
-
-  // Grid de Perfis (seleção + ações)
-  document.getElementById('profilesGrid').addEventListener('click', async (e) => {
-    const actionBtn = e.target.closest('[data-action]');
-    if (actionBtn) {
-      e.stopPropagation();
-      const action = actionBtn.dataset.action;
-      const id = actionBtn.dataset.id;
-      const profile = appState.profiles.find((p) => p.id === id);
-      if (!profile) return;
-
-      if (action === 'edit') {
-        openEditProfileModal(id);
-      } else if (action === 'clone') {
-        const res = await api(`/api/profiles/${encodeURIComponent(id)}/duplicate`, {
-          method: 'POST',
-          body: {},
-          loadingMsg: `Clonando "${profile.name}"...`
-        });
-        if (res) {
-          selectedProfileId = res.profile.id;
-          showToast('Perfil clonado!', `Criado "${res.profile.name}" com ${res.copiedFiles} arquivo(s).`);
-        }
-      } else if (action === 'export') {
-        await exportProfileById(id);
-      } else if (action === 'open') {
-        api('/api/open-explorer', { method: 'POST', body: { path: profile.saveDir } });
-      } else if (action === 'delete') {
-        openConfirmationModal({
-          title: `Excluir o perfil "${profile.name}"?`,
-          description: `Tem certeza que deseja excluir este perfil? Por segurança, faremos um backup automático completo dele antes de apagar (você poderá restaurá-lo na aba Backups se mudar de ideia).`,
-          options: [
-            {
-              id: 'confirm_delete',
-              label: `Sim, fazer backup de segurança e excluir "${profile.name}"`,
-              description: 'Se o perfil estiver linkado via Junction, apenas o link será desfeito antes.',
-              recommended: true
-            }
-          ]
-        }, async () => {
-          const res = await api(`/api/profiles/${encodeURIComponent(id)}`, {
-            method: 'DELETE',
-            loadingMsg: `Criando backup e excluindo "${profile.name}"...`
-          });
-          if (res) {
-            showToast('Perfil excluído com segurança', res.safetyBackup ? 'Backup de segurança salvo na aba Backups.' : '');
-          }
-        });
-      }
-      return;
-    }
-
-    const card = e.target.closest('.profile-card');
-    if (card) {
-      selectedProfileId = card.dataset.profileId;
-      renderHero();
-      renderHeroTrueKeysToggle();
-      renderHeroAchievementsToggle();
-      renderProfilesGrid();
-      api('/api/settings', { method: 'POST', body: { selectedProfileId } });
-    }
-  });
-
-  // Botões Hero: Play, Aplicar, Backup Rápido, Sincronizar
-  document.getElementById('btnPlaySelected').addEventListener('click', () => {
-    if (selectedProfileId) triggerProfileAction('play', selectedProfileId);
-  });
-  document.getElementById('btnSwitchOnly').addEventListener('click', () => {
-    if (selectedProfileId) triggerProfileAction('switch', selectedProfileId);
-  });
-  document.getElementById('btnQuickBackup').addEventListener('click', async () => {
-    if (!selectedProfileId) return;
-    const res = await api('/api/backups', {
-      method: 'POST',
-      body: { target: 'profile', profileId: selectedProfileId },
-      loadingMsg: 'Criando backup manual...'
-    });
-    if (res) showToast('Backup manual criado!', `${res.backup.fileCount} arquivo(s) protegidos.`);
-  });
-  document.getElementById('btnHeroExportProfile')?.addEventListener('click', () => {
-    if (selectedProfileId) exportProfileById(selectedProfileId);
-  });
-  document.getElementById('btnSyncSession').addEventListener('click', handleSyncSession);
-  document.getElementById('btnBannerSync').addEventListener('click', handleSyncSession);
-
-  // Confirmar modal de confirmação
-  document.getElementById('cmConfirmBtn').addEventListener('click', () => {
-    const chosen = document.querySelector('input[name="cmOption"]:checked')?.value;
-    const newName = document.getElementById('cmNewProfileName').value.trim();
-    const fn = pendingConfirmAction;
-    pendingConfirmAction = null;
-    closeModal('confirmModal');
-    if (fn) fn(chosen, newName);
-  });
-
-  // Backups
-  document.getElementById('btnBackupSelectedProfile').addEventListener('click', async () => {
-    if (!selectedProfileId) {
-      showToast('Selecione um perfil primeiro', 'Vá na aba Perfis ou crie um novo perfil.', 'warn');
-      return;
-    }
-    const res = await api('/api/backups', {
-      method: 'POST',
-      body: { target: 'profile', profileId: selectedProfileId },
-      loadingMsg: 'Criando backup manual do perfil...'
-    });
-    if (res) showToast('Backup criado!', res.backup.note);
-  });
-
-  document.getElementById('btnBackupGameDir').addEventListener('click', async () => {
-    const res = await api('/api/backups', {
-      method: 'POST',
-      body: { target: 'game_dir' },
-      loadingMsg: 'Fazendo backup da pasta atual do jogo...'
-    });
-    if (res) showToast('Backup da pasta do jogo criado!', `${res.backup.fileCount} arquivo(s) salvos.`);
-  });
-
-  document.getElementById('backupsList').addEventListener('click', (e) => {
-    const restoreBtn = e.target.closest('[data-restore-backup]');
-    if (restoreBtn) {
-      openRestoreBackupModal(restoreBtn.dataset.restoreBackup);
-      return;
-    }
-    const delBtn = e.target.closest('[data-delete-backup]');
-    if (delBtn) {
-      const id = delBtn.dataset.deleteBackup;
-      openConfirmationModal({
-        title: 'Remover este backup permanentemente?',
-        description: 'Esta ação remove apenas este snapshot de backup para liberar espaço em disco.',
-        options: [{ id: 'del', label: 'Sim, apagar este backup', recommended: true }]
-      }, async () => {
-        const res = await api(`/api/backups/${encodeURIComponent(id)}`, {
-          method: 'DELETE',
-          loadingMsg: 'Removendo backup...'
-        });
-        if (res) showToast('Backup removido');
-      });
-    }
-  });
-
-  document.getElementById('rmConfirmBtn').addEventListener('click', async () => {
-    if (!pendingRestoreBackup) return;
-    const targetMode = document.querySelector('input[name="rmOption"]:checked')?.value;
-    const newProfileName = document.getElementById('rmNewProfileName').value.trim();
-    const backupId = pendingRestoreBackup.id;
-    pendingRestoreBackup = null;
-    closeModal('restoreModal');
-
-    const res = await api(`/api/backups/${encodeURIComponent(backupId)}/restore`, {
-      method: 'POST',
-      body: { targetMode, newProfileName },
-      loadingMsg: 'Criando backup de segurança e restaurando arquivos...'
-    });
-    if (res) {
-      showToast('Backup restaurado com sucesso!', 'Um backup de segurança do estado anterior também foi guardado.');
-    }
-  });
-
-  // Configurações
-  document.getElementById('btnPickGameSaveDir').addEventListener('click', async () => {
-    const res = await api('/api/pick-folder', {
-      method: 'POST',
-      body: {
-        title: 'Selecione a pasta de saves do GTA VI',
-        initialDir: document.getElementById('cfgGameSaveDir').value
-      }
-    });
-    if (res && res.path) {
-      document.getElementById('cfgGameSaveDir').value = res.path;
-    }
-  });
-
-  document.getElementById('btnPickLauncherDir').addEventListener('click', async () => {
-    const res = await api('/api/pick-folder', {
-      method: 'POST',
-      body: {
-        title: 'Selecione a pasta onde o Launcher está instalado',
-        initialDir: document.getElementById('cfgLauncherDir').value
-      }
-    });
-    if (res && res.path) {
-      document.getElementById('cfgLauncherDir').value = res.path;
-      const scan = await api('/api/scan-launcher', { method: 'POST', body: { dir: res.path } });
-      if (scan && scan.executables) {
-        populateLauncherDropdown(scan.executables, scan.executables[0]?.relPath || '');
-        if (scan.executables.length > 0) {
-          document.getElementById('cfgLauncherExe').value = scan.executables[0].relPath;
-        }
-      }
-    }
-  });
-
-  document.getElementById('cfgLauncherExeSelect').addEventListener('change', (e) => {
-    if (e.target.value) {
-      document.getElementById('cfgLauncherExe').value = e.target.value;
-    }
-  });
-
-  document.getElementById('btnPickLauncherFile').addEventListener('click', async () => {
-    const res = await api('/api/pick-file', {
-      method: 'POST',
-      body: {
-        title: 'Selecione o executável do Launcher (.exe)',
-        initialDir: document.getElementById('cfgLauncherDir').value
-      }
-    });
-    if (res && res.path) {
-      document.getElementById('cfgLauncherExe').value = res.path;
-      if (!document.getElementById('cfgLauncherDir').value.trim()) {
-        const idx = Math.max(res.path.lastIndexOf('\\'), res.path.lastIndexOf('/'));
-        if (idx > 0) document.getElementById('cfgLauncherDir').value = res.path.slice(0, idx);
-      }
-    }
-  });
-
-  document.getElementById('btnSaveSettings').addEventListener('click', async () => {
-    const payload = {
-      gameSaveDir: document.getElementById('cfgGameSaveDir').value.trim(),
-      launcherDir: document.getElementById('cfgLauncherDir').value.trim(),
-      launcherExe: document.getElementById('cfgLauncherExe').value.trim(),
-      launcherArgs: document.getElementById('cfgLauncherArgs').value.trim(),
-      disableTrueKeys: Boolean(document.getElementById('cfgDisableTrueKeys')?.checked),
-      disableAchievements: Boolean(document.getElementById('cfgDisableAchievements')?.checked),
-      switchMode: document.querySelector('input[name="switchMode"]:checked')?.value || 'junction',
-      autoBackupBeforePlay: document.getElementById('cfgAutoBackup').checked,
-      maxAutoBackups: Number(document.getElementById('cfgMaxBackups').value) || 25,
-      disableAds: Boolean(document.getElementById('cfgDisableAds')?.checked)
-    };
-    const res = await api('/api/settings', {
-      method: 'POST',
-      body: payload,
-      loadingMsg: 'Validando e salvando configurações...'
-    });
-    if (res) {
-      showToast('Configurações salvas!', 'Todas as pastas e preferências foram validadas.');
-    }
-  });
-
-  // Logs
-  document.getElementById('logFilter').addEventListener('change', renderLogs);
-  document.getElementById('btnRefreshLogs').addEventListener('click', loadLogs);
-  document.getElementById('btnClearLogs').addEventListener('click', async () => {
-    const res = await api('/api/logs/clear', { method: 'POST' });
-    if (res) {
-      cachedLogs = res.logs || [];
-      renderLogs();
-      showToast('Logs limpos');
-    }
-  });
-
-  // Copiar erro técnico
-  document.getElementById('emCopyBtn').addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(lastErrorPayload, null, 2));
-      showToast('Detalhes copiados!', 'Cole onde precisar para diagnóstico.');
-    } catch {
-      showToast('Não foi possível copiar automaticamente', 'Selecione o texto em "Detalhes técnicos".', 'warn');
-    }
-  });
-}
-
-// ========================
-// PARODY ADS (MAGALU, HAVAN & VICE CITY / LEONIDA)
-// ========================
 const PARODY_ADS = [
   {
     id: 'magalu-lu',
@@ -2322,216 +191,1501 @@ const PARODY_ADS = [
   }
 ];
 
-const ADS_HIDDEN_KEY = 'gtavi_saveswitcher_ads_hidden';
-let sidebarAdIndex = 0; // Começa no Magalu
-let mainAdIndex = 1;    // Começa na Havan
-let adHoverPaused = false;
-let adRotationTimer = null;
+// ===========================================================================
+// Estado
+// ===========================================================================
+const COLORS = ['#ff3d7f', '#00d9ff', '#ff9f1c', '#9b5de5', '#3ddc97', '#ff595e', '#7cfc00', '#ffd23f'];
+const $ = (id) => document.getElementById(id);
 
-function applyAdToSidebar(ad, animate = false) {
-  const card = document.getElementById('sidebarAdCard');
-  if (!card || !ad) return;
-  const update = () => {
-    card.style.setProperty('--ad-accent', ad.accent);
-    card.style.setProperty('--ad-accent-2', ad.accent2);
-    const tagEl = card.querySelector('.ad-tag');
-    if (tagEl) tagEl.textContent = ad.tag;
-    document.getElementById('sidebarAdIcon').textContent = ad.icon;
-    document.getElementById('sidebarAdBrand').textContent = ad.brand;
-    document.getElementById('sidebarAdSlogan').textContent = ad.slogan;
-    document.getElementById('sidebarAdCopy').textContent = ad.copy;
-    document.getElementById('sidebarAdCta').textContent = `${ad.cta} →`;
-  };
-  if (animate) {
-    card.classList.add('ad-switching');
-    setTimeout(() => {
-      update();
-      card.classList.remove('ad-switching');
-    }, 150);
-  } else {
-    update();
-  }
+let S = null;                 // estado vindo do app (/api/state)
+let selectedProfileId = null;
+let modsProfileId = null;
+let achProfileId = null;
+let currentTab = 'play';
+let stateStamp = 0;           // quando o estado chegou (pro relógio do "em jogo")
+let lastErr = null;
+let confirmCb = null;
+let restoreBackup = null;
+let scanData = null;
+let buildsScanCache = null;
+let achData = null;
+let achFilter = 'all';
+let achSort = 'game';
+let achSearch = '';
+let achLang = localStorage.getItem('yagl_ach_lang') === 'en' ? 'en' : 'pt';
+let logsCache = [];
+
+// ===========================================================================
+// Utilidades
+// ===========================================================================
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
-
-function applyAdToMain(ad, animate = false) {
-  const banner = document.getElementById('mainAdBanner');
-  if (!banner || !ad) return;
-  const update = () => {
-    banner.style.setProperty('--ad-accent', ad.accent);
-    banner.style.setProperty('--ad-accent-2', ad.accent2);
-    const tagEl = banner.querySelector('.ad-tag');
-    if (tagEl) tagEl.textContent = ad.tag;
-    document.getElementById('mainAdIcon').textContent = ad.icon;
-    document.getElementById('mainAdBrand').textContent = ad.brand;
-    document.getElementById('mainAdSlogan').textContent = `— ${ad.slogan}`;
-    document.getElementById('mainAdCopy').textContent = ad.copy;
-    document.getElementById('mainAdCtaBtn').textContent = ad.cta;
-  };
-  if (animate) {
-    banner.classList.add('ad-switching');
-    setTimeout(() => {
-      update();
-      banner.classList.remove('ad-switching');
-    }, 150);
-  } else {
-    update();
-  }
+function fold(s) {
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
-
-function nextDistinctAdIndex(currentIdx, otherIdx) {
-  let next = (currentIdx + 1) % PARODY_ADS.length;
-  if (next === otherIdx) {
-    next = (next + 1) % PARODY_ADS.length;
-  }
-  return next;
+function playtime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (s < 60) return s === 0 ? '0m' : '< 1m';
+  const m = Math.floor(s / 60), h = Math.floor(m / 60);
+  return h ? `${h}h ${String(m % 60).padStart(2, '0')}m` : `${m}m`;
 }
+function clock(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+function hhmm(d) {
+  return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
+function dayKey(d) {
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+function relDate(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d)) return '—';
+  const now = new Date();
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (dayKey(d) === dayKey(now)) return `hoje, ${hhmm(d)}`;
+  if (dayKey(d) === dayKey(y)) return `ontem, ${hhmm(d)}`;
+  const opts = { day: '2-digit', month: '2-digit' };
+  if (d.getFullYear() !== now.getFullYear()) opts.year = 'numeric';
+  return `${d.toLocaleDateString('pt-BR', opts)}, ${hhmm(d)}`;
+}
+function dayLabel(d) {
+  const now = new Date();
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (dayKey(d) === dayKey(now)) return 'Hoje';
+  if (dayKey(d) === dayKey(y)) return 'Ontem';
+  return d.toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: 'long' });
+}
+function bytes(n) {
+  if (!n) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i ? (v < 10 ? 1 : 0) : 0).replace('.', ',')} ${u[i]}`;
+}
+function initials(name) {
+  const w = String(name || '?').replace(/[^\p{L}\p{N} ]/gu, ' ').trim().split(/\s+/).filter(Boolean);
+  if (!w.length) return '?';
+  if (w.length === 1) return w[0].slice(0, 2).toUpperCase();
+  return (w[0][0] + w[1][0]).toUpperCase();
+}
+function hueColor(text) {
+  let h = 0;
+  for (const c of String(text)) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `hsl(${h} 85% 62%)`;
+}
+function ringOffset(frac) {
+  return String(113.1 * (1 - Math.max(0, Math.min(1, frac))));
+}
+const icon = (name) => `<svg><use href="#i-${name}"/></svg>`;
+const profiles = () => S?.profiles || [];
+const builds = () => S?.launchers || [];
+const mods = () => S?.mods || [];
+const profileById = (id) => profiles().find((p) => p.id === id);
+const selectedProfile = () => profileById(selectedProfileId);
+const gameOpen = () => (S?.gameRunning || []).length > 0 || Boolean(S?.activePlaytime?.isPlaying);
 
-function setAdsVisibility(hidden) {
-  const sidebarCard = document.getElementById('sidebarAdCard');
-  const footerWrap = document.getElementById('adFooterWrap');
-  if (sidebarCard) sidebarCard.classList.toggle('hidden', hidden);
-  if (footerWrap) footerWrap.classList.toggle('hidden', hidden);
+// ===========================================================================
+// Conversa com o app
+// ===========================================================================
+async function api(url, { method = 'GET', body = null, busy = null, quiet = false } = {}) {
+  if (busy) showBusy(busy);
   try {
-    localStorage.setItem(ADS_HIDDEN_KEY, hidden ? '1' : '0');
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function initParodyAds() {
-  applyAdToSidebar(PARODY_ADS[sidebarAdIndex], false);
-  applyAdToMain(PARODY_ADS[mainAdIndex], false);
-
-  let hidden = false;
-  try {
-    hidden = localStorage.getItem(ADS_HIDDEN_KEY) === '1';
-  } catch {
-    hidden = false;
-  }
-  setAdsVisibility(hidden);
-
-  const sidebarCard = document.getElementById('sidebarAdCard');
-  const mainBanner = document.getElementById('mainAdBanner');
-
-  [sidebarCard, mainBanner].forEach((el) => {
-    if (!el) return;
-    el.addEventListener('mouseenter', () => { adHoverPaused = true; });
-    el.addEventListener('mouseleave', () => { adHoverPaused = false; });
-  });
-
-  document.getElementById('btnNextSidebarAd')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    sidebarAdIndex = nextDistinctAdIndex(sidebarAdIndex, mainAdIndex);
-    applyAdToSidebar(PARODY_ADS[sidebarAdIndex], true);
-  });
-
-  document.getElementById('btnNextMainAd')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    mainAdIndex = nextDistinctAdIndex(mainAdIndex, sidebarAdIndex);
-    applyAdToMain(PARODY_ADS[mainAdIndex], true);
-  });
-
-  document.getElementById('sidebarAdBody')?.addEventListener('click', () => {
-    const ad = PARODY_ADS[sidebarAdIndex];
-    if (ad) showToast(ad.toastTitle, ad.toastMsg);
-  });
-
-  document.getElementById('mainAdCtaBtn')?.addEventListener('click', () => {
-    const ad = PARODY_ADS[mainAdIndex];
-    if (ad) showToast(ad.toastTitle, ad.toastMsg);
-  });
-
-  document.getElementById('btnHideAds')?.addEventListener('click', () => {
-    showToast(
-      '🔒 Plano Havan & Magalu Premium',
-      'Não dá pra fechar tão fácil assim! 😉 Dica: procure nas opções internas lá embaixo das Configurações.',
-      'warn'
-    );
-  });
-
-  document.getElementById('cfgDisableAds')?.addEventListener('change', async (e) => {
-    const disabled = Boolean(e.target.checked);
-    setAdsVisibility(disabled);
-    const res = await api('/api/settings', {
-      method: 'POST',
-      body: { disableAds: disabled }
+    const res = await fetch(url, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined
     });
-    if (res) {
-      showToast(
-        disabled ? '🕶️ AdBlock Leonida ativado!' : '📺 Anúncios de Leonida reativados!',
-        disabled
-          ? 'A Lu do Magalu e a Estátua da Havan foram colocadas no modo silencioso.'
-          : 'Magalu, Havan e a Vice Network voltaram à programação normal.'
-      );
+    const data = await res.json().catch(() => ({ ok: false, error: { code: 'ERR_INVALID_RESPONSE', title: 'Resposta estranha do app', message: `HTTP ${res.status}` } }));
+    if (!res.ok || !data.ok) {
+      if (!quiet) showError(data.error || { code: 'ERR', title: 'Não deu certo', message: 'A ação não foi concluída.' });
+      return null;
+    }
+    if (data.state) setState(data.state);
+    return data;
+  } catch (e) {
+    if (!quiet) showError({ code: 'ERR_CONNECTION_LOST', title: 'Perdi a conexão com o app', message: 'Feche esta janela e abra o YAGL de novo.', details: { message: e.message } });
+    return null;
+  } finally {
+    if (busy) hideBusy();
+  }
+}
+
+function setState(st) {
+  S = st;
+  stateStamp = performance.now();
+  renderAll();
+}
+
+function showBusy(text) { $('busyText').textContent = text; $('busy').classList.remove('hidden'); }
+function hideBusy() { $('busy').classList.add('hidden'); }
+function openModal(id) { $(id).classList.remove('hidden'); }
+function closeModal(id) { $(id).classList.add('hidden'); }
+
+function toast(title, msg = '', kind = 'ok') {
+  const el = document.createElement('div');
+  el.className = `toast ${kind === 'warn' ? 'warn' : ''}`;
+  el.innerHTML = `<b>${esc(title)}</b>${msg ? `<p>${esc(msg)}</p>` : ''}`;
+  $('toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transform = 'translateX(16px)'; setTimeout(() => el.remove(), 320); }, 4800);
+}
+
+function showError(err) {
+  lastErr = err;
+  $('emTitle').textContent = err.title || 'Algo deu errado';
+  $('emMessage').textContent = err.message || '';
+  $('emCode').textContent = err.code || '';
+  const rb = $('emRollback');
+  if (err.rollbackStatus === 'RESTORED') { rb.textContent = 'Voltei tudo como estava: seus arquivos estão intactos.'; rb.classList.remove('hidden'); }
+  else if (err.rollbackStatus?.startsWith('FAILED_ROLLBACK_AT:')) { rb.textContent = `Seus arquivos originais ficaram em ${err.rollbackStatus.slice(19)}`; rb.classList.remove('hidden'); }
+  else rb.classList.add('hidden');
+  $('emTip').textContent = err.suggestion || '';
+  $('emTip').classList.toggle('hidden', !err.suggestion);
+  $('emDetails').textContent = JSON.stringify(err, null, 2);
+  openModal('errorModal');
+}
+
+// ===========================================================================
+// Desenho geral
+// ===========================================================================
+function renderAll() {
+  if (!S) return;
+  if (!profileById(selectedProfileId)) selectedProfileId = S.config.selectedProfileId || profiles()[0]?.id || null;
+  if (!profileById(selectedProfileId) && profiles()[0]) selectedProfileId = profiles()[0].id;
+  if (!profileById(modsProfileId)) modsProfileId = selectedProfileId;
+  if (!profileById(achProfileId)) achProfileId = selectedProfileId;
+
+  const p = selectedProfile();
+  document.documentElement.style.setProperty('--accent', p?.color || COLORS[0]);
+  document.title = 'YAGL';
+  $('appVersion').textContent = `Yet Another GTA VI Launcher · v${S.appVersion}`;
+  $('tabModsCount').textContent = mods().length || '';
+  $('tabBuildsCount').textContent = builds().length || '';
+  $('tabBackupsCount').textContent = (S.backups || []).length || '';
+  $('tabSettingsDot').classList.toggle('hidden', true);
+
+  renderStage();
+  renderLaunch();
+  renderShelf();
+  renderMods();
+  renderBuilds();
+  renderBackups();
+  renderSettings();
+  renderAchChips();
+  renderPhotos();
+  renderLive();
+  if (currentTab === 'achievements' && !achData) loadAch();
+  moveInk();
+}
+
+function moveInk() {
+  const t = document.querySelector(`.tab[data-tab="${currentTab}"]`);
+  const ink = $('tabInk');
+  if (!t || !ink) return;
+  const nav = $('tabs').getBoundingClientRect();
+  const r = t.getBoundingClientRect();
+  ink.style.left = `${r.left - nav.left + 12}px`;
+  ink.style.width = `${Math.max(10, r.width - 24)}px`;
+}
+
+function switchTab(name) {
+  if (!document.getElementById(`view-${name}`)) return;
+  currentTab = name;
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${name}`));
+  moveInk();
+  if (name === 'achievements') loadAch();
+  if (name === 'settings') loadLogs();
+  watchCloud(name === 'settings');
+  if (name === 'mods' && !mods().length) scanBuildsQuietly();
+}
+
+// ===========================================================================
+// JOGAR
+// ===========================================================================
+function renderStage() {
+  const p = selectedProfile();
+  $('stageEmpty').classList.toggle('hidden', Boolean(p));
+  $('stageInfo').classList.toggle('hidden', !p);
+  $('launchPanel').classList.toggle('hidden', !p);
+  if (!p) return;
+
+  const name = $('stageName');
+  if (name.textContent !== p.name) {
+    name.textContent = p.name;
+    name.style.animation = 'none'; void name.offsetWidth; name.style.animation = '';
+  }
+  $('stageDesc').textContent = p.description || '';
+  const flag = $('stageFlag');
+  if (p.isPlayingNow) { flag.textContent = 'Jogando agora'; flag.classList.remove('hidden'); }
+  else if (p.isLinked || p.isActive) { flag.textContent = 'É o save que está no jogo'; flag.classList.remove('hidden'); }
+  else flag.classList.add('hidden');
+  $('stageEyebrow').textContent = 'Perfil';
+
+  const u = Number(p.achievementsUnlocked) || 0, t = Number(p.achievementsTotal) || 54;
+  $('statAchValue').textContent = `${u}/${t}`;
+  $('statAchRing').style.strokeDashoffset = ringOffset(u / t);
+  $('statTime').textContent = playtime(p.playtimeSeconds);
+  $('statTimeLabel').textContent = 'jogadas';
+  $('statLast').textContent = p.lastUsedAt ? relDate(p.lastUsedAt) : 'nunca';
+  $('statSave').textContent = p.formattedSize || '—';
+  $('statSaveLabel').textContent = `${p.fileCount || 0} arquivos · ${p.latestMtimeIso ? relDate(p.latestMtimeIso) : 'vazio'}`;
+
+  // um aviso só, o mais importante
+  const gs = S.gameSaveStatus || {}, ls = S.launcherStatus || {};
+  let alert = null;
+  if (!builds().length) alert = { t: 'Nenhuma build cadastrada', x: 'Cadastre a pasta do jogo pra poder jogar.', b: 'Cadastrar build', go: () => openBuildModal() };
+  else if (!ls.exeExists) alert = { t: 'O que abre esta build sumiu', x: ls.resolvedExe || 'Confira a build.', b: 'Ver builds', go: () => switchTab('builds') };
+  else if (!gs.configured) alert = { t: 'Falta a pasta de saves desta build', x: 'Sem ela o YAGL não sabe onde pôr o save.', b: 'Editar build', go: () => openBuildModal(S.selectedLauncherId) };
+  else if (gs.unsyncedChanges) alert = { t: 'Tem progresso novo na pasta do jogo', x: `De "${gs.unsyncedChanges.lastProfileName}", ${relDate(gs.unsyncedChanges.afterLatestMtimeIso)}. Guarde antes de trocar.`, b: 'Verificar', go: syncSession };
+  else if (gs.junctionBroken) alert = { t: 'O link do save está quebrado', x: 'Dê Jogar ou Só aplicar pra refazer.', b: null };
+  else if (gs.warning) alert = { t: 'Aviso sobre a pasta de saves', x: gs.warning, b: null };
+  const box = $('stageAlert');
+  box.classList.toggle('hidden', !alert);
+  if (alert) {
+    $('stageAlertTitle').textContent = alert.t;
+    $('stageAlertText').textContent = alert.x;
+    const btn = $('stageAlertBtn');
+    btn.classList.toggle('hidden', !alert.b);
+    btn.textContent = alert.b || '';
+    btn.onclick = alert.go || null;
+  }
+}
+
+const DLSS_MODES = { native: 'DLAA', 'ultra quality': 'Ultra qualidade', quality: 'Qualidade', balanced: 'Equilibrado', performance: 'Desempenho', 'ultra performance': 'Ultra desempenho' };
+function deckLabel() {
+  const c = S.config || {};
+  const mode = c.steamDeckUpscalerMode ?? 'balanced';
+  return (c.steamDeckResolution || '1280x800') + (mode ? ` · DLSS ${DLSS_MODES[mode] || mode}` : '');
+}
+
+function renderLaunch() {
+  const p = selectedProfile();
+  if (!p) return;
+  const sel = S.selectedLauncherId;
+  $('buildChips').innerHTML = builds().map((b) => `
+    <button class="chip ${b.id === sel ? 'active' : ''} ${b.exeExists ? '' : 'warn'}" data-build-pick="${esc(b.id)}" data-k="bp-${esc(b.id)}" style="--c:${esc(b.color || COLORS[1])}" title="${esc(b.description || b.launcherDir)}">
+      <i></i><span>${esc(b.name)}</span>
+    </button>`).join('') || '<span class="hint">Nenhuma build ainda</span>';
+
+  const deck = Boolean(S.config.steamDeck);
+  $('tglDeck').checked = deck;
+  $('deckHint').textContent = deck ? `Abre em ${deckLabel()}` : 'Resolução normal';
+
+  const ach = S.achievementsStatus || {};
+  const achOff = typeof p.disableAchievements === 'boolean' ? p.disableAchievements : Boolean(S.config.disableAchievements);
+  $('rowAch').classList.toggle('hidden', !(ach.installed || ach.configExists || achOff));
+  $('tglAch').checked = !achOff;
+  const key = ach.provider === 'meritline' ? 'PS / Guide' : (ach.shortcut || 'F12');
+  $('achHint').textContent = achOff ? 'Desligadas neste perfil' : `${key} no jogo`;
+
+  const tk = S.trueKeysStatus || {};
+  const tkOff = typeof p.disableTrueKeys === 'boolean' ? p.disableTrueKeys : Boolean(S.config.disableTrueKeys);
+  $('rowTk').classList.toggle('hidden', !(tk.installed || tk.iniExists || tkOff));
+  $('tglTk').checked = !tkOff;
+  $('tkHint').textContent = tkOff ? 'Desligado: modo controle' : 'Teclado e mouse';
+
+  const lib = mods();
+  const on = lib.filter((m) => p.mods?.[m.id] ?? m.defaultOn);
+  $('modsHint').textContent = lib.length ? `${on.length} de ${lib.length} ligados` : 'Biblioteca vazia';
+  $('modsDots').innerHTML = lib.slice(0, 12).map((m) => `<i class="${(p.mods?.[m.id] ?? m.defaultOn) ? 'on' : ''}"></i>`).join('');
+
+  const open = gameOpen();
+  const play = $('btnPlay');
+  play.classList.toggle('running', open);
+  $('playLabel').textContent = open ? 'EM JOGO' : 'JOGAR';
+  $('btnCloseGame').classList.toggle('hidden', !(S.gameRunning || []).length);
+  $('btnApplyOnly').classList.toggle('hidden', open);
+}
+
+function renderShelf() {
+  const list = profiles();
+  $('shelfCount').textContent = list.length ? list.length : '';
+  $('profileShelf').innerHTML = list.map((p) => {
+    const u = Number(p.achievementsUnlocked) || 0, t = Number(p.achievementsTotal) || 54;
+    const tag = p.isPlayingNow ? 'jogando' : (p.isLinked || p.isActive) ? 'no jogo' : '';
+    return `
+      <div class="ptile ${p.id === selectedProfileId ? 'selected' : ''}" data-profile-id="${esc(p.id)}" data-k="pt-${esc(p.id)}" tabindex="0" role="button" style="--c:${esc(p.color || COLORS[0])}">
+        <div class="ptile-top">
+          <div class="avatar">
+            <svg class="ring" viewBox="0 0 44 44"><circle class="ring-bg" cx="22" cy="22" r="18"/><circle class="ring-fg" cx="22" cy="22" r="18" style="stroke-dashoffset:${ringOffset(u / t)}"/></svg>
+            <span>${esc(initials(p.name))}</span>
+          </div>
+        </div>
+        ${tag ? `<span class="ptile-tag">${tag}</span>` : ''}
+        <button class="ptile-more" data-profile-menu="${esc(p.id)}" data-k="pm-${esc(p.id)}" tabindex="-1" title="Opções">${icon('more')}</button>
+        <div class="ptile-name">${esc(p.name)}</div>
+        <div class="ptile-meta">${playtime(p.playtimeSeconds)} · ${u}/${t} · ${p.lastUsedAt ? relDate(p.lastUsedAt) : 'nunca jogado'}</div>
+      </div>`;
+  }).join('') + `<button class="ptile add" id="tileNewProfile">${icon('plus')}Novo perfil</button>`;
+}
+
+async function selectProfile(id) {
+  if (!profileById(id) || id === selectedProfileId) return;
+  selectedProfileId = id;
+  modsProfileId = id;
+  renderAll();
+  api('/api/settings', { method: 'POST', body: { selectedProfileId: id }, quiet: true });
+}
+
+function renderLive() {
+  const pill = $('livePill');
+  const pt = S?.activePlaytime;
+  if (pt?.isPlaying) {
+    const secs = (Number(pt.currentSessionSeconds) || 0) + (performance.now() - stateStamp) / 1000;
+    $('liveText').textContent = `${pt.profileName || 'Em jogo'} · ${clock(secs)}`;
+    pill.classList.remove('hidden');
+  } else if ((S?.gameRunning || []).length) {
+    $('liveText').textContent = 'Jogo aberto';
+    pill.classList.remove('hidden');
+  } else pill.classList.add('hidden');
+}
+
+// Fotos de fundo: o que estiver em <dados>\imagens.
+let photoTimer = null, photoIdx = 0, photoList = '';
+function renderPhotos() {
+  const list = S.photos || [];
+  const key = list.join('|');
+  const box = $('stagePhotos');
+  $('stage').classList.toggle('has-photo', list.length > 0);
+  if (key === photoList) return;
+  photoList = key;
+  clearInterval(photoTimer);
+  const order = [...list].sort(() => Math.random() - 0.5);
+  box.innerHTML = order.map((n) => `<img alt="" src="/img/${encodeURIComponent(n)}" loading="lazy" />`).join('');
+  const imgs = [...box.querySelectorAll('img')];
+  if (!imgs.length) return;
+  photoIdx = 0;
+  const show = () => {
+    imgs.forEach((im, i) => im.classList.toggle('on', i === photoIdx));
+    photoIdx = (photoIdx + 1) % imgs.length;
+  };
+  requestAnimationFrame(show);
+  if (imgs.length > 1) photoTimer = setInterval(show, 12000);
+}
+
+// Jogar / Só aplicar, com a tela de "preparando".
+async function runProfile(mode, id, extra = {}) {
+  const p = profileById(id);
+  if (!p) return;
+  if (mode === 'play' && gameOpen()) { toast('O jogo já está aberto', 'Feche o jogo antes de abrir de novo.', 'warn'); return; }
+  const payload = { ...extra };
+  if (S.selectedLauncherId && !payload.launcherId) payload.launcherId = S.selectedLauncherId;
+  const ln = $('launching');
+  const build = builds().find((b) => b.id === S.selectedLauncherId);
+  ln.classList.remove('done');
+  $('lnEyebrow').textContent = mode === 'play' ? `Preparando · ${build?.name || ''}` : 'Aplicando';
+  $('lnTitle').textContent = p.name;
+  $('lnSteps').innerHTML = '';
+  $('lnFoot').textContent = 'Backup, save, mods e build…';
+  ln.classList.remove('hidden');
+  const t0 = performance.now();
+  const res = await api(`/api/profiles/${encodeURIComponent(id)}/${mode === 'play' ? 'play' : 'switch'}`, { method: 'POST', body: payload });
+  const wait = Math.max(0, 700 - (performance.now() - t0));
+  await new Promise((r) => setTimeout(r, wait));
+  if (!res) { ln.classList.add('hidden'); return; }
+  if (res.requiresConfirmation) {
+    ln.classList.add('hidden');
+    openPreflight(res.confirmation, (choice, newName) => runProfile(mode, id, { resolution: choice, newProfileName: newName }));
+    return;
+  }
+  ln.classList.add('done');
+  $('lnEyebrow').textContent = mode === 'play' ? 'Bom jogo' : 'Pronto';
+  const steps = res.steps || [];
+  steps.forEach((s, i) => setTimeout(() => {
+    $('lnSteps').insertAdjacentHTML('beforeend', `<li>${icon('check')}<span>${esc(s)}</span></li>`);
+  }, i * 140));
+  $('lnFoot').textContent = mode === 'play' ? 'O jogo está abrindo. Pode fechar esta tela.' : 'Save e mods no lugar.';
+  const close = () => { ln.classList.add('hidden'); ln.onclick = null; };
+  ln.onclick = close;
+  setTimeout(close, 2600 + steps.length * 140);
+}
+
+function openPreflight(conf, cb) {
+  const details = [];
+  if (conf.lastProfileName) details.push(['Último perfil', conf.lastProfileName]);
+  if (conf.targetProfileName) details.push(['Perfil escolhido', conf.targetProfileName]);
+  if (conf.fileCount !== undefined) details.push(['Pasta do jogo', `${conf.fileCount} arquivo(s), ${conf.formattedSize || ''}`]);
+  if (conf.latestMtimeIso) details.push(['Mais recente', relDate(conf.latestMtimeIso)]);
+  if (conf.diff) details.push(['Mudanças', `+${conf.diff.addedCount} novos, ~${conf.diff.modifiedCount} mudados, -${conf.diff.removedCount} sumidos`]);
+  openConfirm({
+    title: conf.title || 'Confirme antes',
+    text: conf.description || '',
+    details,
+    options: conf.options || [],
+    nameFor: 'import_as_new_profile'
+  }, cb);
+}
+
+async function closeGame() {
+  openConfirm({
+    title: 'Fechar o jogo?',
+    text: 'É como clicar no X da janela. O que não foi salvo dentro do jogo se perde.',
+    okLabel: 'Fechar jogo',
+    danger: true
+  }, async () => {
+    const res = await api('/api/game/close', { method: 'POST', body: {} });
+    if (!res) return;
+    toast(res.closed?.length ? 'Pedi pro jogo fechar' : 'O jogo já estava fechado', (res.closed || []).join(', '));
+    setTimeout(refresh, 2500);
+    setTimeout(refresh, 7000);
+  });
+}
+
+function profileMenu(id) {
+  const p = profileById(id);
+  if (!p) return;
+  openMenu(p.name, [
+    { icon: 'play', label: 'Jogar com este perfil', go: async () => { await selectProfile(id); runProfile('play', id); } },
+    { icon: 'edit', label: 'Editar', hint: 'Nome, cor, descrição, horas', go: () => openProfileModal(id) },
+    { icon: 'mods', label: 'Mods deste perfil', go: () => { modsProfileId = id; switchTab('mods'); renderMods(); } },
+    { icon: 'trophy', label: 'Conquistas', go: () => { achProfileId = id; achData = null; switchTab('achievements'); } },
+    { icon: 'shield', label: 'Fazer backup agora', go: () => backupProfile(id) },
+    { icon: 'copy', label: 'Clonar', go: async () => {
+      const r = await api(`/api/profiles/${encodeURIComponent(id)}/duplicate`, { method: 'POST', body: {}, busy: `Clonando "${p.name}"…` });
+      if (r) toast('Perfil clonado', `"${r.profile.name}" com ${r.copiedFiles} arquivo(s).`);
+    } },
+    { icon: 'out', label: 'Exportar .zip', hint: 'Save + conquistas num arquivo', go: () => exportProfile(id) },
+    { icon: 'folder', label: 'Abrir a pasta do save', go: () => api('/api/open-explorer', { method: 'POST', body: { path: p.saveDir } }) },
+    { icon: 'trash', label: 'Excluir', danger: true, go: () => deleteProfile(id) }
+  ]);
+}
+
+async function backupProfile(id) {
+  const r = await api('/api/backups', { method: 'POST', body: { target: 'profile', profileId: id }, busy: 'Fazendo backup…' });
+  if (r) toast('Backup feito', `${r.backup.fileCount} arquivo(s) guardados.`);
+}
+
+async function exportProfile(id) {
+  const r = await api(`/api/profiles/${encodeURIComponent(id)}/export`, { method: 'POST', body: {}, busy: 'Compactando…' });
+  if (r && !r.cancelled) toast(`"${r.profileName}" exportado`, `${r.formattedZipSize} em ${r.zipPath}`);
+}
+
+async function importZip() {
+  const r = await api('/api/profiles/import-zip', { method: 'POST', body: {}, busy: 'Importando…' });
+  if (r && !r.cancelled && r.profile) { selectProfile(r.profile.id); toast(`"${r.profile.name}" importado`, `${r.copiedFiles} arquivo(s), ${r.formattedSize}.`); }
+}
+
+function deleteProfile(id) {
+  const p = profileById(id);
+  openConfirm({
+    title: `Excluir "${p.name}"?`,
+    text: 'Antes de apagar eu faço um backup completo dele. Dá pra trazer de volta na aba Backups.',
+    okLabel: 'Excluir', danger: true
+  }, async () => {
+    const r = await api(`/api/profiles/${encodeURIComponent(id)}`, { method: 'DELETE', busy: 'Fazendo backup e excluindo…' });
+    if (r) toast('Perfil excluído', 'O backup dele está na aba Backups.');
+  });
+}
+
+async function syncSession() {
+  const res = await api('/api/sync-session', { method: 'POST', body: { confirm: false }, busy: 'Conferindo a pasta do jogo…' });
+  if (!res) return;
+  if (res.upToDate) { toast('Tudo em dia', res.message); return; }
+  if (!res.needsConfirmation) return;
+  openConfirm({
+    title: res.mode === 'junction' ? 'Guardar uma cópia da sessão?' : 'Levar o progresso pro perfil?',
+    text: res.message + (res.warningOlder ? ' Cuidado: os arquivos do jogo parecem mais velhos que os do perfil.' : ''),
+    okLabel: res.mode === 'junction' ? 'Fazer backup' : 'Copiar pro perfil'
+  }, async () => {
+    const done = await api('/api/sync-session', { method: 'POST', body: { confirm: true, targetProfileId: res.profileId }, busy: 'Guardando…' });
+    if (done) toast('Sessão conferida', done.message);
+  });
+}
+
+// ===========================================================================
+// Janelas genéricas
+// ===========================================================================
+function openMenu(title, items) {
+  $('menuTitle').textContent = title;
+  $('menuList').innerHTML = items.map((it, i) => `
+    <button class="menu-item ${it.danger ? 'danger' : ''}" data-menu="${i}" data-k="menu-${i}">
+      ${icon(it.icon)}<div>${esc(it.label)}${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</div>
+    </button>`).join('');
+  $('menuList').onclick = (e) => {
+    const b = e.target.closest('[data-menu]');
+    if (!b) return;
+    closeModal('menuSheet');
+    items[Number(b.dataset.menu)].go();
+  };
+  openModal('menuSheet');
+}
+
+function openConfirm({ title, text = '', details = [], options = [], nameFor = null, okLabel = 'Confirmar', danger = false }, cb) {
+  confirmCb = cb;
+  $('cmTitle').textContent = title;
+  $('cmText').textContent = text;
+  $('cmText').classList.toggle('hidden', !text);
+  $('cmDetails').innerHTML = details.map(([k, v]) => `<span>${esc(k)}</span><em>${esc(v)}</em>`).join('');
+  $('cmDetails').classList.toggle('hidden', !details.length);
+  $('cmOptions').innerHTML = options.map((o, i) => `
+    <label class="choice-item"><input type="radio" name="cmOpt" value="${esc(o.id)}" ${(o.recommended || i === 0) ? 'checked' : ''} /><div><b>${esc(o.label)}</b>${o.description ? `<span>${esc(o.description)}</span>` : ''}</div></label>`).join('');
+  $('cmOptions').classList.toggle('hidden', options.length < 2);
+  $('cmName').value = `Save guardado ${new Date().toLocaleDateString('pt-BR').replace(/\//g, '-')}`;
+  const syncName = () => {
+    const v = document.querySelector('input[name="cmOpt"]:checked')?.value;
+    $('cmNameField').classList.toggle('hidden', !(nameFor && v === nameFor));
+  };
+  $('cmOptions').onchange = syncName;
+  syncName();
+  $('cmOk').textContent = okLabel;
+  $('cmOk').classList.toggle('danger-fill', danger);
+  openModal('confirmModal');
+}
+
+// ===========================================================================
+// MODS
+// ===========================================================================
+const SLOT_LABEL = { mods: 'pasta mods', plugins: 'plugins (.asi)' };
+
+function renderMods() {
+  const list = $('modsList');
+  if (!S) return;
+  $('modsProfileChips').innerHTML = profiles().map((p) => `
+    <button class="chip ${p.id === modsProfileId ? 'active' : ''}" data-mods-profile="${esc(p.id)}" data-k="mp-${esc(p.id)}" style="--c:${esc(p.color || COLORS[0])}"><i></i><span>${esc(p.name)}</span></button>`).join('');
+  const p = profileById(modsProfileId);
+  const lib = mods();
+  const build = builds().find((b) => b.id === S.selectedLauncherId);
+  const bulk = lib.length > 0 && p;
+  $('btnModsAllOn').classList.toggle('hidden', !bulk);
+  $('btnModsAllOff').classList.toggle('hidden', !bulk);
+
+  if (!lib.length) {
+    const found = buildsScanCache?.length || 0;
+    list.innerHTML = `
+      <div class="empty">
+        <h3>A biblioteca ainda está vazia</h3>
+        <p>${found
+          ? `Achei <b>${found} mods</b> soltos nas suas builds. Trago todos pra cá: ficam guardados uma vez só, e daí você liga e desliga por perfil.`
+          : 'Traga os mods que já estão nas suas builds, ou adicione um de uma pasta ou de um .zip.'}</p>
+        <div class="row gap-s" style="justify-content:center">
+          <button class="btn primary" id="btnEmptyScan">${icon('search')}${found ? `Trazer os ${found} mods` : 'Procurar nas builds'}</button>
+          <button class="btn ghost" id="btnEmptyAdd">${icon('plus')}Adicionar de uma pasta</button>
+        </div>
+      </div>`;
+    $('modsFoot').textContent = '';
+    return;
+  }
+
+  const editingSelected = modsProfileId === selectedProfileId;
+  list.innerHTML = lib.map((m) => {
+    const on = p ? (p.mods?.[m.id] ?? m.defaultOn) : m.defaultOn;
+    let pill = '';
+    if (editingSelected && build) {
+      if (m.inBuild === 'on') pill = '<span class="pill on"><i></i>Na build</span>';
+      else if (m.inBuild === 'differs') pill = '<span class="pill warn"><i></i>Outra versão na build</span>';
+      else pill = '<span class="pill"><i></i>Fora da build</span>';
+    }
+    const files = (m.binaries || []).join(', ');
+    return `
+      <div class="mod-row ${on ? '' : 'off'}" data-mod-id="${esc(m.id)}">
+        <div class="glyph" style="--g:${hueColor(m.key)}">${esc(initials(m.name))}</div>
+        <div class="mod-main"><b>${esc(m.name)}</b><small>${esc(m.description || files)} · ${esc(SLOT_LABEL[m.slot] || m.slot)} · ${esc(m.formattedSize)}</small></div>
+        ${pill || '<span></span>'}
+        <button class="link" data-mod-open="${esc(m.id)}" data-k="mo-${esc(m.id)}">Detalhes</button>
+        <input type="checkbox" class="switch" data-mod-toggle="${esc(m.id)}" data-k="mt-${esc(m.id)}" ${on ? 'checked' : ''} ${p ? '' : 'disabled'} title="${on ? 'Ligado' : 'Desligado'} em ${esc(p?.name || '')}" />
+      </div>`;
+  }).join('');
+  const onCount = p ? lib.filter((m) => p.mods?.[m.id] ?? m.defaultOn).length : 0;
+  $('modsFoot').textContent = p
+    ? `${onCount} de ${lib.length} ligados em "${p.name}". ` + (editingSelected
+      ? `Com o jogo fechado, a build ${build ? `"${build.name}"` : 'ativa'} já muda na hora. Nas outras builds muda quando você joga nelas.`
+      : 'Entra na build quando você jogar com este perfil.')
+    : '';
+}
+
+async function toggleMod(modId, enabled) {
+  const p = profileById(modsProfileId);
+  if (!p) return;
+  const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/mods`, { method: 'POST', body: { modId, enabled } });
+  if (res?.applied && /Fica pro|não mexidos/.test(res.applied)) toast('Fica pro próximo Jogar', res.applied, 'warn');
+}
+
+async function setAllMods(all) {
+  const p = profileById(modsProfileId);
+  if (!p) return;
+  await api(`/api/profiles/${encodeURIComponent(p.id)}/mods`, { method: 'POST', body: { all }, busy: all ? 'Ligando todos…' : 'Desligando todos…' });
+}
+
+async function scanBuildsQuietly() {
+  const r = await api('/api/mods/scan', { method: 'POST', body: {}, quiet: true });
+  if (!r) return;
+  buildsScanCache = (r.candidates || []).filter((c) => !c.libraryId);
+  renderMods();
+}
+
+async function scanMods(body, title) {
+  const r = await api('/api/mods/scan', { method: 'POST', body, busy: 'Procurando mods…' });
+  if (!r || r.cancelled) return;
+  const list = r.candidates || [];
+  if (!list.length) { toast('Não achei nenhum mod ali', 'Procuro arquivos .dll e .asi (e o que vem junto com eles).', 'warn'); return; }
+  openScan(list, title);
+}
+
+function openScan(list, title) {
+  scanData = list.map((c) => ({ ...c, pick: 0 }));
+  $('smTitle').textContent = title;
+  renderScan();
+  openModal('scanModal');
+}
+
+function renderScan() {
+  const fresh = scanData.filter((c) => !c.libraryId).length;
+  $('smIntro').textContent = fresh
+    ? `Marque o que entra na biblioteca. Quando a mesma DLL está em várias builds, eu guardo uma vez só e escolho a mais nova (dá pra trocar).`
+    : 'Tudo isso já está na biblioteca. Dá pra atualizar algum com a versão de uma build.';
+  $('smList').innerHTML = scanData.map((c, i) => {
+    const place = c.places[c.pick];
+    const same = c.libraryId && c.libraryFingerprint === place.fingerprint;
+    const where = c.places.map((pl) => pl.launcherName).join(', ');
+    const status = !c.libraryId ? '' : same ? ' · já está na biblioteca' : ' · na biblioteca, mas esta versão é diferente';
+    const picker = c.places.length > 1 && c.versions > 1
+      ? `<select data-scan-pick="${i}">${c.places.map((pl, j) => `<option value="${j}" ${j === c.pick ? 'selected' : ''}>Versão de ${esc(pl.launcherName)}</option>`).join('')}</select>`
+      : '<span></span>';
+    return `
+      <label class="scan-item ${same ? 'done' : ''}">
+        <input type="checkbox" data-scan="${i}" ${(!c.libraryId) ? 'checked' : ''} ${same ? 'disabled' : ''} />
+        <div class="glyph" style="--g:${hueColor(c.key)}">${esc(initials(c.name))}</div>
+        <div><b>${esc(c.name)}${c.libraryId && !same ? ' (atualizar)' : ''}</b><small>${esc(place.entries.join(', '))} · ${esc(place.formattedSize)}<br/>em ${esc(where)}${c.versions > 1 ? ` · ${c.versions} versões diferentes` : ''}${status}</small></div>
+        ${picker}
+      </label>`;
+  }).join('');
+  const n = () => $('smList').querySelectorAll('input[data-scan]:checked').length;
+  const upd = () => { $('smImport').textContent = n() ? `Trazer ${n()}` : 'Trazer'; $('smImport').disabled = !n(); };
+  $('smList').onchange = (e) => {
+    const sel = e.target.closest('[data-scan-pick]');
+    if (sel) { scanData[Number(sel.dataset.scanPick)].pick = Number(sel.value); }
+    upd();
+  };
+  upd();
+}
+
+async function importScanned() {
+  const picks = [...$('smList').querySelectorAll('input[data-scan]:checked')].map((i) => scanData[Number(i.dataset.scan)]);
+  if (!picks.length) return;
+  closeModal('scanModal');
+  let ok = 0;
+  for (const [i, c] of picks.entries()) {
+    const place = c.places[c.pick];
+    const r = await api('/api/mods/import', {
+      method: 'POST',
+      body: { dir: place.dir, key: c.key, sourceLabel: place.launcherName },
+      busy: `Trazendo ${c.name} (${i + 1} de ${picks.length})…`
+    });
+    if (!r) break;
+    ok++;
+  }
+  buildsScanCache = null;
+  if (ok) toast(`${ok} mod(s) na biblioteca`, 'Agora é ligar e desligar por perfil. Os arquivos nas builds continuam onde estavam.');
+}
+
+function openModModal(id) {
+  const m = mods().find((x) => x.id === id);
+  if (!m) return;
+  $('mmId').value = m.id;
+  $('mmTitle').textContent = m.name;
+  $('mmName').value = m.name;
+  $('mmDesc').value = m.description || '';
+  $('mmDefaultOn').checked = Boolean(m.defaultOn);
+  $('mmOpenConfig').classList.toggle('hidden', !m.configFile);
+  const usedBy = profiles().filter((p) => p.mods?.[m.id] ?? m.defaultOn).map((p) => p.name);
+  $('mmFacts').innerHTML = [
+    ['Arquivos', `${(m.binaries || []).join(', ')} (${m.fileCount} no total, ${m.formattedSize})`],
+    ['Vai para', SLOT_LABEL[m.slot] || m.slot],
+    ['Ligado em', usedBy.length ? usedBy.join(', ') : 'nenhum perfil'],
+    ['Veio de', m.source || '—'],
+    ['Guardado em', m.folder],
+    ['Atualizado', relDate(m.updatedAt)]
+  ].map(([k, v]) => `<span>${esc(k)}</span><em>${esc(v)}</em>`).join('');
+  openModal('modModal');
+}
+
+// ===========================================================================
+// BUILDS
+// ===========================================================================
+function renderBuilds() {
+  const grid = $('buildsGrid');
+  const list = builds();
+  if (!list.length) {
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><h3>Nenhuma build</h3><p>Cadastre a pasta de cada port do jogo: o que abre e onde fica o save.</p><button class="btn primary" id="btnEmptyBuild">${icon('plus')}Nova build</button></div>`;
+    return;
+  }
+  grid.innerHTML = list.map((b) => {
+    const active = b.id === S.selectedLauncherId;
+    const exe = (b.resolvedExe || b.launcherExe || '').split(/[\\/]/).pop() || '—';
+    const launchHow = b.launchMode === 'direct'
+      ? (b.directLaunch?.exeExists ? 'direto no jogo' : 'launcher, até eu aprender')
+      : 'abre o launcher';
+    const saveType = b.gameSaveType === 'junction' ? 'link' : b.gameSaveType === 'directory' ? 'pasta real' : b.gameSaveConfigured ? 'criada ao jogar' : 'não configurada';
+    return `
+      <div class="bcard ${active ? 'active' : ''}" style="--c:${esc(b.color || COLORS[1])}" data-launcher-id="${esc(b.id)}">
+        <div class="bcard-head"><b>${esc(b.name)}</b>${active ? '<span class="pill on"><i></i>Em uso</span>' : ''}</div>
+        ${b.description ? `<p>${esc(b.description)}</p>` : ''}
+        <div class="kv">
+          <span>Abre</span><code class="${b.exeExists ? '' : 'bad'}" title="${esc(b.resolvedExe)}">${esc(exe)}</code>
+          <span>Pasta</span><code class="${b.dirExists ? '' : 'bad'}" title="${esc(b.launcherDir)}">${esc(b.launcherDir || '—')}</code>
+          <span>Saves</span><code title="${esc(b.gameSaveDir)}">${esc(saveType)}</code>
+          <span>Jogar</span><code>${esc(launchHow)}</code>
+          <span>Mods</span><code title="${esc(b.modsDir)}">${esc(b.modsDir || '—')}</code>
+          <span>Plugins</span><code title="${esc(b.pluginsDir)}">${esc(b.pluginsDir || '—')}</code>
+        </div>
+        <div class="bcard-foot">
+          ${active ? `<span class="hint">${b.lastUsedAt ? `Usada ${relDate(b.lastUsedAt)}` : 'Nunca aberta'}</span><span style="margin-right:auto"></span>`
+            : `<button class="btn small" data-build-act="use" data-id="${esc(b.id)}" data-k="bu-${esc(b.id)}">Usar esta</button>`}
+          <button class="link" data-build-act="edit" data-id="${esc(b.id)}" data-k="be-${esc(b.id)}">Editar</button>
+          <button class="link" data-build-act="clone" data-id="${esc(b.id)}" data-k="bc-${esc(b.id)}">Clonar</button>
+          <button class="link" data-build-act="open" data-id="${esc(b.id)}" data-k="bo-${esc(b.id)}">Pasta</button>
+          <button class="link danger" data-build-act="delete" data-id="${esc(b.id)}" data-k="bd-${esc(b.id)}">Excluir</button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+async function useBuild(id) {
+  if (id === S.selectedLauncherId) return;
+  const r = await api(`/api/launchers/${encodeURIComponent(id)}/select`, { method: 'POST', body: {} });
+  if (r?.launcher) toast(`Build: ${r.launcher.name}`, 'O próximo Jogar abre esta.');
+}
+
+function swatches(boxId, active) {
+  $(boxId).innerHTML = COLORS.map((c) => `<button type="button" class="swatch ${c.toLowerCase() === String(active).toLowerCase() ? 'active' : ''}" data-color="${c}" style="--c:${c}"></button>`).join('');
+}
+function pickedColor(boxId, fallback) {
+  return $(boxId).querySelector('.swatch.active')?.dataset.color || fallback;
+}
+
+async function fillExeSelect(dir, current) {
+  const sel = $('bmExeSelect');
+  sel.innerHTML = '<option value="">Achados na pasta…</option>';
+  if (!dir) return;
+  const r = await api('/api/scan-launcher', { method: 'POST', body: { dir }, quiet: true });
+  const exes = r?.executables || [];
+  sel.innerHTML = '<option value="">Achados na pasta…</option>' + exes.map((e) => `<option value="${esc(e.relPath)}" ${e.relPath === current ? 'selected' : ''}>${esc(e.relPath)}</option>`).join('');
+  return exes;
+}
+
+function openBuildModal(id = null) {
+  const b = builds().find((x) => x.id === id);
+  $('bmId').value = b?.id || '';
+  $('bmTitle').textContent = b ? `Editar ${b.name}` : 'Nova build';
+  $('bmName').value = b?.name || '';
+  $('bmDesc').value = b?.description || '';
+  $('bmDir').value = b?.launcherDir || '';
+  $('bmExe').value = b?.launcherExe || '';
+  $('bmArgs').value = b?.launcherArgs || '';
+  $('bmSaveDir').value = b?.gameSaveDir || '';
+  $('bmLaunchMode').value = b?.launchMode === 'direct' ? 'direct' : 'launcher';
+  $('bmLaunchHint').textContent = b?.directLaunch
+    ? `Copiei como o launcher abre esta build ${relDate(b.directLaunch.capturedAt)} (${b.directLaunch.vars} configurações). O modo direto repete essa cópia e ignora o que você mudar depois no launcher; o padrão é abrir o launcher, que usa a config da própria build.`
+    : 'O padrão é abrir o launcher, que usa a config da própria build. O modo direto só funciona depois que você abrir o jogo uma vez pelo launcher.';
+  swatches('bmColors', b?.color || COLORS[builds().length % COLORS.length]);
+  fillExeSelect(b?.launcherDir, b?.launcherExe);
+  openModal('buildModal');
+}
+
+// ===========================================================================
+// PERFIL (janela)
+// ===========================================================================
+function openProfileModal(id = null) {
+  const p = profileById(id);
+  $('pmId').value = p?.id || '';
+  $('pmTitle').textContent = p ? `Editar ${p.name}` : 'Novo perfil';
+  $('pmName').value = p?.name || '';
+  $('pmDesc').value = p?.description || '';
+  const mins = Math.floor((Number(p?.playtimeSeconds) || 0) / 60);
+  $('pmHours').value = Math.floor(mins / 60);
+  $('pmMins').value = mins % 60;
+  $('pmHours').dataset.init = $('pmHours').value;
+  $('pmMins').dataset.init = $('pmMins').value;
+  swatches('pmColors', p?.color || COLORS[profiles().length % COLORS.length]);
+  $('pmSource').classList.toggle('hidden', Boolean(p));
+  $('pmDir').value = '';
+  $('pmPreview').classList.add('hidden');
+  document.querySelector('input[name="pmSourceMode"][value="import"]').checked = true;
+  $('pmDirField').classList.remove('hidden');
+  $('pmSubmit').textContent = p ? 'Salvar' : 'Criar';
+  openModal('profileModal');
+  setTimeout(() => $('pmName').focus(), 50);
+}
+
+async function previewDir(path) {
+  const el = $('pmPreview');
+  if (!path) { el.classList.add('hidden'); return; }
+  const r = await api('/api/preview-folder', { method: 'POST', body: { path }, quiet: true });
+  if (!r?.preview) { el.textContent = 'Não achei essa pasta.'; el.classList.remove('hidden'); return; }
+  const pv = r.preview;
+  el.textContent = `${pv.fileCount} arquivo(s), ${pv.formattedSize}${pv.autoDetectedSubdir ? ` · achei os saves em ${pv.path}` : ''}${pv.latestMtimeIso ? ` · mexido ${relDate(pv.latestMtimeIso)}` : ''}`;
+  el.classList.remove('hidden');
+}
+
+// ===========================================================================
+// CONQUISTAS
+// ===========================================================================
+function tier(score) {
+  if (score >= 40) return { key: 'gold', label: achLang === 'en' ? 'Gold' : 'Ouro' };
+  if (score >= 20) return { key: 'silver', label: achLang === 'en' ? 'Silver' : 'Prata' };
+  return { key: 'bronze', label: 'Bronze' };
+}
+
+function renderAchChips() {
+  $('achProfileChips').innerHTML = profiles().map((p) => `
+    <button class="chip ${p.id === achProfileId ? 'active' : ''}" data-ach-profile="${esc(p.id)}" data-k="ap-${esc(p.id)}" style="--c:${esc(p.color || COLORS[0])}"><i></i><span>${esc(p.name)} · ${Number(p.achievementsUnlocked) || 0}</span></button>`).join('');
+  $('btnAchLang').textContent = achLang === 'en' ? 'EN' : 'PT-BR';
+}
+
+async function loadAch() {
+  if (!achProfileId) { achData = null; renderAch(); return; }
+  const r = await api(`/api/profiles/${encodeURIComponent(achProfileId)}/achievements`, { quiet: true });
+  achData = r || { entries: [], pinnedIds: [] };
+  renderAch();
+}
+
+function renderAch() {
+  const entries = new Map((achData?.entries || []).map((e) => [Number(e.id), e]));
+  const pinned = new Set((achData?.pinnedIds || []).map(Number));
+  let un = 0, score = 0;
+  const medals = { gold: 0, silver: 0, bronze: 0 };
+  const rows = ACHIEVEMENTS_CATALOG.map((a) => {
+    const e = entries.get(a.id) || { pct: 0, unlockedAt: 0 };
+    const done = e.pct >= 100 || e.unlockedAt > 0;
+    const t = tier(a.score);
+    const [title, desc] = achLang === 'en' ? a.en : a.pt;
+    if (done) { un++; score += a.score; medals[t.key]++; }
+    return { ...a, title, desc, t, done, pct: done ? 100 : Number(e.pct) || 0, at: Number(e.unlockedAt) || 0, pin: pinned.has(a.id) };
+  });
+  const total = ACHIEVEMENTS_CATALOG.length;
+  $('achPct').textContent = `${Math.round((un / total) * 100)}%`;
+  $('achCount').textContent = `${un} de ${total}`;
+  $('achRing').style.strokeDashoffset = ringOffset(un / total);
+  $('achScore').textContent = `${score} / 1000 G`;
+  $('achGold').textContent = medals.gold;
+  $('achSilver').textContent = medals.silver;
+  $('achBronze').textContent = medals.bronze;
+  $('achTime').textContent = playtime(profileById(achProfileId)?.playtimeSeconds);
+  const counts = { all: total, unlocked: un, locked: total - un, pinned: rows.filter((r) => r.pin).length };
+  document.querySelectorAll('#achFilters [data-ach-filter]').forEach((b) => {
+    const f = b.dataset.achFilter;
+    b.classList.toggle('active', f === achFilter);
+    b.innerHTML = `${({ all: 'Todas', unlocked: 'Feitas', locked: 'Faltam', pinned: 'Fixadas' })[f]}<em>${counts[f]}</em>`;
+  });
+  const q = fold(achSearch.trim());
+  let list = rows.filter((r) => {
+    if (achFilter === 'unlocked' && !r.done) return false;
+    if (achFilter === 'locked' && r.done) return false;
+    if (achFilter === 'pinned' && !r.pin) return false;
+    return !q || fold(`${r.pt.join(' ')} ${r.en.join(' ')} #${r.id}`).includes(q);
+  });
+  if (achSort === 'unlocked') list.sort((a, b) => b.done - a.done || b.at - a.at || b.pct - a.pct || a.id - b.id);
+  else if (achSort === 'score') list.sort((a, b) => b.score - a.score || a.id - b.id);
+  else if (achSort === 'name') list.sort((a, b) => a.title.localeCompare(b.title, 'pt-BR'));
+  $('achList').innerHTML = list.length ? list.map((r) => `
+    <div class="ach ${r.done ? '' : 'locked'}">
+      <div class="ach-medal" title="${esc(r.t.label)}"><i class="medal ${r.t.key}"></i></div>
+      <div>
+        <div class="ach-top"><b>${esc(r.title)}</b><span class="ach-score">${r.score} G</span><button class="pin ${r.pin ? 'on' : ''}" data-ach-pin="${r.id}" data-k="pin-${r.id}" title="${r.pin ? 'Desafixar' : 'Fixar'}">✦</button></div>
+        <p>${esc(r.desc)}</p>
+        ${!r.done && r.pct > 0 ? `<div class="ach-bar"><i style="width:${r.pct}%"></i></div>` : ''}
+        <div class="ach-meta"><span>#${r.id} · ${esc(r.t.label)}</span>${r.done ? `<span class="done">Feita ${r.at > 1 ? relDate(new Date(r.at * 1000).toISOString()) : ''}</span>` : `<span>${r.pct > 0 ? `${r.pct}%` : 'Falta'}</span>`}</div>
+      </div>
+    </div>`).join('') : '<div class="empty" style="grid-column:1/-1"><p>Nada com esse filtro.</p></div>';
+}
+
+// ===========================================================================
+// BACKUPS
+// ===========================================================================
+const REASONS = {
+  PRE_PLAY: 'Antes de jogar', PRE_SWITCH: 'Antes de trocar', PRE_SYNC: 'Antes de sincronizar', MANUAL: 'Feito por você',
+  POST_SESSION: 'Depois da sessão', PRE_DELETE: 'Antes de excluir', PRE_RESTORE: 'Antes de restaurar', PRE_JUNCTION: 'Antes de virar link'
+};
+
+function renderBackups() {
+  const list = S.backups || [];
+  const total = list.reduce((s, b) => s + (b.totalBytes || 0), 0);
+  $('backupsSummary').textContent = list.length
+    ? `${list.length} backups, ${bytes(total)}. Os automáticos guardam os ${S.config.maxAutoBackups} mais novos.`
+    : 'Feitos sozinhos antes de cada troca, e quando você pedir.';
+  if (!list.length) {
+    $('backupsList').innerHTML = '<div class="empty"><h3>Nenhum backup ainda</h3><p>O primeiro aparece sozinho na próxima vez que você jogar ou trocar de perfil.</p></div>';
+    return;
+  }
+  let html = '', lastDay = '';
+  for (const b of list) {
+    const d = new Date(b.createdAt);
+    const k = dayKey(d);
+    if (k !== lastDay) { html += `<div class="day">${esc(dayLabel(d))}</div>`; lastDay = k; }
+    const color = profileById(b.profileId)?.color || '#6b6879';
+    html += `
+      <div class="brow" style="--c:${esc(color)}">
+        <time>${hhmm(d)}</time><i></i>
+        <div><b>${esc(b.profileName || 'Pasta do jogo')}</b><small>${esc(REASONS[b.reason] || b.reason || 'Backup')} · ${b.fileCount} arquivo(s) · ${esc(b.formattedSize)}${b.note ? ` · ${esc(b.note)}` : ''}</small></div>
+        <div class="acts">
+          <button class="link" data-restore="${esc(b.id)}" data-k="br-${esc(b.id)}">${icon('restore')}Restaurar</button>
+          <button class="link danger" data-del-backup="${esc(b.id)}" data-k="bx-${esc(b.id)}">Apagar</button>
+        </div>
+        <span></span>
+      </div>`;
+  }
+  $('backupsList').innerHTML = html;
+}
+
+function openRestore(id) {
+  const b = (S.backups || []).find((x) => x.id === id);
+  if (!b) return;
+  restoreBackup = b;
+  $('rmText').textContent = `Backup de "${b.profileName}" de ${relDate(b.createdAt)} (${b.fileCount} arquivo(s), ${b.formattedSize}). Antes de restaurar eu guardo o estado atual.`;
+  const has = profiles().some((p) => p.id === b.profileId);
+  const opts = [];
+  if (has) opts.push({ id: 'original_profile', label: `No perfil "${b.profileName}"`, d: 'Troca os arquivos do perfil por estes.' });
+  opts.push({ id: 'new_profile', label: 'Como um perfil novo', d: 'Não mexe em nenhum perfil que já existe.' });
+  if (S.gameSaveStatus?.configured) opts.push({ id: 'game_dir', label: 'Direto na pasta do jogo', d: 'Põe os arquivos na pasta de saves da build ativa.' });
+  $('rmOptions').innerHTML = opts.map((o, i) => `<label class="choice-item"><input type="radio" name="rmOpt" value="${o.id}" ${i === 0 ? 'checked' : ''}/><div><b>${esc(o.label)}</b><span>${esc(o.d)}</span></div></label>`).join('');
+  $('rmName').value = `${b.profileName} (restaurado)`;
+  const sync = () => $('rmNameField').classList.toggle('hidden', document.querySelector('input[name="rmOpt"]:checked')?.value !== 'new_profile');
+  $('rmOptions').onchange = sync;
+  sync();
+  openModal('restoreModal');
+}
+
+// ===========================================================================
+// AJUSTES
+// ===========================================================================
+function renderSettings() {
+  const c = S.config;
+  document.querySelectorAll('input[name="switchMode"]').forEach((r) => { r.checked = r.value === c.switchMode; });
+  $('setAutoBackup').checked = Boolean(c.autoBackupBeforePlay);
+  if (document.activeElement !== $('setMaxBackups')) $('setMaxBackups').value = c.maxAutoBackups;
+  $('setAds').checked = !c.disableAds;
+  if (document.activeElement !== $('setDeckRes')) $('setDeckRes').value = c.steamDeckResolution || '1280x800';
+  $('setDeckMode').value = c.steamDeckUpscalerMode ?? 'balanced';
+  $('dataPath').textContent = S.dataDir;
+  $('ticker').classList.toggle('hidden', Boolean(c.disableAds));
+}
+
+// --- Nuvem (Ludusavi) ---
+let cloudTimer = null;
+function cloudText(cl) {
+  if (!cl.ludusaviFound) return 'Ludusavi não encontrado';
+  if (!cl.remoteConfigured) return 'O Ludusavi ainda não tem nuvem configurada';
+  if (cl.running) return 'Enviando…';
+  const last = cl.last;
+  if (!last) return 'Nada enviado ainda';
+  const o = last.outcome || {};
+  switch (o.kind) {
+    case 'uploaded': return `Enviado ${relDate(last.at)}`;
+    case 'noChanges': return `Nada novo desde o último envio (${relDate(last.at)})`;
+    case 'uploadFailed': return `Falhou: ${o.message}`;
+    case 'conflict': return 'Conflito na nuvem: abra o Ludusavi';
+    case 'gameUnknown': return 'YAGL não cadastrado no Ludusavi';
+    case 'noRemote': return 'O Ludusavi ainda não tem nuvem configurada';
+    default: return `Falhou: ${o.message || 'erro desconhecido'}`;
+  }
+}
+async function loadCloud() {
+  const r = await api('/api/cloud/status', { quiet: true });
+  if (!r?.cloud) return;
+  $('setCloud').checked = Boolean(r.cloud.enabled);
+  $('cloudStatus').textContent = cloudText(r.cloud);
+  $('btnCloudUpload').disabled = !r.cloud.ludusaviFound || r.cloud.running;
+  $('btnCloudOpen').disabled = !r.cloud.ludusaviFound;
+}
+function watchCloud(on) {
+  clearInterval(cloudTimer);
+  cloudTimer = on ? setInterval(() => { if (currentTab === 'settings' && !document.hidden) loadCloud(); }, 5000) : null;
+  if (on) loadCloud();
+}
+
+async function loadLogs() {
+  const r = await api('/api/logs?limit=200', { quiet: true });
+  logsCache = r?.logs || [];
+  renderLogs();
+}
+function renderLogs() {
+  const f = $('logFilter').value;
+  const list = f === 'ALL' ? logsCache : logsCache.filter((l) => l.level === f);
+  $('logsList').innerHTML = list.length ? list.map((l) => {
+    const d = new Date(l.timestamp || l.time || l.ts || Date.now());
+    return `<div class="log"><time>${esc(relDate(d.toISOString()))}</time><b class="lv ${esc(l.level)}">${esc(l.level)}</b><span>${esc(l.message)}</span></div>`;
+  }).join('') : '<div class="log"><span>Nada aqui.</span></div>';
+}
+
+// ===========================================================================
+// Vice Network (a faixa de anúncios)
+// ===========================================================================
+function renderTicker() {
+  const order = [...PARODY_ADS.keys()].sort(() => Math.random() - 0.5);
+  const run = `<span>${order.map((i) => `<button data-ad="${i}" tabindex="-1" style="--ad:${PARODY_ADS[i].accent2}"><b>${esc(PARODY_ADS[i].brand)}</b>${esc(PARODY_ADS[i].slogan)}</button>`).join('')}</span>`;
+  $('tickerTrack').innerHTML = run + run.replace('<span>', '<span aria-hidden="true">');
+}
+
+// ===========================================================================
+// Eventos
+// ===========================================================================
+function wire() {
+  document.querySelectorAll('.tab[data-tab]').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+  window.addEventListener('resize', moveInk);
+  document.querySelectorAll('[data-close-modal]').forEach((b) => b.addEventListener('click', () => closeModal(b.dataset.closeModal)));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const open = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')].pop();
+      if (open) closeModal(open.id);
+      else if (!$('launching').classList.contains('hidden')) $('launching').classList.add('hidden');
+    }
+    if (e.key === 'F11') {
+      e.preventDefault();
+      fetch('/api/window/fullscreen', { method: 'POST' }).catch(() => {});
+    }
+    if (e.ctrlKey && /^[1-6]$/.test(e.key)) {
+      const tabs = [...document.querySelectorAll('.tab[data-tab]')];
+      tabs[Number(e.key) - 1]?.click();
     }
   });
 
-  if (adRotationTimer) clearInterval(adRotationTimer);
-  adRotationTimer = setInterval(() => {
-    if (adHoverPaused) return;
-    if (document.getElementById('sidebarAdCard')?.classList.contains('hidden')) return;
-    sidebarAdIndex = nextDistinctAdIndex(sidebarAdIndex, mainAdIndex);
-    applyAdToSidebar(PARODY_ADS[sidebarAdIndex], true);
-    setTimeout(() => {
-      if (adHoverPaused) return;
-      mainAdIndex = nextDistinctAdIndex(mainAdIndex, sidebarAdIndex);
-      applyAdToMain(PARODY_ADS[mainAdIndex], true);
-    }, 6500);
-  }, 13000);
+  // Jogar
+  $('btnPlay').addEventListener('click', () => selectedProfileId && runProfile('play', selectedProfileId));
+  $('btnApplyOnly').addEventListener('click', () => selectedProfileId && runProfile('switch', selectedProfileId));
+  $('btnCloseGame').addEventListener('click', closeGame);
+  $('statAch').addEventListener('click', () => { achProfileId = selectedProfileId; achData = null; switchTab('achievements'); });
+  $('rowMods').addEventListener('click', () => { modsProfileId = selectedProfileId; switchTab('mods'); renderMods(); });
+  $('buildChips').addEventListener('click', (e) => { const b = e.target.closest('[data-build-pick]'); if (b) useBuild(b.dataset.buildPick); });
+  $('tglDeck').addEventListener('change', async (e) => {
+    const on = e.target.checked;
+    if (await api('/api/settings', { method: 'POST', body: { steamDeck: on } })) toast(on ? 'Steam Deck ligado' : 'Steam Deck desligado', on ? `O Jogar abre em ${deckLabel()}.` : 'O Jogar volta a resolução de antes.');
+  });
+  $('tglAch').addEventListener('change', async (e) => {
+    const p = selectedProfile();
+    if (p) await api(`/api/profiles/${encodeURIComponent(p.id)}`, { method: 'PUT', body: { disableAchievements: !e.target.checked } });
+  });
+  $('tglTk').addEventListener('change', async (e) => {
+    const p = selectedProfile();
+    if (p) await api(`/api/profiles/${encodeURIComponent(p.id)}`, { method: 'PUT', body: { disableTrueKeys: !e.target.checked } });
+  });
+  $('profileShelf').addEventListener('click', (e) => {
+    const more = e.target.closest('[data-profile-menu]');
+    if (more) { e.stopPropagation(); profileMenu(more.dataset.profileMenu); return; }
+    if (e.target.closest('#tileNewProfile')) { openProfileModal(); return; }
+    const t = e.target.closest('[data-profile-id]');
+    if (t) selectProfile(t.dataset.profileId);
+  });
+  $('profileShelf').addEventListener('keydown', (e) => {
+    const t = e.target.closest('[data-profile-id]');
+    if (t && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selectProfile(t.dataset.profileId); }
+  });
+  $('profileShelf').addEventListener('dblclick', (e) => {
+    const t = e.target.closest('[data-profile-id]');
+    if (t && !e.target.closest('[data-profile-menu]')) runProfile('play', t.dataset.profileId);
+  });
+  $('profileShelf').addEventListener('contextmenu', (e) => {
+    const t = e.target.closest('[data-profile-id]');
+    if (t) { e.preventDefault(); profileMenu(t.dataset.profileId); }
+  });
+  ['btnNewProfile', 'btnEmptyNewProfile'].forEach((id) => $(id).addEventListener('click', () => openProfileModal()));
+  ['btnImportZip', 'btnEmptyImport'].forEach((id) => $(id).addEventListener('click', importZip));
+
+  // Perfil (janela)
+  $('pmColors').addEventListener('click', (e) => { const s = e.target.closest('.swatch'); if (!s) return; $('pmColors').querySelectorAll('.swatch').forEach((x) => x.classList.toggle('active', x === s)); });
+  document.querySelectorAll('input[name="pmSourceMode"]').forEach((r) => r.addEventListener('change', () => $('pmDirField').classList.toggle('hidden', r.value !== 'import' || !r.checked)));
+  $('pmPickDir').addEventListener('click', async () => {
+    const r = await api('/api/pick-folder', { method: 'POST', body: { title: 'Pasta do save', initialDir: $('pmDir').value || S.config.gameSaveDir || '' } });
+    if (r?.path) { $('pmDir').value = r.path; previewDir(r.path); }
+  });
+  $('pmDir').addEventListener('change', () => previewDir($('pmDir').value.trim()));
+  $('profileForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = $('pmId').value;
+    const h = Math.max(0, Math.floor(Number($('pmHours').value) || 0));
+    const m = Math.max(0, Math.min(59, Math.floor(Number($('pmMins').value) || 0)));
+    const body = { name: $('pmName').value.trim(), description: $('pmDesc').value.trim(), color: pickedColor('pmColors', COLORS[0]) };
+    if (id) {
+      if (String(h) !== $('pmHours').dataset.init || String(m) !== $('pmMins').dataset.init) body.playtimeSeconds = h * 3600 + m * 60;
+      if (await api(`/api/profiles/${encodeURIComponent(id)}`, { method: 'PUT', body, busy: 'Salvando…' })) { closeModal('profileModal'); toast('Perfil salvo'); }
+      return;
+    }
+    const mode = document.querySelector('input[name="pmSourceMode"]:checked').value;
+    const r = await api('/api/profiles', { method: 'POST', body: { ...body, sourceMode: mode, sourceDir: $('pmDir').value.trim(), playtimeSeconds: h * 3600 + m * 60 }, busy: 'Copiando o save…' });
+    if (r) { closeModal('profileModal'); selectProfile(r.profile.id); toast(`"${r.profile.name}" criado`, `${r.copiedFiles} arquivo(s), ${r.formattedSize}.`); }
+  });
+
+  // Mods
+  $('modsProfileChips').addEventListener('click', (e) => { const c = e.target.closest('[data-mods-profile]'); if (c) { modsProfileId = c.dataset.modsProfile; renderMods(); } });
+  $('modsList').addEventListener('change', (e) => { const t = e.target.closest('[data-mod-toggle]'); if (t) toggleMod(t.dataset.modToggle, t.checked); });
+  $('modsList').addEventListener('click', (e) => {
+    if (e.target.closest('#btnEmptyScan')) { scanMods({}, 'Mods nas suas builds'); return; }
+    if (e.target.closest('#btnEmptyAdd')) { scanMods({ pick: 'folder' }, 'Mods da pasta'); return; }
+    if (e.target.closest('[data-mod-toggle]')) return;
+    const row = e.target.closest('[data-mod-id]');
+    if (row) openModModal(row.dataset.modId);
+  });
+  $('btnScanBuilds').addEventListener('click', () => scanMods({}, 'Mods nas suas builds'));
+  $('btnAddMod').addEventListener('click', () => openMenu('Adicionar mod', [
+    { icon: 'folder', label: 'De uma pasta', hint: 'A pasta com a DLL/ASI (ou com as pastas mods e plugins)', go: () => scanMods({ pick: 'folder' }, 'Mods da pasta') },
+    { icon: 'in', label: 'De um .zip', hint: 'Do jeito que veio do download', go: () => scanMods({ pick: 'zip' }, 'Mods do .zip') },
+    { icon: 'search', label: 'Das builds', hint: 'O que já está instalado nelas', go: () => scanMods({}, 'Mods nas suas builds') }
+  ]));
+  $('btnModsAllOn').addEventListener('click', () => setAllMods(true));
+  $('btnModsAllOff').addEventListener('click', () => setAllMods(false));
+  $('smImport').addEventListener('click', importScanned);
+  $('modForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const r = await api(`/api/mods/${encodeURIComponent($('mmId').value)}`, { method: 'PUT', body: { name: $('mmName').value.trim(), description: $('mmDesc').value.trim(), defaultOn: $('mmDefaultOn').checked } });
+    if (r) { closeModal('modModal'); toast('Mod salvo'); }
+  });
+  $('mmOpenFolder').addEventListener('click', () => api(`/api/mods/${encodeURIComponent($('mmId').value)}/open`, { method: 'POST', body: { what: 'folder' } }));
+  $('mmOpenConfig').addEventListener('click', () => api(`/api/mods/${encodeURIComponent($('mmId').value)}/open`, { method: 'POST', body: { what: 'config' } }));
+  $('mmDelete').addEventListener('click', () => {
+    const m = mods().find((x) => x.id === $('mmId').value);
+    if (!m) return;
+    closeModal('modModal');
+    openConfirm({
+      title: `Tirar "${m.name}" da biblioteca?`,
+      text: 'Ele sai de todas as builds (só a DLL/ASI; as configs ficam) e os arquivos da biblioteca vão pra mods\\.antigos. Nada é apagado de vez.',
+      okLabel: 'Tirar', danger: true
+    }, async () => {
+      const r = await api(`/api/mods/${encodeURIComponent(m.id)}`, { method: 'DELETE', busy: 'Tirando…' });
+      if (r) toast(`"${m.name}" saiu`, r.removed.builds ? `Saiu de ${r.removed.builds} build(s).` : '');
+    });
+  });
+
+  // Builds
+  $('btnNewBuild').addEventListener('click', () => openBuildModal());
+  $('buildsGrid').addEventListener('click', async (e) => {
+    if (e.target.closest('#btnEmptyBuild')) { openBuildModal(); return; }
+    const a = e.target.closest('[data-build-act]');
+    if (!a) return;
+    const b = builds().find((x) => x.id === a.dataset.id);
+    if (!b) return;
+    const act = a.dataset.buildAct;
+    if (act === 'use') useBuild(b.id);
+    if (act === 'edit') openBuildModal(b.id);
+    if (act === 'open') api('/api/open-explorer', { method: 'POST', body: { path: b.launcherDir } });
+    if (act === 'clone') { const r = await api(`/api/launchers/${encodeURIComponent(b.id)}/duplicate`, { method: 'POST', body: {} }); if (r) toast('Build clonada', r.launcher.name); }
+    if (act === 'delete') openConfirm({ title: `Tirar "${b.name}" da lista?`, text: 'Só sai do YAGL. A pasta do jogo e os saves continuam no PC.', okLabel: 'Tirar', danger: true }, async () => {
+      if (await api(`/api/launchers/${encodeURIComponent(b.id)}`, { method: 'DELETE' })) toast('Build tirada da lista');
+    });
+  });
+  $('bmColors').addEventListener('click', (e) => { const s = e.target.closest('.swatch'); if (!s) return; $('bmColors').querySelectorAll('.swatch').forEach((x) => x.classList.toggle('active', x === s)); });
+  $('bmPickDir').addEventListener('click', async () => {
+    const r = await api('/api/pick-folder', { method: 'POST', body: { title: 'Pasta da build', initialDir: $('bmDir').value } });
+    if (!r?.path) return;
+    $('bmDir').value = r.path;
+    const exes = await fillExeSelect(r.path, '');
+    if (exes?.length && !$('bmExe').value) { $('bmExe').value = exes[0].relPath; $('bmExeSelect').value = exes[0].relPath; }
+    if (!$('bmName').value) $('bmName').value = r.path.split(/[\\/]/).pop();
+  });
+  $('bmExeSelect').addEventListener('change', (e) => { if (e.target.value) $('bmExe').value = e.target.value; });
+  $('bmPickExe').addEventListener('click', async () => {
+    const r = await api('/api/pick-file', { method: 'POST', body: { title: 'O que abrir no Jogar', initialDir: $('bmDir').value } });
+    if (r?.path) { $('bmExe').value = r.path; if (!$('bmDir').value) $('bmDir').value = r.path.replace(/[\\/][^\\/]+$/, ''); }
+  });
+  $('bmPickSave').addEventListener('click', async () => {
+    const r = await api('/api/pick-folder', { method: 'POST', body: { title: 'Pasta de saves desta build', initialDir: $('bmSaveDir').value || $('bmDir').value } });
+    if (r?.path) $('bmSaveDir').value = r.path;
+  });
+  $('buildForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = $('bmId').value;
+    const old = builds().find((x) => x.id === id);
+    const body = {
+      name: $('bmName').value.trim(), description: $('bmDesc').value.trim(), color: pickedColor('bmColors', COLORS[1]),
+      launcherDir: $('bmDir').value.trim(), launcherExe: $('bmExe').value.trim(), launcherArgs: $('bmArgs').value.trim(),
+      gameSaveDir: $('bmSaveDir').value.trim(),
+      launchMode: $('bmLaunchMode').value,
+      disableTrueKeys: Boolean(old?.disableTrueKeys), disableAchievements: Boolean(old?.disableAchievements)
+    };
+    const r = id
+      ? await api(`/api/launchers/${encodeURIComponent(id)}`, { method: 'PUT', body, busy: 'Salvando…' })
+      : await api('/api/launchers', { method: 'POST', body: { ...body, selectAfterCreate: true }, busy: 'Conferindo e salvando…' });
+    if (r) { closeModal('buildModal'); toast(id ? 'Build salva' : `"${r.launcher.name}" cadastrada`, id ? '' : 'Já é a build em uso.'); }
+  });
+
+  // Conquistas
+  $('achProfileChips').addEventListener('click', (e) => { const c = e.target.closest('[data-ach-profile]'); if (c) { achProfileId = c.dataset.achProfile; renderAchChips(); loadAch(); } });
+  $('achFilters').addEventListener('click', (e) => { const b = e.target.closest('[data-ach-filter]'); if (b) { achFilter = b.dataset.achFilter; renderAch(); } });
+  $('achSearch').addEventListener('input', (e) => { achSearch = e.target.value; renderAch(); });
+  $('achSort').addEventListener('change', (e) => { achSort = e.target.value; renderAch(); });
+  $('btnAchLang').addEventListener('click', () => { achLang = achLang === 'pt' ? 'en' : 'pt'; localStorage.setItem('yagl_ach_lang', achLang); renderAchChips(); renderAch(); });
+  $('btnAchRefresh').addEventListener('click', async () => { await refresh(); await loadAch(); toast('Conquistas atualizadas'); });
+  $('achList').addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-ach-pin]');
+    if (!b || !achProfileId) return;
+    const r = await api(`/api/profiles/${encodeURIComponent(achProfileId)}/achievements/pin`, { method: 'POST', body: { id: Number(b.dataset.achPin) } });
+    if (r && achData) { achData.pinnedIds = r.pinnedIds || []; renderAch(); }
+  });
+
+  // Backups
+  $('btnBackupProfile').addEventListener('click', () => selectedProfileId ? backupProfile(selectedProfileId) : toast('Escolha um perfil primeiro', '', 'warn'));
+  $('btnBackupGameDir').addEventListener('click', async () => {
+    const r = await api('/api/backups', { method: 'POST', body: { target: 'game_dir' }, busy: 'Copiando a pasta do jogo…' });
+    if (r) toast('Backup da pasta do jogo feito', `${r.backup.fileCount} arquivo(s).`);
+  });
+  $('btnSyncSession').addEventListener('click', syncSession);
+  $('backupsList').addEventListener('click', (e) => {
+    const r = e.target.closest('[data-restore]');
+    if (r) { openRestore(r.dataset.restore); return; }
+    const d = e.target.closest('[data-del-backup]');
+    if (d) openConfirm({ title: 'Apagar este backup?', text: 'Só este. Os outros ficam.', okLabel: 'Apagar', danger: true }, async () => {
+      if (await api(`/api/backups/${encodeURIComponent(d.dataset.delBackup)}`, { method: 'DELETE' })) toast('Backup apagado');
+    });
+  });
+  $('rmOk').addEventListener('click', async () => {
+    if (!restoreBackup) return;
+    const targetMode = document.querySelector('input[name="rmOpt"]:checked')?.value;
+    const id = restoreBackup.id;
+    restoreBackup = null;
+    closeModal('restoreModal');
+    if (await api(`/api/backups/${encodeURIComponent(id)}/restore`, { method: 'POST', body: { targetMode, newProfileName: $('rmName').value.trim() }, busy: 'Guardando o atual e restaurando…' })) toast('Restaurado', 'O estado de antes também ficou guardado.');
+  });
+
+  // Confirmação
+  $('cmOk').addEventListener('click', () => {
+    const choice = document.querySelector('input[name="cmOpt"]:checked')?.value;
+    const name = $('cmName').value.trim();
+    const cb = confirmCb;
+    confirmCb = null;
+    closeModal('confirmModal');
+    if (cb) cb(choice, name);
+  });
+  $('emCopy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(JSON.stringify(lastErr, null, 2)); toast('Copiado'); } catch { toast('Não consegui copiar', 'Selecione o texto em Detalhes.', 'warn'); }
+  });
+
+  // Ajustes
+  document.querySelectorAll('input[name="switchMode"]').forEach((r) => r.addEventListener('change', async () => {
+    if (r.checked && await api('/api/settings', { method: 'POST', body: { switchMode: r.value }, busy: 'Salvando…' })) toast(r.value === 'junction' ? 'Troca por link' : 'Troca por cópia');
+  }));
+  $('setAutoBackup').addEventListener('change', (e) => api('/api/settings', { method: 'POST', body: { autoBackupBeforePlay: e.target.checked } }));
+  $('setMaxBackups').addEventListener('change', (e) => api('/api/settings', { method: 'POST', body: { maxAutoBackups: Math.max(1, Number(e.target.value) || 25) } }));
+  $('setAds').addEventListener('change', (e) => api('/api/settings', { method: 'POST', body: { disableAds: !e.target.checked } }));
+  $('setCloud').addEventListener('change', async (e) => {
+    if (await api('/api/settings', { method: 'POST', body: { cloudSyncEnabled: e.target.checked } })) toast('Nuvem', e.target.checked ? 'Os perfis sobem quando o jogo fecha' : 'Envio automático desligado');
+    loadCloud();
+  });
+  $('btnCloudUpload').addEventListener('click', async () => {
+    const r = await api('/api/cloud/upload', { method: 'POST' });
+    if (r?.busy) toast('Nuvem', 'Já tem um envio em andamento');
+    else if (r?.started) toast('Nuvem', 'Enviando… o status aparece aqui embaixo');
+    loadCloud();
+  });
+  $('btnCloudOpen').addEventListener('click', () => api('/api/cloud/open-ludusavi', { method: 'POST' }));
+  $('setDeckRes').addEventListener('change', async (e) => {
+    const v = e.target.value.trim() || '1280x800';
+    if (await api('/api/settings', { method: 'POST', body: { steamDeckResolution: v } })) toast('Steam Deck', `Resolução: ${S.config.steamDeckResolution}`);
+    else e.target.value = S.config.steamDeckResolution || '1280x800';
+  });
+  $('setDeckMode').addEventListener('change', async (e) => {
+    if (await api('/api/settings', { method: 'POST', body: { steamDeckUpscalerMode: e.target.value } })) toast('Steam Deck', e.target.value ? `DLSS: ${DLSS_MODES[e.target.value]}` : 'O modo do DLSS fica como está');
+  });
+  $('btnOpenData').addEventListener('click', () => api('/api/open-explorer', { method: 'POST', body: { path: S.dataDir } }));
+  $('btnOpenBackups').addEventListener('click', () => api('/api/open-explorer', { method: 'POST', body: { path: S.backupsDir } }));
+  $('btnOpenModsLib').addEventListener('click', () => api('/api/open-explorer', { method: 'POST', body: { path: `${S.dataDir}\\mods` } }));
+  $('logFilter').addEventListener('change', renderLogs);
+  $('btnLogsRefresh').addEventListener('click', loadLogs);
+  $('btnLogsClear').addEventListener('click', async () => { const r = await api('/api/logs/clear', { method: 'POST' }); if (r) { logsCache = r.logs || []; renderLogs(); } });
+
+  $('tickerTrack').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-ad]');
+    if (b) { const a = PARODY_ADS[Number(b.dataset.ad)]; toast(a.toastTitle.replace(/^\S+\s/, ''), a.toastMsg); }
+  });
 }
 
-// ========================
-// HEARTBEAT & BOOT
-// ========================
-function startHeartbeat() {
+// ===========================================================================
+// Atualização e início
+// ===========================================================================
+async function refresh() {
+  try {
+    const r = await fetch('/api/state');
+    const d = await r.json();
+    if (d?.ok && d.state) setState(d.state);
+  } catch { /* o app pode estar ocupado */ }
+}
+
+function startLoops() {
+  setInterval(() => fetch('/api/heartbeat', { method: 'POST' }).catch(() => {}), 3000);
+  let last = 0;
   setInterval(() => {
-    fetch('/api/heartbeat', { method: 'POST' }).catch(() => {});
-  }, 3000);
-
-  // Atualiza playtime ao vivo silenciosamente quando a aba está visível
-  setInterval(async () => {
-    if (document.hidden) return;
-    if (!document.querySelector('.modal-backdrop:not(.hidden)')) {
-      try {
-        const res = await fetch('/api/state');
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data && data.ok && data.state) {
-          const prevPlaying = Boolean(appState?.activePlaytime?.isPlaying);
-          const nextPlaying = Boolean(data.state.activePlaytime?.isPlaying);
-          const prevPt = (appState?.profiles || []).map((p) => `${p.id}:${p.playtimeSeconds}`).join(',');
-          const nextPt = (data.state.profiles || []).map((p) => `${p.id}:${p.playtimeSeconds}`).join(',');
-          if (prevPlaying !== nextPlaying || prevPt !== nextPt) {
-            appState = data.state;
-            renderHero();
-            renderProfilesGrid();
-            if (document.getElementById('tab-achievements')?.classList.contains('active')) {
-              const achPtEl = document.getElementById('achStatPlaytime');
-              const viewing = (appState.profiles || []).find((p) => p.id === achViewingProfileId);
-              if (achPtEl && viewing) achPtEl.textContent = `⏱️ ${formatPlaytime(viewing.playtimeSeconds)}`;
-            }
-          }
-        }
-      } catch { /* ignore */ }
-    }
-  }, 15000);
-
-  window.addEventListener('beforeunload', () => {
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon('/api/window-closed', '');
-    }
-  });
+    if (document.hidden || document.querySelector('.modal-backdrop:not(.hidden)') || !$('busy').classList.contains('hidden')) return;
+    const every = gameOpen() ? 5000 : 15000;
+    if (performance.now() - last < every) return;
+    last = performance.now();
+    refresh();
+  }, 1000);
+  setInterval(renderLive, 1000);
+  window.addEventListener('beforeunload', () => navigator.sendBeacon?.('/api/window-closed', ''));
 }
+
+function tabFromHash() {
+  const m = /tab=(\w+)/.exec(location.hash || '');
+  if (m) switchTab(m[1]);
+}
+window.addEventListener('hashchange', tabFromHash);
 
 async function boot() {
-  wireEvents();
-  initParodyAds();
-  startHeartbeat();
-  const data = await api('/api/state', { loadingMsg: 'Carregando perfis do AppData...' });
-  if (data && data.state) {
-    appState = data.state;
-    renderAll();
+  wire();
+  renderTicker();
+  startLoops();
+  const d = await api('/api/state');
+  if (d?.state) {
+    setState(d.state);
+    tabFromHash();
+    if (!mods().length) scanBuildsQuietly();
   }
 }
-
 boot();
+
+// ===========================================================================
+// Controle (DualSense / Xbox / controle virtual do Apollo)
+// Direcional ou analógico anda, A aperta, B volta, Y abre as opções do perfil,
+// LB/RB trocam de aba, Start joga, analógico direito rola.
+// ===========================================================================
+(function gamepad() {
+  const FOCUSABLE = 'button:not([tabindex="-1"]), a[href], input:not([type=hidden]), select, textarea, [tabindex="0"]';
+  let current = null, currentKey = null;
+  const held = {}, nextRepeat = {};
+
+  const box = (el) => {
+    let r = el.getBoundingClientRect();
+    if ((r.width === 0 || r.height === 0) && el.closest('label')) r = el.closest('label').getBoundingClientRect();
+    return r;
+  };
+  const visible = (el) => {
+    if (el.disabled) return false;
+    const r = box(el);
+    if (!r.width || !r.height) return false;
+    if (getComputedStyle(el).visibility === 'hidden') return false;
+    if (el.closest('.hidden, .view:not(.active)')) return false;
+    return true;
+  };
+  const scope = () => {
+    if (!$('launching').classList.contains('hidden')) return $('launching');
+    const open = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')];
+    return open.length ? open[open.length - 1] : document;
+  };
+  const candidates = () => [...scope().querySelectorAll(FOCUSABLE)].filter(visible);
+  const keyOf = (el) => (el.id ? `#${CSS.escape(el.id)}` : el.dataset.k ? `[data-k="${CSS.escape(el.dataset.k)}"]` : null);
+  const clearShown = () => document.querySelectorAll('.gp-focus').forEach((e) => e.classList.remove('gp-focus'));
+
+  function setFocus(el) {
+    clearShown();
+    current = el;
+    if (!el) return;
+    currentKey = keyOf(el);
+    const shown = (el.matches('input[type=checkbox], input[type=radio]') && !el.classList.contains('switch') && el.closest('label')) || el;
+    shown.classList.add('gp-focus');
+    try { el.focus({ preventScroll: true }); } catch (_) {}
+    shown.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function move(dx, dy) {
+    const list = candidates();
+    if (!list.length) return;
+    if (!current || !list.includes(current)) {
+      const play = $('btnPlay');
+      return setFocus(list.includes(play) ? play : list[0]);
+    }
+    const a = box(current);
+    const ax = a.left + a.width / 2, ay = a.top + a.height / 2;
+    let best = null, bestScore = Infinity;
+    for (const el of list) {
+      if (el === current) continue;
+      const b = box(el);
+      if (b.left === a.left && b.top === a.top && b.width === a.width) continue;
+      const bx = b.left + b.width / 2, by = b.top + b.height / 2;
+      if ((bx - ax) * dx + (by - ay) * dy <= 4) continue;
+      const gap = dx > 0 ? b.left - a.right : dx < 0 ? a.left - b.right : dy > 0 ? b.top - a.bottom : a.top - b.bottom;
+      const along = Math.max(0, gap);
+      const overlap = dx !== 0 ? Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) : Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      let score;
+      if (overlap > 0) score = along;
+      else {
+        const across = dx !== 0 ? Math.abs(by - ay) : Math.abs(bx - ax);
+        if (across > Math.abs(dx !== 0 ? bx - ax : by - ay) * 0.5) continue;
+        score = 100000 + along + across * 2;
+      }
+      if (score < bestScore) { bestScore = score; best = el; }
+    }
+    if (best) setFocus(best);
+  }
+
+  function press() {
+    if (scope() === $('launching')) { $('launching').click(); return; }
+    if (!current || !document.contains(current)) return move(0, 1);
+    if (current.tagName === 'SELECT') {
+      current.selectedIndex = (current.selectedIndex + 1) % Math.max(1, current.options.length);
+      current.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+    if (current.matches('input[type=text], input[type=number], textarea')) { current.focus(); return; }
+    current.click();
+  }
+
+  function back() {
+    const m = scope();
+    if (m === $('launching')) { m.classList.add('hidden'); return; }
+    if (m === document) { if (currentTab !== 'play') { switchTab('play'); clearShown(); current = null; } return; }
+    closeModal(m.id);
+    clearShown();
+    current = null;
+  }
+
+  function more() {
+    if (scope() !== document || !current) return;
+    const tile = current.closest('[data-profile-id]');
+    if (tile) profileMenu(tile.dataset.profileId);
+    const row = current.closest('[data-mod-id]');
+    if (row) openModModal(row.dataset.modId);
+  }
+
+  function tab(step) {
+    if (scope() !== document) return;
+    const tabs = [...document.querySelectorAll('.tab[data-tab]')];
+    const at = Math.max(0, tabs.findIndex((t) => t.classList.contains('active')));
+    tabs[(at + step + tabs.length) % tabs.length].click();
+    clearShown();
+    current = null;
+  }
+
+  function scroll(y) {
+    const m = scope();
+    const area = m === document ? document.querySelector('.view.active') : (m.querySelector('.modal-body') || m);
+    area?.scrollBy(0, y * 18);
+  }
+
+  function edge(name, down, now, action, repeat) {
+    if (down && !held[name]) { held[name] = true; nextRepeat[name] = now + 380; action(); }
+    else if (down && repeat && now >= nextRepeat[name]) { nextRepeat[name] = now + 110; action(); }
+    else if (!down) held[name] = false;
+  }
+
+  function loop() {
+    const now = performance.now();
+    if (current && !document.contains(current) && currentKey) {
+      const again = scope().querySelector(currentKey);
+      if (again && visible(again)) setFocus(again);
+    }
+    const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
+    if (pads.length && !document.body.classList.contains('has-gamepad')) document.body.classList.add('has-gamepad');
+    if (!pads.length || !document.hasFocus()) return;
+    const b = (i) => pads.some((p) => p.buttons[i]?.pressed);
+    const ax = (i) => pads.reduce((v, p) => (Math.abs(p.axes[i] || 0) > Math.abs(v) ? p.axes[i] : v), 0);
+    const lx = ax(0), ly = ax(1), ry = ax(3);
+    edge('up', b(12) || ly < -0.6, now, () => move(0, -1), true);
+    edge('down', b(13) || ly > 0.6, now, () => move(0, 1), true);
+    edge('left', b(14) || lx < -0.6, now, () => move(-1, 0), true);
+    edge('right', b(15) || lx > 0.6, now, () => move(1, 0), true);
+    edge('a', b(0), now, press, false);
+    edge('b', b(1), now, back, false);
+    edge('y', b(3), now, more, false);
+    edge('lb', b(4), now, () => tab(-1), false);
+    edge('rb', b(5), now, () => tab(1), false);
+    edge('start', b(9), now, () => { if (scope() === document) $('btnPlay').click(); }, false);
+    if (Math.abs(ry) > 0.25) scroll(ry);
+  }
+
+  window.addEventListener('gamepadconnected', () => document.body.classList.add('has-gamepad'));
+  window.addEventListener('gamepaddisconnected', () => { if (![...(navigator.getGamepads?.() || [])].some(Boolean)) document.body.classList.remove('has-gamepad'); });
+  window.addEventListener('mousedown', () => { clearShown(); current = null; });
+  setInterval(loop, 16);
+})();

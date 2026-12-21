@@ -168,6 +168,7 @@ function detectRunningGameProcesses(launcherExePath = '') {
       'playgtavi.exe',
       'playgta6.exe',
       'larp.exe',
+      'vodka.exe',
       'game_scarlett_master.exe'
     ]);
     if (launcherExePath) {

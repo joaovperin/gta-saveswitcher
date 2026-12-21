@@ -3,823 +3,495 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GTA VI SaveSwitcher</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23ff2e93'/%3E%3Cstop offset='55%25' stop-color='%23ff9f1c'/%3E%3Cstop offset='100%25' stop-color='%2300e5ff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230d0b1a'/%3E%3Crect x='3' y='3' width='58' height='58' rx='13' fill='none' stroke='url(%23g)' stroke-width='3'/%3E%3Ctext x='32' y='41' text-anchor='middle' font-family='Segoe UI,Arial,sans-serif' font-weight='900' font-size='26' fill='url(%23g)'%3EVI%3C/text%3E%3C/svg%3E" />
+  <title>YAGL</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- SIDEBAR -->
-    <aside class="sidebar">
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-mods" viewBox="0 0 24 24"><path d="M10 4h4v3a2 2 0 1 0 4 0V7h2v5h-3a2 2 0 1 0 0 4h3v4h-6v-3a2 2 0 1 0-4 0v3H4v-6h3a2 2 0 1 0 0-4H4V7h6z"/></symbol>
+      <symbol id="i-builds" viewBox="0 0 24 24"><path d="M12 3 3 7.5l9 4.5 9-4.5z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></symbol>
+      <symbol id="i-trophy" viewBox="0 0 24 24"><path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M16 5h3v2a3 3 0 0 1-3 3M8 5H5v2a3 3 0 0 0 3 3"/><path d="M12 13v4M8.5 20h7M10 17h4"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.5 3 8.2 7 10 4-1.8 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7.5 19.6l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3.6 14H3.5a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.9 7.5l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 10 3.6V3.5a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 20.4 10h.1a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1 1z"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+      <symbol id="i-deck" viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="10" rx="3"/><rect x="8" y="9" width="8" height="6" rx="1"/><circle cx="5.3" cy="10.5" r=".9" fill="currentColor"/><circle cx="18.7" cy="13.5" r=".9" fill="currentColor"/></symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+      <symbol id="i-in" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 18v2h16v-2"/></symbol>
+      <symbol id="i-out" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 18v2h16v-2"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2v.3"/></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/></symbol>
+      <symbol id="i-restore" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.5"/><path d="M4 4v4.5h4.5"/><path d="M12 8v4l3 2"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app" id="app">
+    <!-- ===== TOPO ===== -->
+    <header class="topbar">
       <div class="brand">
-        <div class="brand-badge">VI</div>
-        <div class="brand-text">
-          <div class="brand-title-row">
-            <h1>SaveSwitcher</h1>
-            <span class="brand-version" id="sidebarAppVersion" title="Versão do GTA VI SaveSwitcher">v1.0.8</span>
-          </div>
-          <span>GTA VI Edition</span>
-        </div>
+        <div class="brand-logo">Y</div>
+        <div class="brand-text"><b>YAGL</b><span id="appVersion">Yet Another GTA VI Launcher</span></div>
       </div>
-
-      <nav class="nav">
-        <button class="nav-item active" data-tab="profiles">
-          <span class="nav-icon">🎮</span>
-          <span>Perfis &amp; Jogar</span>
-          <span class="nav-pill" id="navProfileCount">0</span>
-        </button>
-        <button class="nav-item" data-tab="achievements">
-          <span class="nav-icon">🏆</span>
-          <span>Achievements</span>
-          <span class="nav-pill" id="navAchievementsCount">0/54</span>
-        </button>
-        <button class="nav-item" data-tab="launchers">
-          <span class="nav-icon">🚀</span>
-          <span>Launchers / Builds</span>
-          <span class="nav-pill" id="navLauncherCount">0</span>
-        </button>
-        <button class="nav-item" data-tab="backups">
-          <span class="nav-icon">🛡️</span>
-          <span>Backups</span>
-          <span class="nav-pill" id="navBackupCount">0</span>
-        </button>
-        <button class="nav-item" data-tab="settings">
-          <span class="nav-icon">⚙️</span>
-          <span>Configurações</span>
-          <span class="nav-dot hidden" id="navSettingsAlert" title="Configuração pendente"></span>
-        </button>
-        <button class="nav-item" data-tab="logs">
-          <span class="nav-icon">📋</span>
-          <span>Logs &amp; Diagnóstico</span>
-        </button>
+      <nav class="tabs" id="tabs">
+        <kbd class="pad-only">LB</kbd>
+        <button class="tab active" data-tab="play"><svg><use href="#i-play"/></svg><span>Jogar</span></button>
+        <button class="tab" data-tab="mods"><svg><use href="#i-mods"/></svg><span>Mods</span><em id="tabModsCount"></em></button>
+        <button class="tab" data-tab="builds"><svg><use href="#i-builds"/></svg><span>Builds</span><em id="tabBuildsCount"></em></button>
+        <button class="tab" data-tab="achievements"><svg><use href="#i-trophy"/></svg><span>Conquistas</span></button>
+        <button class="tab" data-tab="backups"><svg><use href="#i-shield"/></svg><span>Backups</span><em id="tabBackupsCount"></em></button>
+        <button class="tab" data-tab="settings"><svg><use href="#i-gear"/></svg><span>Ajustes</span><i class="tab-dot hidden" id="tabSettingsDot"></i></button>
+        <kbd class="pad-only">RB</kbd>
+        <i class="tab-ink" id="tabInk"></i>
       </nav>
-
-      <!-- ANÚNCIO PARÓDIA LATERAL (LEONIDA / VICE CITY) -->
-      <div class="ad-sidebar-card" id="sidebarAdCard" role="region" aria-label="Anúncio fictício estilo GTA">
-        <div class="ad-meta-row">
-          <span class="ad-tag">AD • LEONIDA</span>
-          <div class="ad-meta-actions">
-            <button type="button" class="ad-mini-btn" id="btnNextSidebarAd" title="Trocar anúncio">↻</button>
-          </div>
-        </div>
-        <div class="ad-sidebar-body" id="sidebarAdBody">
-          <div class="ad-brand-row">
-            <span class="ad-icon" id="sidebarAdIcon">🥤</span>
-            <div class="ad-brand-text">
-              <strong id="sidebarAdBrand">SPRUNK</strong>
-              <span class="ad-slogan" id="sidebarAdSlogan">The Essence of Life™</span>
-            </div>
-          </div>
-          <p class="ad-copy" id="sidebarAdCopy">Sabor radioativo de limão de Leonida.</p>
-          <span class="ad-cta-pill" id="sidebarAdCta">BEBER AGORA →</span>
-        </div>
+      <div class="top-right">
+        <div class="live hidden" id="livePill"><i></i><span id="liveText">Em jogo</span></div>
       </div>
+    </header>
 
-      <div class="sidebar-footer">
-        <div class="mode-badge" id="sidebarModeBadge">
-          <span class="mode-badge-label">Modo de troca</span>
-          <strong id="sidebarModeValue">🔗 Junction NTFS</strong>
-        </div>
-        <button class="btn btn-ghost btn-sm btn-block" id="btnOpenAppData" title="Abrir pasta no AppData">
-          📂 Abrir pasta no AppData
-        </button>
-      </div>
-    </aside>
-
-    <!-- MAIN CONTENT -->
-    <main class="main-content">
-      <!-- TAB: PERFIS & JOGAR -->
-      <section class="tab-panel active" id="tab-profiles">
-        <header class="page-header">
-          <div>
-            <h2>Perfis de Save</h2>
-            <p class="subtitle">Selecione um perfil para ativar o save e iniciar o GTA VI com segurança.</p>
-          </div>
-          <div class="header-actions">
-            <button class="btn btn-secondary" id="btnSyncSession" title="Verificar timestamps e sincronizar progresso da última sessão">
-              ↻ Verificar Sessão
-            </button>
-            <button class="btn btn-secondary" id="btnImportProfileZip" title="Importar um perfil compartilhado (.zip) com save e achievements">
-              📥 Importar Perfil
-            </button>
-            <button class="btn btn-primary" id="btnNewProfile">
-              ＋ Novo Perfil
-            </button>
-          </div>
-        </header>
-
-        <!-- Aviso de configuração inicial -->
-        <div class="banner banner-warning hidden" id="setupBanner">
-          <div class="banner-body">
-            <strong>Configuração inicial pendente</strong>
-            <p id="setupBannerText">Configure a pasta de saves do jogo e a pasta do launcher para começar.</p>
-          </div>
-          <button class="btn btn-secondary btn-sm" id="btnGoToSettings">Ir para Configurações</button>
-        </div>
-
-        <!-- Aviso de alterações não sincronizadas / pasta real -->
-        <div class="banner banner-info hidden" id="gameStatusBanner">
-          <div class="banner-body">
-            <strong id="gameStatusBannerTitle">Atenção na pasta do jogo</strong>
-            <p id="gameStatusBannerText"></p>
-          </div>
-          <button class="btn btn-secondary btn-sm hidden" id="btnBannerSync">Sincronizar Agora</button>
-        </div>
-
-        <!-- Barra de status da pasta do jogo -->
-        <div class="status-strip" id="statusStrip">
-          <div class="status-cell">
-            <span class="status-label">Pasta do Save do Jogo</span>
-            <strong class="status-value" id="statusGameType">Não configurada</strong>
-          </div>
-          <div class="status-cell">
-            <span class="status-label">Perfil Ativo no Jogo</span>
-            <strong class="status-value" id="statusActiveProfile">Nenhum</strong>
-          </div>
-          <div class="status-cell">
-            <span class="status-label">Launcher</span>
-            <strong class="status-value" id="statusLauncher">Não configurado</strong>
-          </div>
-          <div class="status-cell">
-            <span class="status-label">Último Backup</span>
-            <strong class="status-value" id="statusLastBackup">Nenhum ainda</strong>
-          </div>
-        </div>
-
-        <!-- Card Hero do Perfil Selecionado -->
-        <div class="hero-card" id="selectedHero">
-          <div class="hero-empty" id="heroEmpty">
-            <div class="hero-empty-icon">🌴</div>
-            <h3>Nenhum perfil selecionado</h3>
-            <p>Crie seu primeiro perfil de save para copiá-lo ao AppData ou importe um arquivo .zip compartilhado.</p>
-            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
-              <button class="btn btn-primary" id="btnHeroCreateProfile">＋ Criar Primeiro Perfil</button>
-              <button class="btn btn-secondary" id="btnHeroImportProfileZip">📥 Importar Perfil (.zip)</button>
+    <main class="views">
+      <!-- ===== JOGAR ===== -->
+      <section class="view active" id="view-play">
+        <div class="stage" id="stage">
+          <div class="stage-photos" id="stagePhotos"></div><div class="stage-sky"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="stage-empty hidden" id="stageEmpty">
+            <h1>Bora começar</h1>
+            <p>Crie um perfil a partir de um save que você já tem, ou importe um .zip exportado antes.</p>
+            <div class="row gap">
+              <button class="btn primary" id="btnEmptyNewProfile"><svg><use href="#i-plus"/></svg>Novo perfil</button>
+              <button class="btn" id="btnEmptyImport"><svg><use href="#i-in"/></svg>Importar .zip</button>
             </div>
           </div>
-
-          <div class="hero-content hidden" id="heroContent">
-            <div class="hero-left">
-              <div class="hero-color-bar" id="heroColorBar"></div>
-              <div class="hero-info">
-                <div class="hero-badges" id="heroBadges"></div>
-                <h3 id="heroName">Nome do Perfil</h3>
-                <p id="heroDescription" class="hero-desc"></p>
-                <div class="hero-meta">
-                  <span id="heroFiles">0 arquivos</span>
-                  <span>•</span>
-                  <span id="heroSize">0 B</span>
-                  <span>•</span>
-                  <span id="heroPlaytime" title="Playtime estimado acumulado neste perfil">⏱️ 0m</span>
-                  <span>•</span>
-                  <span id="heroLastModified">Sem arquivos</span>
-                  <span>•</span>
-                  <span id="heroLastUsed">Nunca jogado</span>
-                </div>
-              </div>
-            </div>
-            <div class="hero-actions">
-              <div class="hero-launcher-picker">
-                <label class="hero-launcher-label" for="heroLauncherSelect">🚀 Build / Launcher</label>
-                <div class="hero-launcher-row">
-                  <select id="heroLauncherSelect" title="Selecione qual build/launcher usar"></select>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btnHeroManageLaunchers" title="Adicionar ou gerenciar launchers">＋</button>
-                </div>
-              </div>
-              <div class="hero-truekeys-row hidden" id="heroTrueKeysRow">
-                <label class="hero-truekeys-toggle" id="heroTrueKeysToggle" title="Desligue para iniciar sem o TrueKeys e jogar no controle (DualSense/Xbox)">
-                  <input type="checkbox" id="heroEnableTrueKeys" checked />
-                  <span class="tk-switch" aria-hidden="true"></span>
-                  <span class="tk-text">
-                    <strong id="heroTrueKeysLabel">⌨️ TrueKeys: ATIVO</strong>
-                    <small id="heroTrueKeysHint">Desligue para usar controle</small>
-                  </span>
-                </label>
-                <button type="button" class="btn btn-secondary btn-sm hero-ini-btn hidden" id="btnHeroOpenTrueKeysIni" title="Abrir arquivo de bindings truekeys.ini">
-                  📝 .ini
-                </button>
-              </div>
-              <div class="hero-truekeys-row hidden" id="heroAchievementsRow">
-                <label class="hero-truekeys-toggle" id="heroAchievementsToggle" title="Liga ou desliga o mod de Achievements para este perfil">
-                  <input type="checkbox" id="heroEnableAchievements" checked />
-                  <span class="tk-switch" aria-hidden="true"></span>
-                  <span class="tk-text">
-                    <strong id="heroAchievementsLabel">🏆 Achievements: ATIVO</strong>
-                    <small id="heroAchievementsHint">Progresso isolado por perfil</small>
-                  </span>
-                </label>
-                <button type="button" class="btn btn-secondary btn-sm hero-ini-btn" id="btnHeroOpenAchievementsConfig" title="Abrir configurações / temas de Achievements">
-                  📝 .ini
-                </button>
-                <button type="button" class="btn btn-secondary btn-sm hero-ini-btn hidden" id="btnHeroOpenAchievementsLog" title="Abrir achievements.log">
-                  📄 log
-                </button>
-              </div>
-              <button class="btn btn-play" id="btnPlaySelected">
-                <span class="play-triangle">▶</span>
-                <span>JOGAR</span>
+          <div class="stage-info" id="stageInfo">
+            <div class="eyebrow"><span id="stageEyebrow">Perfil</span><span class="flag hidden" id="stageFlag"></span></div>
+            <h1 class="stage-name" id="stageName">—</h1>
+            <p class="stage-desc" id="stageDesc"></p>
+            <div class="stats">
+              <button class="stat stat-ring" id="statAch" title="Ver conquistas">
+                <svg class="ring" viewBox="0 0 44 44"><circle class="ring-bg" cx="22" cy="22" r="18"/><circle class="ring-fg" id="statAchRing" cx="22" cy="22" r="18"/></svg>
+                <div><b id="statAchValue">0/54</b><span>conquistas</span></div>
               </button>
-              <div class="hero-subactions">
-                <button class="btn btn-secondary btn-sm" id="btnSwitchOnly" title="Ativa este perfil na pasta do jogo sem abrir o launcher">
-                  ⇄ Aplicar Save
-                </button>
-                <button class="btn btn-ghost btn-sm" id="btnQuickBackup" title="Cria um backup manual deste perfil agora">
-                  🛡️ Backup
-                </button>
-                <button class="btn btn-ghost btn-sm" id="btnHeroExportProfile" title="Exporta este perfil (save + achievements) como arquivo .zip para compartilhar">
-                  📤 Exportar
-                </button>
-              </div>
+              <div class="stat"><svg class="stat-ico"><use href="#i-clock"/></svg><div><b id="statTime">0m</b><span id="statTimeLabel">jogadas</span></div></div>
+              <div class="stat"><svg class="stat-ico"><use href="#i-play"/></svg><div><b id="statLast">—</b><span>última vez</span></div></div>
+              <div class="stat"><svg class="stat-ico"><use href="#i-file"/></svg><div><b id="statSave">—</b><span id="statSaveLabel">save</span></div></div>
+            </div>
+            <div class="alert hidden" id="stageAlert">
+              <svg><use href="#i-alert"/></svg>
+              <div><b id="stageAlertTitle"></b><span id="stageAlertText"></span></div>
+              <button class="btn small hidden" id="stageAlertBtn"></button>
             </div>
           </div>
+
+          <aside class="launch" id="launchPanel">
+            <div class="launch-label">Build</div>
+            <div class="chips" id="buildChips"></div>
+            <div class="toggles">
+              <label class="toggle-row" id="rowDeck">
+                <svg class="row-ico"><use href="#i-deck"/></svg>
+                <div><b>Steam Deck</b><small id="deckHint">Resolução normal</small></div>
+                <input type="checkbox" class="switch" id="tglDeck" />
+              </label>
+              <label class="toggle-row hidden" id="rowAch">
+                <svg class="row-ico"><use href="#i-trophy"/></svg>
+                <div><b>Conquistas</b><small id="achHint"></small></div>
+                <input type="checkbox" class="switch" id="tglAch" />
+              </label>
+              <label class="toggle-row hidden" id="rowTk">
+                <svg class="row-ico"><use href="#i-link"/></svg>
+                <div><b>TrueKeys</b><small id="tkHint"></small></div>
+                <input type="checkbox" class="switch" id="tglTk" />
+              </label>
+              <button class="toggle-row as-link" id="rowMods">
+                <svg class="row-ico"><use href="#i-mods"/></svg>
+                <div><b>Mods</b><small id="modsHint">Nenhum na biblioteca</small></div>
+                <span class="mods-dots" id="modsDots"></span>
+                <span class="chev">›</span>
+              </button>
+            </div>
+            <button class="play" id="btnPlay">
+              <svg><use href="#i-play"/></svg><span id="playLabel">JOGAR</span><kbd class="pad-only">Start</kbd>
+            </button>
+            <div class="launch-sub">
+              <button class="link" id="btnApplyOnly" title="Troca o save e os mods sem abrir o jogo">Só aplicar</button>
+              <button class="link danger hidden" id="btnCloseGame"><svg><use href="#i-power"/></svg>Fechar jogo</button>
+            </div>
+          </aside>
         </div>
 
-        <!-- Lista de Perfis -->
-        <div class="section-head">
-          <h3>Todos os Perfis</h3>
-          <span class="muted" id="profilesHint">Clique em um perfil para selecioná-lo</span>
+        <div class="shelf">
+          <div class="shelf-head">
+            <h2>Perfis <small id="shelfCount"></small></h2>
+            <div class="row gap-s">
+              <button class="btn ghost small" id="btnImportZip"><svg><use href="#i-in"/></svg>Importar .zip</button>
+              <button class="btn ghost small" id="btnNewProfile"><svg><use href="#i-plus"/></svg>Novo perfil</button>
+            </div>
+          </div>
+          <div class="shelf-row" id="profileShelf"></div>
+          <p class="shelf-hint pad-only">Y abre as opções do perfil</p>
         </div>
-        <div class="profiles-grid" id="profilesGrid"></div>
       </section>
 
-      <!-- TAB: ACHIEVEMENTS -->
-      <section class="tab-panel" id="tab-achievements">
-        <header class="page-header">
+      <!-- ===== MODS ===== -->
+      <section class="view" id="view-mods">
+        <div class="view-head">
           <div>
-            <h2>🏆 Achievements</h2>
-            <p class="subtitle">Acompanhe as 54 conquistas do GTA VI de qualquer perfil sem precisar abrir o jogo. Pins sincronizam com o Meritline.</p>
+            <h1>Mods</h1>
+            <p>Cada mod fica guardado uma vez só. Cada perfil escolhe quais vão pra build quando você joga.</p>
           </div>
-          <div class="header-actions">
-            <select id="achProfileSelect" class="ach-select" title="Escolha o perfil para visualizar as conquistas"></select>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnAchToggleLang" title="Alternar idioma das conquistas (PT-BR / EN)">🌐 PT-BR</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshAchievements" title="Recarregar progress.txt do disco">↻ Atualizar</button>
-          </div>
-        </header>
-
-        <div class="ach-summary-card" id="achSummaryCard">
-          <div class="ach-summary-top">
-            <div class="ach-summary-stats">
-              <div class="ach-stat-box">
-                <span class="ach-stat-label">Desbloqueados</span>
-                <strong class="ach-stat-value" id="achStatUnlocked">0 / 54</strong>
-              </div>
-              <div class="ach-stat-box">
-                <span class="ach-stat-label">Gamerscore</span>
-                <strong class="ach-stat-value ach-stat-gold" id="achStatScore">0 / 1000 G</strong>
-              </div>
-              <div class="ach-stat-box">
-                <span class="ach-stat-label">Conclusão</span>
-                <strong class="ach-stat-value ach-stat-cyan" id="achStatPercent">0%</strong>
-              </div>
-              <div class="ach-stat-box">
-                <span class="ach-stat-label">Troféus</span>
-                <strong class="ach-stat-value ach-stat-trophies" id="achStatTrophies">🥇 0 • 🥈 0 • 🥉 0</strong>
-              </div>
-              <div class="ach-stat-box">
-                <span class="ach-stat-label">Playtime Estimado</span>
-                <strong class="ach-stat-value" id="achStatPlaytime">⏱️ 0m</strong>
-              </div>
-            </div>
-            <div class="ach-platinum-pill hidden" id="achPlatinumBadge">💎 PLATINA DESBLOQUEADA!</div>
-          </div>
-          <div class="ach-progress-track">
-            <div class="ach-progress-fill" id="achProgressFill" style="width: 0%"></div>
+          <div class="row gap-s">
+            <button class="btn ghost" id="btnScanBuilds"><svg><use href="#i-search"/></svg>Procurar nas builds</button>
+            <button class="btn" id="btnAddMod"><svg><use href="#i-plus"/></svg>Adicionar mod</button>
           </div>
         </div>
-
-        <div class="ach-toolbar">
-          <div class="ach-filter-group" id="achFilterGroup">
-            <button type="button" class="ach-filter-btn active" data-ach-filter="all">Todos</button>
-            <button type="button" class="ach-filter-btn" data-ach-filter="unlocked">Desbloqueados</button>
-            <button type="button" class="ach-filter-btn" data-ach-filter="locked">Bloqueados</button>
-            <button type="button" class="ach-filter-btn" data-ach-filter="pinned">📌 Fixados</button>
+        <div class="bar">
+          <div class="bar-left">
+            <span class="bar-label">Perfil</span>
+            <div class="chips" id="modsProfileChips"></div>
           </div>
-          <div class="ach-search-sort">
-            <input type="text" id="achSearchInput" class="ach-search-input" placeholder="🔍 Buscar conquista por nome ou descrição..." />
-            <select id="achSortSelect" class="ach-select" title="Ordenação">
+          <div class="row gap-s">
+            <button class="link" id="btnModsAllOn">Ligar todos</button>
+            <button class="link" id="btnModsAllOff">Desligar todos</button>
+          </div>
+        </div>
+        <div class="mods-list" id="modsList"></div>
+        <p class="foot-note" id="modsFoot"></p>
+      </section>
+
+      <!-- ===== BUILDS ===== -->
+      <section class="view" id="view-builds">
+        <div class="view-head">
+          <div>
+            <h1>Builds</h1>
+            <p>Cada port do jogo, com o que abre, a pasta de save e onde ficam os mods.</p>
+          </div>
+          <button class="btn" id="btnNewBuild"><svg><use href="#i-plus"/></svg>Nova build</button>
+        </div>
+        <div class="cards" id="buildsGrid"></div>
+      </section>
+
+      <!-- ===== CONQUISTAS ===== -->
+      <section class="view" id="view-achievements">
+        <div class="view-head">
+          <div>
+            <h1>Conquistas</h1>
+            <p>As 54 de cada perfil, sem abrir o jogo.</p>
+          </div>
+          <div class="row gap-s">
+            <button class="btn ghost small" id="btnAchLang">PT-BR</button>
+            <button class="btn ghost small" id="btnAchRefresh"><svg><use href="#i-refresh"/></svg>Atualizar</button>
+          </div>
+        </div>
+        <div class="bar">
+          <div class="bar-left"><span class="bar-label">Perfil</span><div class="chips" id="achProfileChips"></div></div>
+        </div>
+        <div class="ach-summary">
+          <div class="ach-big">
+            <svg class="ring big" viewBox="0 0 44 44"><circle class="ring-bg" cx="22" cy="22" r="18"/><circle class="ring-fg" id="achRing" cx="22" cy="22" r="18"/></svg>
+            <div><b id="achPct">0%</b><span id="achCount">0 de 54</span></div>
+          </div>
+          <div class="ach-facts">
+            <div><span>Gamerscore</span><b id="achScore">0 / 1000 G</b></div>
+            <div><span>Ouro · Prata · Bronze</span><b><i class="medal gold"></i><em id="achGold">0</em><i class="medal silver"></i><em id="achSilver">0</em><i class="medal bronze"></i><em id="achBronze">0</em></b></div>
+            <div><span>Tempo de jogo</span><b id="achTime">0m</b></div>
+          </div>
+        </div>
+        <div class="bar">
+          <div class="seg" id="achFilters">
+            <button data-ach-filter="all" class="active">Todas</button>
+            <button data-ach-filter="unlocked">Feitas</button>
+            <button data-ach-filter="locked">Faltam</button>
+            <button data-ach-filter="pinned">Fixadas</button>
+          </div>
+          <div class="row gap-s">
+            <label class="search"><svg><use href="#i-search"/></svg><input type="text" id="achSearch" placeholder="Buscar" /></label>
+            <select id="achSort">
               <option value="game">Ordem do jogo</option>
-              <option value="unlocked">Desbloqueados primeiro</option>
-              <option value="score">Maior pontuação (G)</option>
-              <option value="name">Nome (A–Z)</option>
+              <option value="unlocked">Feitas primeiro</option>
+              <option value="score">Mais pontos</option>
+              <option value="name">Nome</option>
             </select>
           </div>
         </div>
-
-        <div class="ach-list" id="achList"></div>
+        <div class="ach-grid" id="achList"></div>
       </section>
 
-      <!-- TAB: LAUNCHERS / BUILDS -->
-      <section class="tab-panel" id="tab-launchers">
-        <header class="page-header">
+      <!-- ===== BACKUPS ===== -->
+      <section class="view" id="view-backups">
+        <div class="view-head">
           <div>
-            <h2>Launchers &amp; Builds</h2>
-            <p class="subtitle">Cadastre diferentes builds do GTA VI / larp (cada uma com seu executável e pasta de save) para testar seus perfis em qualquer versão.</p>
+            <h1>Backups</h1>
+            <p id="backupsSummary">Feitos sozinhos antes de cada troca, e quando você pedir.</p>
           </div>
-          <div class="header-actions">
-            <button class="btn btn-primary" id="btnNewLauncher">
-              ＋ Novo Launcher
-            </button>
+          <div class="row gap-s">
+            <button class="btn ghost small" id="btnSyncSession"><svg><use href="#i-refresh"/></svg>Verificar sessão</button>
+            <button class="btn ghost small" id="btnBackupGameDir">Da pasta do jogo</button>
+            <button class="btn small" id="btnBackupProfile"><svg><use href="#i-plus"/></svg>Do perfil</button>
           </div>
-        </header>
-
-        <div class="section-head">
-          <h3>Builds Cadastradas</h3>
-          <span class="muted">Clique em uma build para torná-la o launcher ativo</span>
         </div>
-        <div class="launchers-grid" id="launchersGrid"></div>
+        <div class="timeline" id="backupsList"></div>
       </section>
 
-      <!-- TAB: BACKUPS -->
-      <section class="tab-panel" id="tab-backups">
-        <header class="page-header">
+      <!-- ===== AJUSTES ===== -->
+      <section class="view" id="view-settings">
+        <div class="view-head">
           <div>
-            <h2>Central de Backups</h2>
-            <p class="subtitle">Backups automáticos antes de cada troca e snapshots manuais salvos no AppData.</p>
-          </div>
-          <div class="header-actions">
-            <button class="btn btn-ghost" id="btnOpenBackupsFolder">📂 Abrir Pasta</button>
-            <button class="btn btn-secondary" id="btnBackupGameDir">🛡️ Backup da Pasta do Jogo</button>
-            <button class="btn btn-primary" id="btnBackupSelectedProfile">＋ Backup do Perfil Selecionado</button>
-          </div>
-        </header>
-
-        <div class="status-strip">
-          <div class="status-cell">
-            <span class="status-label">Total de Backups</span>
-            <strong class="status-value" id="backupTotalCount">0</strong>
-          </div>
-          <div class="status-cell">
-            <span class="status-label">Espaço Ocupado</span>
-            <strong class="status-value" id="backupTotalSize">0 B</strong>
-          </div>
-          <div class="status-cell">
-            <span class="status-label">Retenção Automática</span>
-            <strong class="status-value" id="backupRetentionLabel">Últimos 25 automáticos</strong>
+            <h1>Ajustes</h1>
+            <p>Tudo aqui salva na hora.</p>
           </div>
         </div>
-
-        <div class="backups-list" id="backupsList"></div>
-      </section>
-
-      <!-- TAB: CONFIGURAÇÕES -->
-      <section class="tab-panel" id="tab-settings">
-        <header class="page-header">
-          <div>
-            <h2>Configurações</h2>
-            <p class="subtitle">Configure as pastas do GTA VI, o launcher e o modo de troca de saves.</p>
+        <div class="settings">
+          <div class="panel">
+            <h3>Como trocar o save</h3>
+            <div class="choice">
+              <label class="choice-item"><input type="radio" name="switchMode" value="junction" /><div><b>Link (junction)</b><span>A pasta do jogo aponta pro perfil. Troca na hora e o jogo grava direto no perfil certo.</span></div></label>
+              <label class="choice-item"><input type="radio" name="switchMode" value="copy" /><div><b>Cópia</b><span>Copia os arquivos e confere antes de gravar de volta. Pra discos que não aceitam link.</span></div></label>
+            </div>
           </div>
-          <div class="header-actions">
-            <button class="btn btn-primary" id="btnSaveSettings">💾 Salvar Configurações</button>
+          <div class="panel">
+            <h3>Backups automáticos</h3>
+            <label class="toggle-row plain"><div><b>Antes de jogar e de trocar</b><small>Uma cópia do save antes de mexer em qualquer coisa</small></div><input type="checkbox" class="switch" id="setAutoBackup" /></label>
+            <label class="toggle-row plain"><div><b>Quantos guardar</b><small>Os automáticos mais antigos saem primeiro</small></div><input type="number" id="setMaxBackups" min="1" max="500" class="num" /></label>
           </div>
-        </header>
-
-        <div class="banner banner-info hidden" id="settingsLauncherBanner">
-          <div class="banner-body">
-            <strong id="settingsLauncherBannerTitle">Editando launcher selecionado</strong>
-            <p id="settingsLauncherBannerText">As pastas abaixo pertencem ao launcher ativo. Você pode adicionar outras builds na aba Launchers / Builds.</p>
+          <div class="panel">
+            <h3>Nuvem</h3>
+            <label class="toggle-row plain"><div><b>Enviar os perfis pro Google Drive</b><small>Quando o jogo fecha, via Ludusavi</small></div><input type="checkbox" class="switch" id="setCloud" /></label>
+            <p class="hint" id="cloudStatus">Conferindo…</p>
+            <div class="row gap-s wrap">
+              <button class="btn ghost small" id="btnCloudUpload"><svg><use href="#i-refresh"/></svg>Enviar agora</button>
+              <button class="btn ghost small" id="btnCloudOpen">Abrir Ludusavi</button>
+            </div>
+            <p class="hint">Pra restaurar, use o Ludusavi. O YAGL só envia.</p>
           </div>
-          <button class="btn btn-secondary btn-sm" id="btnSettingsGoLaunchers">🚀 Gerenciar Launchers</button>
-        </div>
-
-        <form id="settingsForm" class="settings-grid">
-          <!-- Pasta do Save do Jogo -->
-          <div class="card">
-            <div class="card-header">
-              <h3>📁 Pasta do Save do Jogo</h3>
-              <span class="badge" id="cfgGameSaveBadge">Pendente</span>
-            </div>
-            <p class="card-desc">
-              Aponte a pasta onde o GTA VI lê e grava os arquivos de save no seu PC.
-            </p>
-            <div class="input-row">
-              <input type="text" id="cfgGameSaveDir" placeholder="Ex: C:\Users\SeuUsuario\Documents\Rockstar Games\GTA VI\Profiles\12345" />
-              <button type="button" class="btn btn-secondary" id="btnPickGameSaveDir">Procurar Pasta</button>
-            </div>
-            <div class="field-hint" id="cfgGameSaveHint"></div>
+          <div class="panel">
+            <h3>Steam Deck</h3>
+            <label class="toggle-row plain"><div><b>Resolução</b><small>16:10 (1280x800, 1920x1200) enche a tela do Deck sem tarja</small></div><input type="text" id="setDeckRes" class="deck-in" list="deckResList" placeholder="1280x800" spellcheck="false" /></label>
+            <datalist id="deckResList">
+              <option value="1280x800">16:10 · tela do Deck</option>
+              <option value="1680x1050">16:10</option>
+              <option value="1920x1200">16:10</option>
+              <option value="2560x1600">16:10</option>
+              <option value="1280x720">16:9</option>
+              <option value="1664x936">16:9</option>
+              <option value="1920x1080">16:9</option>
+            </datalist>
+            <label class="toggle-row plain"><div><b>Modo do DLSS</b><small>Quanto menor a render, mais folga pro encoding do stream</small></div>
+              <select id="setDeckMode" class="deck-in">
+                <option value="">Não mexer</option>
+                <option value="native">Nativo (DLAA)</option>
+                <option value="ultra quality">Ultra qualidade</option>
+                <option value="quality">Qualidade</option>
+                <option value="balanced">Equilibrado</option>
+                <option value="performance">Desempenho</option>
+                <option value="ultra performance">Ultra desempenho</option>
+              </select>
+            </label>
+            <p class="hint">Vale quando a chave Steam Deck da tela Jogar está ligada. Pra abrir o YAGL em tela cheia pelo Apollo / Moonlight, use <code>YAGL.exe --fullscreen</code>. F11 alterna.</p>
           </div>
-
-          <!-- Pasta do Launcher -->
-          <div class="card">
-            <div class="card-header">
-              <h3>🚀 Pasta e Executável do Launcher</h3>
-              <span class="badge" id="cfgLauncherBadge">Pendente</span>
+          <div class="panel">
+            <h3>Vice Network</h3>
+            <label class="toggle-row plain"><div><b>Faixa de anúncios lá embaixo</b><small>Os patrocinadores de Leonida</small></div><input type="checkbox" class="switch" id="setAds" /></label>
+          </div>
+          <div class="panel">
+            <h3>Pastas</h3>
+            <div class="row gap-s wrap">
+              <button class="btn ghost small" id="btnOpenData"><svg><use href="#i-folder"/></svg>Dados do app</button>
+              <button class="btn ghost small" id="btnOpenBackups"><svg><use href="#i-folder"/></svg>Backups</button>
+              <button class="btn ghost small" id="btnOpenModsLib"><svg><use href="#i-folder"/></svg>Biblioteca de mods</button>
             </div>
-            <p class="card-desc">
-              Aponte a pasta do launcher (detectamos os .cmd / .exe automaticamente) ou escolha diretamente o arquivo.
-            </p>
-            <label class="field-label">Pasta do Launcher</label>
-            <div class="input-row">
-              <input type="text" id="cfgLauncherDir" placeholder="Ex: C:\Users\SeuUsuario\Downloads\GTA VI\larp" />
-              <button type="button" class="btn btn-secondary" id="btnPickLauncherDir">Procurar Pasta</button>
-            </div>
-
-            <label class="field-label mt-12">Executável ou script (.cmd / .ps1 / .exe) a abrir ao clicar em Play</label>
-            <div class="input-row">
-              <select id="cfgLauncherExeSelect" class="hidden"></select>
-              <input type="text" id="cfgLauncherExe" placeholder="Ex: bin\launch.ps1, play.cmd ou Launcher.exe" />
-              <button type="button" class="btn btn-secondary" id="btnPickLauncherFile">Escolher arquivo</button>
-            </div>
-
-            <label class="field-label mt-12">Argumentos extras (opcional)</label>
-            <input type="text" id="cfgLauncherArgs" placeholder="Ex: -Intro ou deixe em branco" />
-
-            <div class="settings-truekeys-row mt-12">
-              <label class="checkbox-row">
-                <input type="checkbox" id="cfgDisableTrueKeys" />
-                <span>🎮 Iniciar sem TrueKeys (desabilita temporariamente o TrueKeys ao dar Play para usar controle)</span>
-              </label>
-              <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSettingsOpenTrueKeysIni" title="Abrir truekeys.ini no editor padrão">
-                📝 Abrir truekeys.ini
-              </button>
-            </div>
-            <div class="settings-truekeys-row mt-12">
-              <label class="checkbox-row">
-                <input type="checkbox" id="cfgDisableAchievements" />
-                <span>🏆 Iniciar sem Achievements (pausa Achievements.dll ao dar Play)</span>
-              </label>
-              <div style="display:flex;gap:6px;">
-                <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSettingsOpenAchievementsConfig" title="Abrir config.ini de Achievements">
-                  📝 config.ini
-                </button>
-                <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSettingsOpenAchievementsLog" title="Abrir achievements.log">
-                  📄 log
-                </button>
+            <p class="path" id="dataPath"></p>
+          </div>
+          <div class="panel span">
+            <div class="panel-head">
+              <h3>Registro</h3>
+              <div class="row gap-s">
+                <select id="logFilter"><option value="ALL">Tudo</option><option value="INFO">Info</option><option value="WARN">Avisos</option><option value="ERROR">Erros</option></select>
+                <button class="btn ghost small" id="btnLogsRefresh" title="Atualizar"><svg><use href="#i-refresh"/></svg></button>
+                <button class="btn ghost small" id="btnLogsClear">Limpar</button>
               </div>
             </div>
-          </div>
-
-          <!-- Modo de Troca -->
-          <div class="card card-full">
-            <div class="card-header">
-              <h3>⚡ Modo de Troca de Save</h3>
-            </div>
-            <p class="card-desc">
-              Escolha como o SaveSwitcher conecta o perfil do AppData à pasta de saves do jogo.
-            </p>
-            <div class="mode-cards">
-              <label class="mode-option">
-                <input type="radio" name="switchMode" value="junction" checked />
-                <div class="mode-option-body">
-                  <div class="mode-option-top">
-                    <strong>🔗 Link Simbólico / Junction NTFS</strong>
-                    <span class="badge badge-success">Recomendado</span>
-                  </div>
-                  <p>
-                    Transforma a pasta de saves do jogo em um <strong>Junction NTFS</strong> apontando direto para o perfil ativo no AppData.
-                    Não precisa de Administrador, troca instantaneamente sem copiar gigabytes, e elimina o risco de salvar progresso no perfil errado!
-                  </p>
-                </div>
-              </label>
-
-              <label class="mode-option">
-                <input type="radio" name="switchMode" value="copy" />
-                <div class="mode-option-body">
-                  <div class="mode-option-top">
-                    <strong>📦 Cópia Segura com Validação de Timestamp</strong>
-                    <span class="badge badge-neutral">Alternativo</span>
-                  </div>
-                  <p>
-                    Copia fisicamente os arquivos entre o AppData e a pasta do jogo usando pasta staging + rollback automático.
-                    Ao detectar mudanças de timestamp na pasta do jogo, sempre abre uma janela de confirmação antes de gravar de volta no último perfil utilizado.
-                    Ideal se o disco for FAT32/exFAT ou se o jogo rejeitar links simbólicos.
-                  </p>
-                </div>
-              </label>
-            </div>
-          </div>
-
-          <!-- Backups & Dados -->
-          <div class="card card-full">
-            <div class="card-header">
-              <h3>🛡️ Segurança e Backups Automáticos</h3>
-            </div>
-            <div class="settings-inline">
-              <label class="checkbox-row">
-                <input type="checkbox" id="cfgAutoBackup" checked />
-                <span>Criar backup automático antes de cada troca / Play</span>
-              </label>
-              <div class="retention-box">
-                <label for="cfgMaxBackups">Manter últimos backups automáticos:</label>
-                <input type="number" id="cfgMaxBackups" min="3" max="200" value="25" />
-                <span class="muted">(backups manuais nunca são apagados)</span>
-              </div>
-            </div>
-            <div class="appdata-info">
-              <span>Local dos dados no AppData:</span>
-              <code id="cfgDataDir">...</code>
-              <button type="button" class="btn btn-ghost btn-sm" id="btnSettingsOpenAppData">📂 Abrir</button>
-            </div>
-          </div>
-
-          <!-- Opção discreta / escondida no rodapé das Configurações -->
-          <details class="secret-settings card-full" id="secretSettings">
-            <summary id="secretSettingsSummary">v1.0.8 • Opções internas</summary>
-            <div class="secret-settings-body">
-              <label class="checkbox-row">
-                <input type="checkbox" id="cfgDisableAds" />
-                <span>🕶️ Ativar AdBlock Leonida (desativar anúncios do Magalu, Havan e Vice City)</span>
-              </label>
-              <p class="secret-settings-hint">
-                Achou a opção secreta! Marque acima para esconder os banners da Lu do Magalu, da Estátua da Havan e da Vice Network.
-              </p>
-            </div>
-          </details>
-        </form>
-      </section>
-
-      <!-- TAB: LOGS -->
-      <section class="tab-panel" id="tab-logs">
-        <header class="page-header">
-          <div>
-            <h2>Logs &amp; Diagnóstico</h2>
-            <p class="subtitle">Histórico completo de operações, trocas de perfil, backups e eventuais erros.</p>
-          </div>
-          <div class="header-actions">
-            <select id="logFilter">
-              <option value="ALL">Todos os níveis</option>
-              <option value="ERROR">Apenas Erros</option>
-              <option value="WARN">Avisos</option>
-              <option value="INFO">Informações</option>
-            </select>
-            <button class="btn btn-secondary" id="btnRefreshLogs">↻ Atualizar</button>
-            <button class="btn btn-ghost" id="btnClearLogs">🗑️ Limpar</button>
-          </div>
-        </header>
-
-        <div class="logs-container" id="logsContainer"></div>
-      </section>
-
-      <!-- BILLBOARD PARÓDIA DISCRETO NO RODAPÉ -->
-      <div class="ad-footer-wrap" id="adFooterWrap">
-        <div class="ad-billboard" id="mainAdBanner" role="region" aria-label="Outdoor fictício estilo GTA">
-          <div class="ad-billboard-badge" id="mainAdIcon">🍺</div>
-          <div class="ad-billboard-content">
-            <div class="ad-billboard-top">
-              <span class="ad-tag">PATROCINADO • VICE NETWORK</span>
-              <strong class="ad-billboard-brand" id="mainAdBrand">PIßWASSER</strong>
-              <span class="ad-billboard-slogan" id="mainAdSlogan">— Cheap German Lager</span>
-            </div>
-            <p class="ad-billboard-copy" id="mainAdCopy">Beba até esquecer em qual perfil você salvou o jogo.</p>
-          </div>
-          <div class="ad-billboard-actions">
-            <button type="button" class="ad-cta-btn" id="mainAdCtaBtn">CONHECER</button>
-            <button type="button" class="ad-mini-btn" id="btnNextMainAd" title="Próximo anúncio">↻</button>
-            <button type="button" class="ad-mini-btn" id="btnHideAds" title="Fechar anúncio">✕</button>
+            <div class="logs" id="logsList"></div>
           </div>
         </div>
-      </div>
+      </section>
     </main>
+
+    <footer class="bottombar">
+      <div class="ticker" id="ticker"><div class="ticker-track" id="tickerTrack"></div></div>
+      <div class="hints pad-only">
+        <span><kbd>A</kbd>escolher</span><span><kbd>B</kbd>voltar</span><span><kbd>Y</kbd>opções</span><span><kbd>LB</kbd><kbd>RB</kbd>abas</span><span><kbd>Start</kbd>jogar</span>
+      </div>
+    </footer>
   </div>
 
-  <!-- MODAL: CRIAR / EDITAR LAUNCHER -->
-  <div class="modal-backdrop hidden" id="launcherModal">
-    <div class="modal modal-lg">
-      <div class="modal-header">
-        <h3 id="launcherModalTitle">Novo Launcher / Build</h3>
-        <button class="modal-close" data-close-modal="launcherModal">✕</button>
-      </div>
-      <form id="launcherForm" class="modal-body">
-        <input type="hidden" id="lmLauncherId" />
+  <!-- ===== JANELAS ===== -->
 
-        <label class="field-label">Nome do Launcher / Build *</label>
-        <input type="text" id="lmName" maxlength="60" placeholder="Ex: Gizzmo v4, Larp Original, Build Experimental..." required />
-
-        <label class="field-label mt-12">Descrição / Notas (opcional)</label>
-        <input type="text" id="lmDescription" maxlength="140" placeholder="Ex: Build GimzzyLarp v4.04 com play.cmd" />
-
-        <label class="field-label mt-12">Cor de destaque</label>
-        <div class="color-picker" id="lmColorPicker"></div>
-
-        <label class="field-label mt-16">Pasta do Launcher *</label>
-        <div class="input-row">
-          <input type="text" id="lmLauncherDir" placeholder="Ex: C:\Users\SeuUsuario\Downloads\GTA 6 GTA VI\GimzzyLarpV4.04" />
-          <button type="button" class="btn btn-secondary" id="btnPickLmLauncherDir">Procurar Pasta</button>
-        </div>
-
-        <label class="field-label mt-12">Executável ou script (.cmd / .ps1 / .exe) *</label>
-        <div class="input-row">
-          <select id="lmLauncherExeSelect" class="hidden"></select>
-          <input type="text" id="lmLauncherExe" placeholder="Ex: bin\launch.ps1, play.cmd ou Launcher.exe" />
-          <button type="button" class="btn btn-secondary" id="btnPickLmLauncherFile">Escolher arquivo</button>
-        </div>
-
-        <label class="field-label mt-12">Argumentos extras (opcional)</label>
-        <input type="text" id="lmLauncherArgs" placeholder="Ex: -Intro ou deixe em branco" />
-
-        <label class="checkbox-row mt-12">
-          <input type="checkbox" id="lmDisableTrueKeys" />
-          <span>🎮 Iniciar sem TrueKeys (modo Controle nesta build)</span>
-        </label>
-        <label class="checkbox-row mt-8">
-          <input type="checkbox" id="lmDisableAchievements" />
-          <span>🚫 Iniciar sem Achievements nesta build</span>
-        </label>
-
-        <label class="field-label mt-16">Pasta do Save desta Build</label>
-        <div class="input-row">
-          <input type="text" id="lmGameSaveDir" placeholder="Ex: C:\Users\SeuUsuario\AppData\Roaming\GimzzyLarp\data\7952987A\saves" />
-          <button type="button" class="btn btn-secondary" id="btnPickLmGameSaveDir">Procurar Pasta</button>
-        </div>
-        <div class="field-hint">
-          Cada build pode usar sua própria pasta de save (ex: <code>GimzzyLarp\...\saves</code> vs <code>marte\...\saves</code>) ou compartilhar a mesma pasta entre builds.
-        </div>
-
-        <div class="modal-footer">
-          <button type="button" class="btn btn-ghost" data-close-modal="launcherModal">Cancelar</button>
-          <button type="submit" class="btn btn-primary" id="lmSubmitBtn">Salvar Launcher</button>
-        </div>
-      </form>
+  <!-- Menu de opções (perfil, adicionar mod) -->
+  <div class="modal-backdrop hidden" id="menuSheet">
+    <div class="modal sheet-menu">
+      <div class="modal-header"><h2 id="menuTitle"></h2><button class="modal-close" data-close-modal="menuSheet"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body menu-list" id="menuList"></div>
     </div>
   </div>
 
-  <!-- MODAL: CRIAR / EDITAR PERFIL -->
+  <!-- Perfil -->
   <div class="modal-backdrop hidden" id="profileModal">
-    <div class="modal">
-      <div class="modal-header">
-        <h3 id="profileModalTitle">Novo Perfil de Save</h3>
-        <button class="modal-close" data-close-modal="profileModal">✕</button>
-      </div>
-      <form id="profileForm" class="modal-body">
-        <input type="hidden" id="pmProfileId" />
-
-        <label class="field-label">Nome do Perfil *</label>
-        <input type="text" id="pmName" maxlength="60" placeholder="Ex: Modo História Principal, 100% Completo, Save com Mods..." required />
-
-        <label class="field-label mt-12">Descrição / Notas (opcional)</label>
-        <input type="text" id="pmDescription" maxlength="140" placeholder="Ex: Antes da missão final, sem cheats" />
-
-        <label class="field-label mt-12">Cor de destaque</label>
-        <div class="color-picker" id="pmColorPicker"></div>
-
-        <label class="checkbox-row mt-12">
-          <input type="checkbox" id="pmDisableTrueKeys" />
-          <span>🎮 Iniciar sem TrueKeys neste perfil (modo Controle)</span>
-        </label>
-        <label class="checkbox-row mt-8">
-          <input type="checkbox" id="pmDisableAchievements" />
-          <span>🚫 Iniciar sem Achievements neste perfil</span>
-        </label>
-
-        <div class="mt-12">
-          <label class="field-label">⏱️ Playtime estimado (opcional)</label>
-          <div class="playtime-input-row">
-            <label class="playtime-unit-box">
-              <input type="number" id="pmPlaytimeHours" min="0" max="99999" value="0" />
-              <span>horas</span>
-            </label>
-            <label class="playtime-unit-box">
-              <input type="number" id="pmPlaytimeMinutes" min="0" max="59" value="0" />
-              <span>minutos</span>
-            </label>
-          </div>
-          <div class="field-hint">
-            O SaveSwitcher soma automaticamente enquanto você joga com o app aberto. Ajuste aqui para somar horas já jogadas antes.
-          </div>
-        </div>
-
-        <!-- Seção de origem (apenas ao criar) -->
-        <div id="pmSourceSection">
-          <label class="field-label mt-16">De onde vem o save deste perfil?</label>
-          <div class="source-options">
-            <label class="source-opt">
-              <input type="radio" name="pmSourceMode" value="import" checked />
-              <div>
-                <strong>📁 Importar de uma pasta de save</strong>
-                <span>Você aponta a pasta onde esse save está e copiamos tudo para o AppData.</span>
-              </div>
-            </label>
-            <label class="source-opt">
-              <input type="radio" name="pmSourceMode" value="current_game" />
-              <div>
-                <strong>🎮 Copiar da pasta atual do jogo</strong>
-                <span>Pega o save que está agora na pasta configurada do GTA VI.</span>
-              </div>
-            </label>
-            <label class="source-opt">
-              <input type="radio" name="pmSourceMode" value="empty" />
-              <div>
-                <strong>✨ Perfil Vazio (Novo Jogo do Zero)</strong>
-                <span>Cria uma pasta limpa no AppData para começar uma nova campanha.</span>
-              </div>
-            </label>
-          </div>
-
-          <div id="pmImportDirGroup" class="mt-12">
-            <label class="field-label">Onde está a pasta desse save? *</label>
-            <div class="input-row">
-              <input type="text" id="pmSourceDir" placeholder="Selecione a pasta contendo os arquivos de save..." />
-              <button type="button" class="btn btn-secondary" id="btnPickProfileSource">Procurar Pasta</button>
-            </div>
-            <div class="preview-box hidden" id="pmSourcePreview"></div>
-          </div>
-        </div>
-
-        <div class="modal-footer">
-          <button type="button" class="btn btn-ghost" data-close-modal="profileModal">Cancelar</button>
-          <button type="submit" class="btn btn-primary" id="pmSubmitBtn">Criar Perfil e Copiar pro AppData</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <!-- MODAL: CONFIRMAÇÃO SEGURA (JUNCTION / TIMESTAMP / SYNC) -->
-  <div class="modal-backdrop hidden" id="confirmModal">
-    <div class="modal modal-lg">
-      <div class="modal-header">
-        <h3 id="cmTitle">Confirmação Necessária</h3>
-        <button class="modal-close" data-close-modal="confirmModal">✕</button>
-      </div>
+    <form class="modal" id="profileForm">
+      <div class="modal-header"><h2 id="pmTitle">Novo perfil</h2><button type="button" class="modal-close" data-close-modal="profileModal"><svg><use href="#i-x"/></svg></button></div>
       <div class="modal-body">
-        <p id="cmDescription" class="cm-desc"></p>
-        <div class="cm-details hidden" id="cmDetails"></div>
-        <div class="cm-options" id="cmOptions"></div>
-        <div class="mt-12 hidden" id="cmNewProfileNameWrap">
-          <label class="field-label">Nome para o novo perfil preservado:</label>
-          <input type="text" id="cmNewProfileName" placeholder="Ex: Save Preservado do Jogo" />
+        <input type="hidden" id="pmId" />
+        <div class="field"><label>Nome</label><input type="text" id="pmName" maxlength="60" required placeholder="Ex.: Principal" /></div>
+        <div class="field"><label>Descrição</label><input type="text" id="pmDesc" maxlength="200" placeholder="Opcional" /></div>
+        <div class="field"><label>Cor</label><div class="swatches" id="pmColors"></div></div>
+        <div class="field two">
+          <div><label>Horas jogadas</label><input type="number" id="pmHours" min="0" class="num" /></div>
+          <div><label>Minutos</label><input type="number" id="pmMins" min="0" max="59" class="num" /></div>
+        </div>
+        <div id="pmSource">
+          <div class="field"><label>De onde vem o save</label>
+            <div class="choice">
+              <label class="choice-item"><input type="radio" name="pmSourceMode" value="import" checked /><div><b>De uma pasta</b><span>Copia um save que já existe</span></div></label>
+              <label class="choice-item"><input type="radio" name="pmSourceMode" value="empty" /><div><b>Vazio</b><span>Um jogo novo</span></div></label>
+            </div>
+          </div>
+          <div class="field" id="pmDirField"><label>Pasta do save</label>
+            <div class="row gap-s"><input type="text" id="pmDir" placeholder="C:\...\saves" /><button type="button" class="btn ghost" id="pmPickDir"><svg><use href="#i-folder"/></svg>Procurar</button></div>
+            <p class="hint hidden" id="pmPreview"></p>
+          </div>
         </div>
       </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-ghost" data-close-modal="confirmModal">Cancelar (Não mexer em nada)</button>
-        <button type="button" class="btn btn-primary" id="cmConfirmBtn">Confirmar e Prosseguir</button>
+      <div class="modal-footer"><button type="button" class="btn ghost" data-close-modal="profileModal">Cancelar</button><button type="submit" class="btn primary" id="pmSubmit">Criar</button></div>
+    </form>
+  </div>
+
+  <!-- Build -->
+  <div class="modal-backdrop hidden" id="buildModal">
+    <form class="modal wide" id="buildForm">
+      <div class="modal-header"><h2 id="bmTitle">Nova build</h2><button type="button" class="modal-close" data-close-modal="buildModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <input type="hidden" id="bmId" />
+        <div class="field two">
+          <div><label>Nome</label><input type="text" id="bmName" maxlength="60" required placeholder="Ex.: VODKA 0.7.7" /></div>
+          <div><label>Cor</label><div class="swatches" id="bmColors"></div></div>
+        </div>
+        <div class="field"><label>Descrição</label><input type="text" id="bmDesc" maxlength="200" placeholder="Opcional" /></div>
+        <div class="field"><label>Pasta da build</label>
+          <div class="row gap-s"><input type="text" id="bmDir" placeholder="C:\Ports\..." /><button type="button" class="btn ghost" id="bmPickDir"><svg><use href="#i-folder"/></svg>Procurar</button></div>
+        </div>
+        <div class="field"><label>O que abrir no Jogar</label>
+          <div class="row gap-s"><select id="bmExeSelect"><option value="">Achados na pasta…</option></select><input type="text" id="bmExe" placeholder="launcher.exe, JOGAR.cmd ou um atalho" /><button type="button" class="btn ghost" id="bmPickExe">Escolher</button></div>
+        </div>
+        <div class="field"><label>Argumentos</label><input type="text" id="bmArgs" placeholder="Em branco normalmente" /></div>
+        <div class="field"><label>No Jogar</label>
+          <select id="bmLaunchMode"><option value="launcher">Abrir o launcher (usa a config da build)</option><option value="direct">Abrir o jogo direto (repete a config copiada)</option></select>
+          <small class="hint" id="bmLaunchHint"></small>
+        </div>
+        <div class="field"><label>Pasta de saves do jogo nesta build</label>
+          <div class="row gap-s"><input type="text" id="bmSaveDir" placeholder="...\data\7952987A\saves" /><button type="button" class="btn ghost" id="bmPickSave"><svg><use href="#i-folder"/></svg>Procurar</button></div>
+        </div>
       </div>
+      <div class="modal-footer"><button type="button" class="btn ghost" data-close-modal="buildModal">Cancelar</button><button type="submit" class="btn primary" id="bmSubmit">Salvar</button></div>
+    </form>
+  </div>
+
+  <!-- Detalhes do mod -->
+  <div class="modal-backdrop hidden" id="modModal">
+    <form class="modal" id="modForm">
+      <div class="modal-header"><h2 id="mmTitle">Mod</h2><button type="button" class="modal-close" data-close-modal="modModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <input type="hidden" id="mmId" />
+        <div class="field"><label>Nome</label><input type="text" id="mmName" maxlength="60" required /></div>
+        <div class="field"><label>Anotação</label><input type="text" id="mmDesc" maxlength="300" placeholder="O que ele faz, de onde veio" /></div>
+        <label class="toggle-row plain"><div><b>Ligado em perfis novos</b><small>Perfis que ainda não escolheram usam isto</small></div><input type="checkbox" class="switch" id="mmDefaultOn" /></label>
+        <div class="facts" id="mmFacts"></div>
+      </div>
+      <div class="modal-footer split">
+        <button type="button" class="btn ghost danger" id="mmDelete"><svg><use href="#i-trash"/></svg>Tirar da biblioteca</button>
+        <div class="row gap-s">
+          <button type="button" class="btn ghost" id="mmOpenConfig">Abrir config</button>
+          <button type="button" class="btn ghost" id="mmOpenFolder"><svg><use href="#i-folder"/></svg>Pasta</button>
+          <button type="submit" class="btn primary">Salvar</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <!-- Trazer mods -->
+  <div class="modal-backdrop hidden" id="scanModal">
+    <div class="modal wide">
+      <div class="modal-header"><h2 id="smTitle">Mods encontrados</h2><button class="modal-close" data-close-modal="scanModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <p class="hint" id="smIntro"></p>
+        <div class="scan-list" id="smList"></div>
+      </div>
+      <div class="modal-footer"><button class="btn ghost" data-close-modal="scanModal">Cancelar</button><button class="btn primary" id="smImport">Trazer</button></div>
     </div>
   </div>
 
-  <!-- MODAL: RESTAURAR BACKUP -->
+  <!-- Confirmação -->
+  <div class="modal-backdrop hidden" id="confirmModal">
+    <div class="modal">
+      <div class="modal-header"><h2 id="cmTitle"></h2><button class="modal-close" data-close-modal="confirmModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <p id="cmText"></p>
+        <div class="facts hidden" id="cmDetails"></div>
+        <div class="choice" id="cmOptions"></div>
+        <div class="field hidden" id="cmNameField"><label>Nome do novo perfil</label><input type="text" id="cmName" maxlength="60" /></div>
+      </div>
+      <div class="modal-footer"><button class="btn ghost" data-close-modal="confirmModal">Cancelar</button><button class="btn primary" id="cmOk">Confirmar</button></div>
+    </div>
+  </div>
+
+  <!-- Restaurar backup -->
   <div class="modal-backdrop hidden" id="restoreModal">
     <div class="modal">
-      <div class="modal-header">
-        <h3>Restaurar Backup</h3>
-        <button class="modal-close" data-close-modal="restoreModal">✕</button>
-      </div>
+      <div class="modal-header"><h2>Restaurar backup</h2><button class="modal-close" data-close-modal="restoreModal"><svg><use href="#i-x"/></svg></button></div>
       <div class="modal-body">
-        <p id="rmSummary" class="cm-desc"></p>
-        <div class="banner banner-info">
-          <div class="banner-body">
-            <strong>Proteção dupla:</strong> um backup de segurança do estado atual será criado automaticamente antes da restauração.
-          </div>
-        </div>
-        <div class="cm-options mt-12" id="rmOptions"></div>
-        <div class="mt-12 hidden" id="rmNewNameWrap">
-          <label class="field-label">Nome do novo perfil:</label>
-          <input type="text" id="rmNewProfileName" />
-        </div>
+        <p id="rmText"></p>
+        <div class="choice" id="rmOptions"></div>
+        <div class="field hidden" id="rmNameField"><label>Nome do novo perfil</label><input type="text" id="rmName" maxlength="60" /></div>
       </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-ghost" data-close-modal="restoreModal">Cancelar</button>
-        <button type="button" class="btn btn-primary" id="rmConfirmBtn">Restaurar Backup</button>
-      </div>
+      <div class="modal-footer"><button class="btn ghost" data-close-modal="restoreModal">Cancelar</button><button class="btn primary" id="rmOk">Restaurar</button></div>
     </div>
   </div>
 
-  <!-- MODAL: ERRO DETALHADO -->
+  <!-- Erro -->
   <div class="modal-backdrop hidden" id="errorModal">
-    <div class="modal modal-error">
-      <div class="modal-header error-header">
-        <div class="error-title-wrap">
-          <span class="error-icon">⚠️</span>
-          <div>
-            <h3 id="emTitle">Erro</h3>
-            <span class="error-code" id="emCode">ERR_UNKNOWN</span>
-          </div>
-        </div>
-        <button class="modal-close" data-close-modal="errorModal">✕</button>
-      </div>
+    <div class="modal">
+      <div class="modal-header err"><h2 id="emTitle">Algo deu errado</h2><button class="modal-close" data-close-modal="errorModal"><svg><use href="#i-x"/></svg></button></div>
       <div class="modal-body">
-        <div class="error-section">
-          <label>O que aconteceu:</label>
-          <p id="emMessage"></p>
-        </div>
-
-        <div class="error-rollback hidden" id="emRollback"></div>
-
-        <div class="error-suggestion" id="emSuggestionWrap">
-          <label>💡 Como resolver:</label>
-          <p id="emSuggestion"></p>
-        </div>
-
-        <details class="error-tech">
-          <summary>Detalhes técnicos para diagnóstico</summary>
-          <pre id="emTechDetails"></pre>
-        </details>
+        <p id="emMessage"></p>
+        <p class="ok-note hidden" id="emRollback"></p>
+        <div class="tip hidden" id="emTip"></div>
+        <details><summary>Detalhes técnicos <code id="emCode"></code></summary><pre id="emDetails"></pre></details>
       </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" id="emCopyBtn">📋 Copiar Detalhes</button>
-        <button type="button" class="btn btn-primary" data-close-modal="errorModal">Entendi</button>
-      </div>
+      <div class="modal-footer"><button class="btn ghost" id="emCopy"><svg><use href="#i-copy"/></svg>Copiar detalhes</button><button class="btn primary" data-close-modal="errorModal">Entendi</button></div>
     </div>
   </div>
 
-  <!-- TOASTS -->
-  <div class="toast-container" id="toastContainer"></div>
-
-  <!-- LOADING OVERLAY -->
-  <div class="loading-overlay hidden" id="loadingOverlay">
-    <div class="loading-box">
-      <div class="spinner"></div>
-      <p id="loadingText">Processando com segurança...</p>
+  <!-- Abrindo o jogo -->
+  <div class="launching hidden" id="launching">
+    <div class="launching-card">
+      <div class="launching-orb"><i></i><i></i><i></i></div>
+      <span class="launching-eyebrow" id="lnEyebrow">Preparando</span>
+      <h2 id="lnTitle"></h2>
+      <ul id="lnSteps"></ul>
+      <p class="launching-foot" id="lnFoot"></p>
     </div>
   </div>
+
+  <div class="busy hidden" id="busy"><div class="spinner"></div><span id="busyText"></span></div>
+  <div class="toasts" id="toasts"></div>
 
   <script src="/app.js"></script>
 </body>

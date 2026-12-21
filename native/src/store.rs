@@ -46,6 +46,12 @@ pub struct LauncherProfile {
     pub updated_at: String,
     #[serde(default)]
     pub last_used_at: Option<String>,
+    /// Como o launcher abriu o jogo da última vez (copiado pelo YAGL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_launch: Option<crate::direct_launch::DirectLaunch>,
+    /// "direct" = direto pela receita copiada (só se escolhido); vazio ou "launcher" = pelo launcher, que usa a config da própria build.
+    #[serde(default)]
+    pub launch_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +89,36 @@ pub struct AppConfig {
     pub selected_launcher_id: Option<String>,
     #[serde(default)]
     pub disable_ads: bool,
+    #[serde(default)]
+    pub steam_deck: bool,
+    /// Steam Deck preset: output size (`1280x800`) and DLSS mode (`balanced`, "" = leave alone).
+    #[serde(default = "default_deck_resolution")]
+    pub steam_deck_resolution: String,
+    #[serde(default = "default_deck_upscaler_mode")]
+    pub steam_deck_upscaler_mode: String,
+    /// Envio dos perfis pra nuvem via Ludusavi quando o jogo fecha.
+    #[serde(default)]
+    pub cloud_sync_enabled: bool,
+    /// Caminho do ludusavi.exe ("" = procurar onde o winget instala).
+    #[serde(default)]
+    pub ludusavi_path: String,
+    #[serde(default)]
+    pub last_cloud_sync: Option<LastCloudSync>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastCloudSync {
+    /// RFC 3339
+    pub at: String,
+    pub outcome: crate::cloud::CloudOutcome,
+}
+
+fn default_deck_resolution() -> String {
+    crate::resolution::DEFAULT_RESOLUTION.into()
+}
+fn default_deck_upscaler_mode() -> String {
+    crate::resolution::DEFAULT_UPSCALER_MODE.into()
 }
 
 fn default_version() -> u32 {
@@ -117,6 +153,12 @@ impl Default for AppConfig {
             launchers: Vec::new(),
             selected_launcher_id: None,
             disable_ads: false,
+            steam_deck: false,
+            steam_deck_resolution: default_deck_resolution(),
+            steam_deck_upscaler_mode: default_deck_upscaler_mode(),
+            cloud_sync_enabled: false,
+            ludusavi_path: String::new(),
+            last_cloud_sync: None,
         }
     }
 }
@@ -148,6 +190,9 @@ pub struct ProfileMeta {
     pub playtime_sessions: u32,
     #[serde(default)]
     pub last_session_seconds: u64,
+    /// Mod da biblioteca -> ligado neste perfil. Mod que não aparece aqui usa o padrão dele.
+    #[serde(default)]
+    pub mods: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
