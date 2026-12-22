@@ -49,3 +49,7 @@ node scripts/versao.mjs 1.0.18
 Isso troca o número em `package.json`, `native/Cargo.toml` e `native/Cargo.lock`. Faça o commit e o merge na `main`: o GitHub Actions (`.github/workflows/release.yml`) testa, compila e publica a release com o `YAGL.exe`. Um merge sem número novo não publica nada.
 
 O YAGL instalado procura versão nova ao abrir, confere o SHA-256 do download, guarda o exe atual como `YAGL.anterior.exe` e abre de novo. A consulta ao GitHub é sem login, então o repositório das releases (`REPO` em `native/src/app_update.rs`) precisa ser público.
+
+## Licença
+
+[GPL v3](LICENSE). Pode usar, modificar e distribuir; quem distribuir uma versão modificada precisa liberar o código dela com a mesma licença.
