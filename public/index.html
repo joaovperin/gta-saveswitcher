@@ -275,7 +275,7 @@
           </div>
           <div class="panel">
             <h3>Nuvem</h3>
-            <label class="toggle-row plain"><div><b>Enviar os perfis pro Google Drive</b><small>Quando o jogo fecha, via Ludusavi</small></div><input type="checkbox" class="switch" id="setCloud" /></label>
+            <label class="toggle-row plain"><div><b>Enviar os perfis pra nuvem</b><small>Quando o jogo fecha, no serviço que você configurou no Ludusavi</small></div><input type="checkbox" class="switch" id="setCloud" /></label>
             <p class="hint" id="cloudStatus">Conferindo…</p>
             <div class="row gap-s wrap">
               <button class="btn ghost small" id="btnCloudUpload"><svg><use href="#i-refresh"/></svg>Enviar agora</button>
@@ -318,10 +318,6 @@
             </div>
           </div>
           <div class="panel">
-            <h3>Vice Network</h3>
-            <label class="toggle-row plain"><div><b>Faixa de anúncios lá embaixo</b><small>Os patrocinadores de Leonida</small></div><input type="checkbox" class="switch" id="setAds" /></label>
-          </div>
-          <div class="panel">
             <h3>Pastas</h3>
             <div class="row gap-s wrap">
               <button class="btn ghost small" id="btnOpenData"><svg><use href="#i-folder"/></svg>Dados do app</button>
@@ -341,6 +337,10 @@
             </div>
             <div class="logs" id="logsList"></div>
           </div>
+          <details class="span-row">
+            <summary>Vice Network</summary>
+            <label class="toggle-row plain"><div><b>Faixa de anúncios lá embaixo</b><small>Os patrocinadores de Leonida</small></div><input type="checkbox" class="switch" id="setAds" /></label>
+          </details>
         </div>
       </section>
     </main>
@@ -400,12 +400,12 @@
       <div class="modal-body">
         <input type="hidden" id="bmId" />
         <div class="field two">
-          <div><label>Nome</label><input type="text" id="bmName" maxlength="60" required placeholder="Ex.: VODKA 0.7.7" /></div>
+          <div><label>Nome</label><input type="text" id="bmName" maxlength="60" required placeholder="Ex.: Build principal" /></div>
           <div><label>Cor</label><div class="swatches" id="bmColors"></div></div>
         </div>
         <div class="field"><label>Descrição</label><input type="text" id="bmDesc" maxlength="200" placeholder="Opcional" /></div>
         <div class="field"><label>Pasta da build</label>
-          <div class="row gap-s"><input type="text" id="bmDir" placeholder="C:\Ports\..." /><button type="button" class="btn ghost" id="bmPickDir"><svg><use href="#i-folder"/></svg>Procurar</button></div>
+          <div class="row gap-s"><input type="text" id="bmDir" placeholder="C:\Jogos\..." /><button type="button" class="btn ghost" id="bmPickDir"><svg><use href="#i-folder"/></svg>Procurar</button></div>
         </div>
         <div class="field"><label>O que abrir no Jogar</label>
           <div class="row gap-s"><select id="bmExeSelect"><option value="">Achados na pasta…</option></select><input type="text" id="bmExe" placeholder="launcher.exe, JOGAR.cmd ou um atalho" /><button type="button" class="btn ghost" id="bmPickExe">Escolher</button></div>

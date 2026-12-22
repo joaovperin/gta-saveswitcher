@@ -87,7 +87,7 @@ pub struct AppConfig {
     pub launchers: Vec<LauncherProfile>,
     #[serde(default)]
     pub selected_launcher_id: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub disable_ads: bool,
     #[serde(default)]
     pub steam_deck: bool,
@@ -152,7 +152,7 @@ impl Default for AppConfig {
             active_session: None,
             launchers: Vec::new(),
             selected_launcher_id: None,
-            disable_ads: false,
+            disable_ads: true,
             steam_deck: false,
             steam_deck_resolution: default_deck_resolution(),
             steam_deck_upscaler_mode: default_deck_upscaler_mode(),
@@ -404,5 +404,22 @@ impl AppStore {
                 )
                 .with_status(404)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ads_start_off_but_a_saved_choice_stays() {
+        assert!(AppConfig::default().disable_ads);
+        let mut v = serde_json::to_value(AppConfig::default()).unwrap();
+        v["disableAds"] = false.into();
+        let kept: AppConfig = serde_json::from_value(v.clone()).unwrap();
+        assert!(!kept.disable_ads);
+        v.as_object_mut().unwrap().remove("disableAds");
+        let missing: AppConfig = serde_json::from_value(v).unwrap();
+        assert!(missing.disable_ads);
     }
 }

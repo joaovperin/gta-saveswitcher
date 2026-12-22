@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YAGL, launcher de GTA VI</title>
+<meta name="description" content="Um save por perfil, os mods certos em cada um e backup antes de cada troca. Launcher grátis para Windows.">
+<meta property="og:title" content="YAGL, launcher de GTA VI">
+<meta property="og:description" content="Um save por perfil, os mods certos em cada um e backup antes de cada troca.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="img/jogar.webp">
+<meta name="theme-color" content="#1b0b2e">
+<link rel="icon" href="img/icone.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Kanit:ital,wght@0,600;1,800&family=Figtree:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="pagina.css">
+</head>
+<body>
+<header class="hero">
+  <svg class="scene" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+    <defs>
+      <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b0b2e"/><stop offset=".45" stop-color="#5c1550"/><stop offset=".78" stop-color="#e5386f"/><stop offset="1" stop-color="#ff8a3d"/></linearGradient>
+      <linearGradient id="sun" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe08a"/><stop offset="1" stop-color="#ff7a45"/></linearGradient>
+      <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#a8275f"/><stop offset="1" stop-color="#150a22"/></linearGradient>
+      <g id="palm"><path d="M-7 0C-2-120 4-220-14-330l14-3C16-220 12-110 11 0z"/><path d="M-8-328c-40-46-104-50-142-8 50-18 98-8 142 14zM-8-328c-26-56-72-84-122-72 46 14 84 40 118 80zM-6-330c4-58 34-98 82-108-28 32-50 66-72 112zM-6-330c36-44 98-54 142-20-50-8-94 2-138 28zM-6-328c48-18 100 4 116 52-32-32-70-42-116-44zM-8-326c-42-6-84 24-90 68 24-34 52-52 92-60z"/></g>
+    </defs>
+    <path fill="url(#sky)" d="M0 0h1600v640H0z"/>
+    <circle cx="1330" cy="590" r="175" fill="url(#sun)"/>
+    <g fill="#7a1d58"><path d="M0 640V560h70v-50h60v70h50v-110h66v120h60v-60h80v70h70v-40h50v80z"/><path d="M1600 640V540h-60v-60h-64v90h-44v-130h-58v150h-60v40h-60v30z"/></g>
+    <path fill="url(#sea)" d="M0 638h1600v262H0z"/>
+    <g fill="#ffb45e" transform="translate(240 0)"><path d="M900 652h380v5H900zM950 676h290v5H950zM880 704h330v6H880zM985 736h230v6H985z" opacity=".75"/></g>
+    <g fill="#150a22"><use href="#palm" transform="translate(90 900) scale(1.75)"/><use href="#palm" transform="translate(1530 900) scale(-1.5 1.5)"/><path d="M0 900v-50c240-46 460-30 700 10 300-40 620-46 900-4v44z"/></g>
+  </svg>
+  <nav>
+    <a class="logo" href="#topo">YAGL</a>
+    <span><a href="#perfis">Perfis</a><a href="#mods">Mods</a><a href="#comecar">Como começar</a><a href="#duvidas">Dúvidas</a></span>
+  </nav>
+  <div class="intro" id="topo">
+    <h1>Cada save no seu canto. Cada mod no seu lugar.</h1>
+    <p>O YAGL abre o seu GTA VI com o perfil, a build e os mods que você escolheu, e guarda um backup antes de mexer em qualquer coisa.</p>
+    <p class="go"><a class="btn" href="https://github.com/joaovperin/gta-saveswitcher/releases/latest/download/YAGL.exe">Baixar para Windows</a><a class="alt" href="https://github.com/joaovperin/gta-saveswitcher">Ver no GitHub</a></p>
+    <small>Grátis, em português, um arquivo só.</small>
+  </div>
+  <img class="shot main" src="img/jogar.webp" width="1920" height="1350" alt="Tela Jogar do YAGL: perfil Campanha principal, 31 de 54 conquistas, 42 horas jogadas, escolha de build e botão Jogar">
+</header>
+
+<main>
+<section class="band" id="perfis">
+  <div class="split">
+    <div>
+      <h2>Trocar de save leva um clique</h2>
+      <p>Cada perfil tem a própria pasta. Em vez de copiar arquivos de um lado pro outro, o YAGL aponta a pasta do jogo pro perfil escolhido. O jogo grava direto no lugar certo.</p>
+      <p>Seu disco não aceita esse tipo de link? Tem o modo cópia, que confere os arquivos antes de gravar de volta.</p>
+    </div>
+    <div class="link-demo">
+      <div class="picks" role="group" aria-label="Escolha um perfil"></div>
+      <div class="wire" aria-hidden="true"><i></i></div>
+      <div class="game"><b>Pasta de saves do jogo</b><span id="alvo" aria-live="polite"></span></div>
+    </div>
+  </div>
+</section>
+
+<section class="band sunset" id="mods">
+  <div class="split wide">
+    <div>
+      <h2>Mods por perfil, sem bagunça na build</h2>
+      <p>Adicione pelo link do GitHub, de um .zip, de uma pasta ou do que já está instalado. O mod fica guardado uma vez só, e cada perfil liga os que quiser.</p>
+      <p>Com o repositório apontado, o YAGL avisa quando sai versão nova e atualiza pra você.</p>
+    </div>
+    <img class="shot" loading="lazy" src="img/mods.webp" width="1650" height="840" alt="Tela Mods: quatro mods na lista, cada um com o repositório do GitHub e uma chave de ligar">
+  </div>
+</section>
+
+<section class="band">
+  <div class="split wide flip">
+    <div>
+      <h2>As 54 conquistas, sem abrir o jogo</h2>
+      <p>Veja o que falta em cada perfil, fixe as próximas e acompanhe pontos e tempo de jogo. Em português ou inglês.</p>
+      <p>Precisa do mod Local Achievements instalado na build.</p>
+    </div>
+    <img class="shot" loading="lazy" src="img/conquistas.webp" width="1650" height="1140" alt="Tela Conquistas: 57 por cento, 31 de 54, com filtros e cartões de cada conquista">
+  </div>
+  <div class="pair">
+    <figure><img class="shot" loading="lazy" src="img/backups.webp" width="1650" height="900" alt="Tela Backups: lista por horário com os botões Restaurar e Apagar"><figcaption><h3>Backup antes de cada troca</h3>Automático ou quando você pedir. Dá pra restaurar no mesmo perfil, num novo ou na pasta do jogo.</figcaption></figure>
+    <figure><img class="shot" loading="lazy" src="img/builds.webp" width="1650" height="720" alt="Tela Builds: três builds do jogo, cada uma com executável, pasta de saves e pasta de mods"><figcaption><h3>Várias builds, o mesmo progresso</h3>Cadastre cada instalação do jogo e escolha na hora com qual jogar.</figcaption></figure>
+  </div>
+  <ul class="extras">
+    <li><b>Controle</b>Navega por todas as telas com DualSense ou Xbox.</li>
+    <li><b>Streaming pro Steam Deck</b>Uma chave muda a resolução só enquanto você joga no Deck.</li>
+    <li><b>Nuvem</b>Envia os perfis quando o jogo fecha, usando o Ludusavi.</li>
+    <li><b>Trava de segurança</b>Com o jogo aberto, nenhum save é trocado.</li>
+  </ul>
+</section>
+
+<section class="band night" id="comecar">
+  <h2>Comece em três passos</h2>
+  <ol class="steps">
+    <li><h3>Abra o YAGL.exe</h3>Não tem instalador. Precisa do Windows 10 ou 11 com o WebView2, que já vem no Windows 11.</li>
+    <li><h3>Cadastre a sua build</h3>Aponte a pasta do jogo que você já tem. O YAGL procura o executável e os saves.</li>
+    <li><h3>Crie um perfil e jogue</h3>Importe o save que você já tem ou comece um vazio. A pasta original continua onde está.</li>
+  </ol>
+  <p class="go"><a class="btn" href="https://github.com/joaovperin/gta-saveswitcher/releases/latest/download/YAGL.exe">Baixar para Windows</a></p>
+</section>
+
+<section class="band" id="duvidas">
+  <h2>Dúvidas</h2>
+  <div class="faq">
+    <details open><summary>O YAGL vem com o jogo?</summary><p>Não. Ele só organiza o que você já tem: não inclui nem baixa o jogo, builds ou saves. Os mods vêm dos repositórios que você apontar.</p></details>
+    <details><summary>O Windows disse que o arquivo é desconhecido. E agora?</summary><p>O executável não tem assinatura digital paga, então o SmartScreen pode avisar. Baixe só pela página oficial do GitHub, onde o código também está.</p></details>
+    <details><summary>Posso perder meu save?</summary><p>O YAGL faz um backup antes de jogar e de trocar, e pede confirmação antes de mexer em arquivos que não conhece. Ainda assim, guarde uma cópia do save que você mais gosta em outro lugar.</p></details>
+    <details><summary>Onde ficam meus dados?</summary><p>No seu computador, em <code>%APPDATA%\GTAVISaveSwitcher</code>. Nada sobe pra nuvem se você não ligar essa opção.</p></details>
+    <details><summary>Funciona no Linux ou direto no Steam Deck?</summary><p>Não. Ele roda no Windows. No Deck, a ideia é jogar por streaming a partir do seu PC.</p></details>
+  </div>
+</section>
+</main>
+<footer class="band">
+  <b class="logo">YAGL</b>
+  <p>Projeto de fã, sem ligação com a Rockstar Games ou a Take-Two Interactive. Grand Theft Auto e GTA são marcas da Take-Two. As telas mostram dados de demonstração.</p>
+</footer>
+<script src="pagina.js"></script>
+</body>
+</html>

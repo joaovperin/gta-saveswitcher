@@ -1,13 +1,14 @@
-# GTA VI SaveSwitcher
+# YAGL
 
-Aplicativo desktop nativo para Windows (**`GTA VI SaveSwitcher.exe`**, ~1.5 MB standalone em Rust + WebView2) para gerenciar perfis e saves de **GTA VI**, sem abrir navegador, sem terminal preto e sem dependências externas.
+Yet Another GTA VI Launcher: um launcher para Windows (Rust + WebView2, um `.exe` só) que organiza perfis, saves, builds e mods de **GTA VI**. O YAGL não inclui nem baixa o jogo.
 
 ## Como usar
 
-Basta executar (e fixar na Barra de Tarefas ou criar atalho na Área de Trabalho se quiser):
-```
-C:\projects\gta6-saveswitcher\GTA VI SaveSwitcher.exe
-```
+1. Baixe o `YAGL.exe` na página de releases e abra. Não tem instalador.
+2. Em **Builds**, aponte a pasta do jogo que você já tem.
+3. Em **Jogar**, crie um perfil a partir do seu save ou comece um vazio.
+
+A página de apresentação fica em `docs/`, pronta para o GitHub Pages.
 
 ## Onde os dados ficam salvos
 
