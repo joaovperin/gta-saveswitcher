@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_update;
+mod build_updates;
 mod cloud;
 mod errors;
 mod fs_utils;
@@ -335,6 +336,8 @@ fn handle_api(
         }
 
         ("GET", "/api/mod-updates") => Ok((200, json!({ "ok": true, "items": switcher.check_mod_updates() }))),
+
+        ("GET", "/api/build-updates") => Ok((200, json!({ "ok": true, "items": switcher.check_build_updates() }))),
 
         ("POST", "/api/mod-updates/open") => {
             switcher.open_mod_page(&body)?;

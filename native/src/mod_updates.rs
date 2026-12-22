@@ -294,6 +294,9 @@ fn curl_error(msg: &str) -> String {
     if msg.contains("403") || msg.contains("429") {
         return LIMITED.into();
     }
+    if msg.contains("451") {
+        return "O GitHub tirou esse repositório do ar.".into();
+    }
     if msg.contains("404") {
         return "Não achei esse repositório no GitHub (ou ele é privado).".into();
     }

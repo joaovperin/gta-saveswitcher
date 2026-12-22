@@ -52,6 +52,9 @@ pub struct LauncherProfile {
     /// "direct" = direto pela receita copiada (só se escolhido); vazio ou "launcher" = pelo launcher, que usa a config da própria build.
     #[serde(default)]
     pub launch_mode: String,
+    /// De onde vêm as versões desta build. None = o que a própria build informa; vazio = nenhum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
