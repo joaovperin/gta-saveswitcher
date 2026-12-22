@@ -868,6 +868,9 @@ function renderNotices() {
       b: fresh.length === 1 ? 'Atualizar' : 'Atualizar todos', l: currentTab === 'mods' ? '' : 'Ver mods'
     });
   }
+  if (appUpdate?.limited || (modUpdates || []).some((u) => u.limited)) {
+    list.push({ id: 'limit', t: 'Não deu pra conferir se há versão nova', x: 'O GitHub limita as consultas por hora. Tente de novo daqui a pouco.', b: 'Tentar de novo' });
+  }
   const html = list.filter((n) => !noticesClosed.has(n.id)).map((n) => `
     <div class="notice" role="status">
       ${icon('refresh')}
@@ -926,7 +929,7 @@ function renderAppUpdate() {
   const u = appUpdate;
   $('btnAppUpdate').classList.toggle('hidden', u?.status !== 'update');
   $('appUpdateText').textContent = !u ? 'Conferindo…'
-    : u.status === 'update' ? `Você está na ${u.current}. A ${u.latest} saiu ${relDate(u.publishedAt)}.`
+    : u.status === 'update' ? `Você está na ${u.current}. A ${u.latest} ${u.publishedAt ? `saiu ${relDate(u.publishedAt)}` : 'já saiu'}.`
       : u.status === 'current' ? `Você está na ${u.current}, a última.`
         : `Você está na ${u.current}. Não deu pra ver se há versão nova: ${u.error}`;
 }
@@ -1603,6 +1606,7 @@ function wire() {
     if (d.noticeClose) { noticesClosed.add(d.noticeClose); renderNotices(); }
     else if (d.noticeGo === 'mods') updateMods(freshMods());
     else if (d.noticeGo === 'app') installAppUpdate();
+    else if (d.noticeGo === 'limit') checkAppUpdate(true).then(() => checkModUpdates(true));
     else if (d.noticeMore === 'mods') switchTab('mods');
     else if (d.noticeMore === 'app') api('/api/app-update/open', { method: 'POST', body: {} });
   });
