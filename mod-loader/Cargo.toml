@@ -2,6 +2,7 @@
 name = "avrt"
 version = "1.0.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "Minimal avrt.dll proxy that forwards all exports to System32\\avrt.dll and loads mods\\*.dll inside larp.exe"
 
 [lib]
