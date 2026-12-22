@@ -150,6 +150,7 @@
             <p>Cada mod fica guardado uma vez só. Cada perfil escolhe quais vão pra build quando você joga.</p>
           </div>
           <div class="row gap-s">
+            <button class="btn ghost" id="btnModUpdates"><svg><use href="#i-refresh"/></svg>Conferir atualizações</button>
             <button class="btn ghost" id="btnScanBuilds"><svg><use href="#i-search"/></svg>Procurar nas builds</button>
             <button class="btn" id="btnAddMod"><svg><use href="#i-plus"/></svg>Adicionar mod</button>
           </div>
@@ -166,6 +167,10 @@
         </div>
         <div class="mods-list" id="modsList"></div>
         <p class="foot-note" id="modsFoot"></p>
+        <div class="hidden" id="modUpdates">
+          <h3 class="mods-sub">Atualizações do GitHub</h3>
+          <div class="mods-list" id="modUpdatesList"></div>
+        </div>
       </section>
 
       <!-- ===== BUILDS ===== -->

@@ -364,6 +364,7 @@ function renderAll() {
   document.title = 'YAGL';
   $('appVersion').textContent = `Yet Another GTA VI Launcher · v${S.appVersion}`;
   $('tabModsCount').textContent = mods().length || '';
+  renderModUpdates();
   $('tabBuildsCount').textContent = builds().length || '';
   $('tabBackupsCount').textContent = (S.backups || []).length || '';
   $('tabSettingsDot').classList.toggle('hidden', true);
@@ -796,6 +797,58 @@ function renderMods() {
       ? `Com o jogo fechado, a build ${build ? `"${build.name}"` : 'ativa'} já muda na hora. Nas outras builds muda quando você joga nelas.`
       : 'Entra na build quando você jogar com este perfil.')
     : '';
+}
+
+// Mods com página no GitHub (Kerosene, Mirror Styles) que estão em alguma build.
+let modUpdates = null;
+let modUpdatesBusy = false;
+
+function renderModUpdates() {
+  const items = modUpdates || [];
+  const fresh = items.filter((u) => u.status === 'update').length;
+  $('tabModsCount').classList.toggle('has-update', fresh > 0);
+  $('tabModsCount').title = fresh ? `${fresh} atualização(ões) de mod` : '';
+  $('btnModUpdates').disabled = modUpdatesBusy;
+  $('modUpdates').classList.toggle('hidden', !items.length);
+  $('modUpdatesList').innerHTML = items.map((u, i) => {
+    const have = u.installed || 'versão desconhecida';
+    const line = u.status === 'update' ? `${have} → ${u.latest}, saiu ${relDate(u.publishedAt)}` : u.status === 'error' ? `${have} · ${u.error}` : have;
+    const pill = u.status === 'update' ? '<span class="pill warn"><i></i>Tem versão nova</span>'
+      : u.status === 'error' ? '<span class="pill"><i></i>Não deu pra conferir</span>'
+        : '<span class="pill on"><i></i>Em dia</span>';
+    return `
+      <div class="mod-row">
+        <div class="glyph" style="--g:${hueColor(u.id)}">${esc(initials(u.name))}</div>
+        <div class="mod-main"><b>${esc(u.name)}</b><small title="${esc(line)}">${esc(u.launcherName)} · ${esc(line)}</small></div>
+        ${pill}
+        ${u.status === 'update' ? `<button class="btn small" data-mod-update="${i}" data-k="mu-${esc(u.id)}-${esc(u.launcherId)}">Atualizar</button>` : ''}
+      </div>`;
+  }).join('');
+}
+
+async function checkModUpdates(manual) {
+  if (modUpdatesBusy) return;
+  modUpdatesBusy = true;
+  $('btnModUpdates').disabled = true;
+  const r = await api('/api/mod-updates', { quiet: !manual, busy: manual ? 'Perguntando ao GitHub…' : null });
+  modUpdatesBusy = false;
+  if (r) modUpdates = r.items || [];
+  renderModUpdates();
+  if (!r) return;
+  const fresh = modUpdates.filter((u) => u.status === 'update');
+  if (fresh.length) toast('Tem mod pra atualizar', [...new Set(fresh.map((u) => `${u.name} ${u.latest}`))].join(', '));
+  else if (!manual) return;
+  else if (!modUpdates.length) toast('Nada pra conferir', 'Confiro o Kerosene e o Mirror Styles, e nenhum está nas suas builds.', 'warn');
+  else if (modUpdates.some((u) => u.status === 'error')) toast('Não deu pra conferir tudo', modUpdates.find((u) => u.status === 'error').error, 'warn');
+  else toast('Mods em dia', modUpdates.map((u) => `${u.name} ${u.installed}`).join(', '));
+}
+
+async function installModUpdate(u) {
+  const r = await api('/api/mod-updates/install', { method: 'POST', body: { id: u.id, launcherId: u.launcherId }, busy: `Atualizando ${u.name}…` });
+  if (!r) return;
+  Object.assign(u, { installed: r.updated.to, latest: r.updated.to, status: 'current' });
+  renderModUpdates();
+  toast(`${u.name} ${r.updated.to}`, `Atualizado em "${u.launcherName}". Os arquivos antigos ficaram guardados na build.`);
 }
 
 async function toggleMod(modId, enabled) {
@@ -1319,6 +1372,8 @@ function wire() {
     const row = e.target.closest('[data-mod-id]');
     if (row) openModModal(row.dataset.modId);
   });
+  $('btnModUpdates').addEventListener('click', () => checkModUpdates(true));
+  $('modUpdatesList').addEventListener('click', (e) => { const b = e.target.closest('[data-mod-update]'); if (b) installModUpdate(modUpdates[Number(b.dataset.modUpdate)]); });
   $('btnScanBuilds').addEventListener('click', () => scanMods({}, 'Mods nas suas builds'));
   $('btnAddMod').addEventListener('click', () => openMenu('Adicionar mod', [
     { icon: 'folder', label: 'De uma pasta', hint: 'A pasta com a DLL/ASI (ou com as pastas mods e plugins)', go: () => scanMods({ pick: 'folder' }, 'Mods da pasta') },
@@ -1531,6 +1586,7 @@ async function boot() {
     setState(d.state);
     tabFromHash();
     if (!mods().length) scanBuildsQuietly();
+    checkModUpdates(false);
   }
 }
 boot();

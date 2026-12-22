@@ -5200,6 +5200,93 @@ impl SaveSwitcher {
         Ok(dir)
     }
 
+    /// Os mods com página conhecida que estão em alguma build, com a versão instalada e a mais nova.
+    pub fn check_mod_updates(&self) -> Vec<Value> {
+        use crate::mod_updates as upd;
+        let cfg = self.store.get_config();
+        let mut items = Vec::new();
+        for s in upd::SOURCES {
+            let places: Vec<_> = cfg
+                .launchers
+                .iter()
+                .filter(|l| !l.launcher_dir.trim().is_empty())
+                .filter_map(|l| upd::installed(Path::new(l.launcher_dir.trim()), s).map(|v| (l, v)))
+                .collect();
+            if places.is_empty() {
+                continue;
+            }
+            let latest = upd::latest(s);
+            if let Err(e) = &latest {
+                self.logger.info("MOD_UPDATE_CHECK_FAILED", &format!("{}: {}", s.name, e), None);
+            }
+            for (l, have) in places {
+                let (status, newest, error) = match (&latest, &have) {
+                    (Err(e), _) => ("error", None, Some(e.clone())),
+                    (Ok(r), Some(v)) if upd::compare(v, r.version()).is_ge() => ("current", Some(r), None),
+                    (Ok(r), _) => ("update", Some(r), None),
+                };
+                items.push(json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "repo": s.repo,
+                    "launcherId": l.id,
+                    "launcherName": l.name,
+                    "installed": have,
+                    "latest": newest.map(|r| r.version()),
+                    "publishedAt": newest.map(|r| r.published_at.clone()),
+                    "status": status,
+                    "error": error
+                }));
+            }
+        }
+        items
+    }
+
+    pub fn install_mod_update(&self, input: &Value) -> Result<Value, AppError> {
+        use crate::mod_updates as upd;
+        let fail = |e: String| {
+            AppError::new("ERR_MOD_UPDATE", "Não deu pra atualizar o mod", e)
+                .with_suggestion("O mod continua como estava. Confira a internet, feche o jogo e tente de novo.")
+        };
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let s = upd::source(&text("id")).ok_or_else(|| fail("Não conheço esse mod.".into()))?;
+        let cfg = self.store.get_config();
+        let launcher_id = text("launcherId");
+        let l = cfg.launchers.iter().find(|l| l.id == launcher_id).ok_or_else(|| fail("Essa build não está cadastrada.".into()))?;
+        let build = PathBuf::from(l.launcher_dir.trim());
+        let before = upd::installed(&build, s).ok_or_else(|| fail(format!("O {} não está nessa build.", s.name)))?;
+        self.fail_if_game_running(&cfg)?;
+
+        let tmp = self.store.data_dir.join("tmp").join(format!("mod-update-{}", random_hex(6)));
+        let result = (|| {
+            let release = upd::latest(s).map_err(fail)?;
+            let zip = upd::download(s, &release, &tmp).map_err(fail)?;
+            let unpacked = tmp.join("files");
+            extract_zip_safe(&zip, &unpacked)?;
+            let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.fail_if_game_running(&cfg)?;
+            let done = upd::install(s, &unpacked, &build).map_err(fail)?;
+            // A DLL da biblioteca é a que vale no Jogar: sem isto a versão antiga voltaria.
+            let slot = crate::mods::slot_dir(&build, "plugins");
+            let stem = s.binary.split('.').next().unwrap_or("").to_lowercase();
+            let key = format!("plugins:{}", stem);
+            if crate::mods::list(&self.store.data_dir).iter().any(|m| m.key == key) {
+                if let Some(c) = crate::mods::scan_slot(&slot, "plugins").into_iter().find(|c| c.key == key) {
+                    crate::mods::import(&self.store.data_dir, &c, None, &l.name).map_err(Self::mods_error)?;
+                }
+            }
+            Ok::<_, AppError>(done)
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        let (version, files) = result?;
+        self.logger.info(
+            "MOD_UPDATED",
+            &format!("{} {} -> {} em \"{}\" ({} arquivo(s)).", s.name, before.as_deref().unwrap_or("?"), version, l.name, files),
+            None,
+        );
+        Ok(json!({ "name": s.name, "launcherName": l.name, "from": before, "to": version, "files": files }))
+    }
+
     /// Pede pro jogo fechar, como o X da janela (sem matar o processo).
     pub fn close_game(&self) -> Result<Value, AppError> {
         let cfg = self.store.get_config();

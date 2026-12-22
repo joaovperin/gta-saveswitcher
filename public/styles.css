@@ -112,6 +112,7 @@ body.has-gamepad span.pad-only, body.has-gamepad kbd.pad-only { display: inline-
 .tab:hover { color: var(--text); background: var(--panel); }
 .tab.active { color: var(--text); }
 .tab em { font-style: normal; font-size: 11px; color: var(--faint); font-weight: 600; }
+.tab em.has-update::after { content: ""; display: inline-block; width: 7px; height: 7px; margin-left: 4px; border-radius: 50%; background: var(--warn); }
 .tab.active em { color: var(--accent); }
 .tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 8px var(--warn); }
 .tab-ink {
@@ -522,6 +523,7 @@ input.deck-in, select.deck-in { width: 170px; flex: none; }
   border: 1px solid color-mix(in srgb, var(--g) 30%, transparent);
 }
 .mod-main { min-width: 0; }
+.mods-sub { margin: 26px 0 10px; font: 800 16px/1.2 var(--display); }
 .mod-main b { font: 700 15px/1.2 var(--display); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mod-main small { color: var(--muted); font-size: 12px; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
