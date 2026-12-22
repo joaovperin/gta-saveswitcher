@@ -5,7 +5,7 @@
 //! aparece nela. Se nenhum aparece (versão modificada, por exemplo), só avisamos qual é a última.
 //!
 //! O Kerosene e o Mirror Styles (SOURCES) têm receita própria, porque o pacote deles traz
-//! arquivos fora da pasta do mod. Os outros usam install_any.
+//! arquivos fora da pasta do mod. Os outros usam prepare_any.
 //!
 //! Atualizar copia só os arquivos do mod pra pasta do VISE. O que vem junto no pacote e pisaria
 //! no VISE (ViceHook.dll, xinput1_4.dll, o atualizador do Kerosene) fica de fora, e o que é
@@ -192,12 +192,14 @@ fn names_version(bytes: &[u8], v: &str) -> bool {
 
 /// A release mais nova cujo número aparece na DLL/ASI.
 pub fn version_among(bytes: &[u8], releases: &[Release]) -> Option<String> {
-    releases
+    let mut numbers: Vec<&str> = releases
         .iter()
         .map(|r| r.version())
-        .filter(|v| v.contains('.') && v.starts_with(|c: char| c.is_ascii_digit()) && names_version(bytes, v))
-        .max_by(|a, b| compare(a, b))
-        .map(str::to_string)
+        .filter(|v| v.contains('.') && v.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    // Da mais nova pra mais antiga: um mod em dia é resolvido na primeira leitura.
+    numbers.sort_by(|a, b| compare(b, a));
+    numbers.into_iter().find(|v| names_version(bytes, v)).map(str::to_string)
 }
 
 /// A última versão publicada; prévia só se não houver outra.
@@ -211,12 +213,14 @@ pub fn newest(releases: &[Release]) -> Option<&Release> {
     best(false).or_else(|| best(true))
 }
 
+#[cfg(test)]
 fn binary_path(build: &Path, s: &Source) -> PathBuf {
     mods::slot_dir(build, "plugins").join(s.binary)
 }
 
 /// None: não está nessa build. Some(None): está, mas não deu pra ler a versão.
-pub fn installed(build: &Path, s: &Source) -> Option<Option<String>> {
+#[cfg(test)]
+fn installed(build: &Path, s: &Source) -> Option<Option<String>> {
     let p = binary_path(build, s);
     if !p.is_file() {
         return None;
@@ -224,13 +228,22 @@ pub fn installed(build: &Path, s: &Source) -> Option<Option<String>> {
     Some(fs::read(p).ok().and_then(|b| version_in(&b, s.marker)))
 }
 
-/// A versão que está na build, pela receita ou pelos números das releases.
-pub fn installed_version(build: &Path, c: &mods::Candidate, recipe: Option<&Source>, releases: &[Release]) -> Option<String> {
-    if let Some(s) = recipe {
-        return installed(build, s).flatten();
+/// A versão da DLL/ASI numa pasta, pela receita ou pelos números das releases.
+pub fn version_of(dir: &Path, binary: &str, recipe: Option<&Source>, releases: &[Release]) -> Option<String> {
+    let bytes = fs::read(dir.join(binary)).ok()?;
+    match recipe {
+        Some(s) => version_in(&bytes, s.marker),
+        None => version_among(&bytes, releases),
     }
-    let bytes = fs::read(Path::new(&c.dir).join(c.binaries.first()?)).ok()?;
-    version_among(&bytes, releases)
+}
+
+/// "update", "current" ou "unknown" (modificado ou sem número: não dá pra comparar nem trocar).
+pub fn state_of(have: Option<&str>, newest: &Release, has_recipe: bool) -> &'static str {
+    match have {
+        Some(v) if compare(v, newest.version()).is_ge() => "current",
+        None if !has_recipe => "unknown",
+        _ => "update",
+    }
 }
 
 fn parse(v: &str) -> (Vec<u64>, &str) {
@@ -254,7 +267,7 @@ pub fn compare(a: &str, b: &str) -> Ordering {
 
 // ---------------------------------------------------------------- rede (curl.exe do Windows)
 
-fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
+pub fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let exe = std::env::var_os("SystemRoot")
         .map(|r| PathBuf::from(r).join("System32").join("curl.exe"))
         .filter(|p| p.is_file())
@@ -302,7 +315,7 @@ fn pick_asset<'a>(s: &Source, r: &'a Release) -> Result<(&'a Asset, String), Str
 }
 
 /// Só vale arquivo da página do próprio mod e com SHA-256 publicado.
-fn checked<'a>(repo: &str, a: &'a Asset) -> Result<(&'a Asset, String), String> {
+pub fn checked<'a>(repo: &str, a: &'a Asset) -> Result<(&'a Asset, String), String> {
     let base = format!("https://github.com/{repo}/releases/download/").to_lowercase();
     if !a.browser_download_url.to_lowercase().starts_with(&base) {
         return Err("O endereço do download não é o da página do mod.".into());
@@ -331,6 +344,30 @@ fn pick_any<'a>(repo: &str, binary: &str, r: &'a Release) -> Result<(&'a Asset, 
     checked(repo, a)
 }
 
+pub enum Pick<'a> {
+    One(&'a Asset, String),
+    /// Mais de um serve: os nomes, pra pessoa escolher.
+    Many(Vec<String>),
+}
+
+/// O arquivo de um mod que ainda não está na biblioteca.
+pub fn pick_new<'a>(repo: &str, r: &'a Release, wanted: Option<&str>) -> Result<Pick<'a>, String> {
+    if let Some(s) = SOURCES.iter().find(|s| s.repo.eq_ignore_ascii_case(repo)) {
+        return pick_asset(s, r).map(|(a, sha)| Pick::One(a, sha));
+    }
+    let usable: Vec<&Asset> = r
+        .assets
+        .iter()
+        .filter(|a| [".zip", ".dll", ".asi"].iter().any(|e| a.name.to_lowercase().ends_with(e)))
+        .filter(|a| wanted.map_or(true, |w| a.name == w))
+        .collect();
+    match usable[..] {
+        [] => Err(format!("A versão {} não tem um .zip, .dll ou .asi pra baixar. Veja na página do mod.", r.version())),
+        [a] => checked(repo, a).map(|(a, sha)| Pick::One(a, sha)),
+        _ => Ok(Pick::Many(usable.iter().map(|a| a.name.clone()).collect())),
+    }
+}
+
 pub fn download(s: &Source, r: &Release, dir: &Path) -> Result<PathBuf, String> {
     let (asset, want) = pick_asset(s, r)?;
     fetch(asset, &want, dir)
@@ -342,7 +379,7 @@ pub fn download_any(repo: &str, binary: &str, r: &Release, dir: &Path) -> Result
 }
 
 /// Baixa o arquivo da release e confere com o SHA-256 que o GitHub publica.
-fn fetch(asset: &Asset, want: &str, dir: &Path) -> Result<PathBuf, String> {
+pub fn fetch(asset: &Asset, want: &str, dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let zip = dir.join(if asset.name.to_lowercase().ends_with(".zip") { "pacote.zip" } else { "pacote.bin" });
     curl(&["--max-time", "300", "-o", &zip.to_string_lossy(), &asset.browser_download_url])?;
@@ -417,9 +454,25 @@ fn rel_of(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-/// Troca os arquivos do mod na build. Se algo falhar no meio, volta tudo como estava.
-/// Devolve (versão instalada, quantos arquivos mudaram).
-pub fn install(s: &Source, unpacked: &Path, build: &Path) -> Result<(String, usize), String> {
+/// Uma troca já conferida, que ainda não mexeu em nada.
+#[derive(Debug)]
+pub struct Ready {
+    build: PathBuf,
+    label: String,
+    files: Vec<(PathBuf, PathBuf, String)>,
+    pub version: String,
+}
+
+impl Ready {
+    /// Troca os arquivos. Se algo falhar no meio, volta tudo como estava.
+    /// Devolve quantos arquivos mudaram.
+    pub fn commit(&self) -> Result<usize, String> {
+        swap(&self.build, &self.label, &self.files)
+    }
+}
+
+/// Separa e confere os arquivos de um mod com receita pra uma build.
+pub fn prepare(s: &Source, unpacked: &Path, build: &Path) -> Result<Ready, String> {
     let plugins = mods::slot_dir(build, "plugins");
     let home = plugins.parent().ok_or("Não achei a pasta do VISE nesta build.")?.to_path_buf();
     if !home.join("vise_core.dll").is_file() {
@@ -443,8 +496,7 @@ pub fn install(s: &Source, unpacked: &Path, build: &Path) -> Result<(String, usi
             (src, dst, rel)
         })
         .collect();
-    let n = swap(build, s.id, &moves)?;
-    Ok((version, n))
+    Ok(Ready { build: build.to_path_buf(), label: s.id.into(), files: moves, version })
 }
 
 fn fits_vise(plugin: &[u8], home: &Path, version: &str) -> Result<(), String> {
@@ -459,9 +511,35 @@ fn fits_vise(plugin: &[u8], home: &Path, version: &str) -> Result<(), String> {
     ))
 }
 
-/// Atualiza um mod sem receita: a DLL/ASI e o que mora com ela na mesma pasta do pacote.
-/// Config que já existe na build não é trocada. Devolve quantos arquivos mudaram.
-pub fn install_any(key: &str, binary: &str, version: &str, unpacked: &Path, build: &Path) -> Result<usize, String> {
+/// A pasta de uma DLL/ASI do pacote vem junto com scripts do VISE?
+fn brings_scripts(from: &Path, unpacked: &Path) -> bool {
+    let beside = [Some(from), from.parent().filter(|p| p.starts_with(unpacked))];
+    beside.into_iter().flatten().any(|d| !all_files(&d.join("scripts")).is_empty())
+}
+
+/// Põe em `out` o que a biblioteca pode guardar de um pacote baixado: pastas mods/plugins.
+pub fn library_layout(repo: &str, unpacked: &Path, out: &Path) -> Result<(), String> {
+    let refuse = || "Esse mod também traz scripts do VISE, que a biblioteca não guarda. Instale na build pela página do mod.".to_string();
+    if let Some(s) = SOURCES.iter().find(|s| s.repo.eq_ignore_ascii_case(repo)) {
+        let files = plan(s, unpacked);
+        if files.is_empty() {
+            return Err(format!("O pacote não tem o {} onde eu esperava.", s.binary));
+        }
+        if files.iter().any(|(_, rel)| !rel.starts_with("plugins/")) {
+            return Err(refuse());
+        }
+        return files.iter().try_for_each(|(src, rel)| mods::copy_tree(src, &out.join(rel)));
+    }
+    let asi = all_files(unpacked).into_iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi")));
+    if asi.is_some_and(|p| brings_scripts(p.parent().unwrap_or(unpacked), unpacked)) {
+        return Err(refuse());
+    }
+    mods::copy_tree(unpacked, out)
+}
+
+/// Separa e confere os arquivos de um mod sem receita: a DLL/ASI e o que mora com ela na mesma
+/// pasta do pacote. Config que já existe na build fica de fora.
+pub fn prepare_any(key: &str, binary: &str, version: &str, unpacked: &Path, build: &Path) -> Result<Ready, String> {
     let slot = key.split(':').next().unwrap_or("mods");
     let new = all_files(unpacked)
         .into_iter()
@@ -476,8 +554,7 @@ pub fn install_any(key: &str, binary: &str, version: &str, unpacked: &Path, buil
         return Err(format!("O {binary} do pacote não diz que é a versão {version}, então não instalei."));
     }
     let from = new.parent().unwrap_or(unpacked);
-    let beside = [Some(from), from.parent().filter(|p| p.starts_with(unpacked))];
-    if slot == "plugins" && beside.into_iter().flatten().any(|d| !all_files(&d.join("scripts")).is_empty()) {
+    if slot == "plugins" && brings_scripts(from, unpacked) {
         return Err(format!("A versão {version} também traz scripts do VISE, que eu não sei instalar sozinho. Baixe pela página do mod."));
     }
     let to = mods::slot_dir(build, slot);
@@ -495,16 +572,12 @@ pub fn install_any(key: &str, binary: &str, version: &str, unpacked: &Path, buil
         for src in files {
             let rel = rel_of(from, &src);
             let dst = to.join(&rel);
-            let config = src
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .is_some_and(|e| matches!(e.as_str(), "ini" | "json" | "toml" | "cfg"));
-            if !(config && dst.exists()) {
+            if !(mods::is_config(&src) && dst.exists()) {
                 moves.push((src, dst, format!("{slot}/{rel}")));
             }
         }
     }
-    swap(build, &key.replace(':', "-"), &moves)
+    Ok(Ready { build: build.to_path_buf(), label: key.replace(':', "-"), files: moves, version: version.to_string() })
 }
 
 /// Copia (origem, destino, nome no backup). O que é trocado vai antes pro backup da build e, se
@@ -767,6 +840,14 @@ mod tests {
         assert!(pick_asset(k, &rel("https://example.com/a.zip", Some("sha256:ab"))).is_err());
     }
 
+    fn install(s: &Source, unpacked: &Path, build: &Path) -> Result<(String, usize), String> {
+        let r = prepare(s, unpacked, build)?;
+        r.commit().map(|n| (r.version.clone(), n))
+    }
+    fn install_any(key: &str, binary: &str, version: &str, unpacked: &Path, build: &Path) -> Result<usize, String> {
+        prepare_any(key, binary, version, unpacked, build)?.commit()
+    }
+
     // ---- qualquer mod com repositório
 
     fn release(repo: &str, tag: &str, assets: &[&str]) -> Release {
@@ -863,6 +944,65 @@ mod tests {
         let kept = all_files(&b.join(mods::BACKUP_DIR));
         assert_eq!(kept.len(), 1);
         assert_eq!(fs::read_to_string(&kept[0]).unwrap(), "Rain 1.0.0\0");
+    }
+
+    #[test]
+    fn a_mod_is_only_behind_when_we_know_its_version() {
+        let r = release("a/b", "v1.2.0", &[]);
+        assert_eq!(state_of(Some("1.2.0"), &r, false), "current");
+        assert_eq!(state_of(Some("1.3.0"), &r, false), "current");
+        assert_eq!(state_of(Some("1.1.9"), &r, false), "update");
+        assert_eq!(state_of(None, &r, false), "unknown");
+        // Com receita própria dá pra atualizar mesmo sem ler a versão.
+        assert_eq!(state_of(None, &r, true), "update");
+    }
+
+    #[test]
+    fn a_package_that_does_not_fit_changes_nothing_until_committed() {
+        let t = temp("ready");
+        let b = t.0.join("vodka");
+        put(&b.join("mods/Rain.dll"), "Rain 1.0.0\0");
+        put(&t.0.join("zip/mods/Rain.dll"), "Rain 1.1.0\0");
+        let ready = prepare_any("mods:rain", "Rain.dll", "1.1.0", &t.0.join("zip"), &b).unwrap();
+        assert_eq!(read(b.join("mods/Rain.dll")), "Rain 1.0.0\0");
+        assert_eq!(ready.commit().unwrap(), 1);
+        assert_eq!(read(b.join("mods/Rain.dll")), "Rain 1.1.0\0");
+    }
+
+    #[test]
+    fn adding_from_github_asks_when_there_is_more_than_one_file() {
+        let pick = |names: &[&str], wanted: Option<&str>| match pick_new("a/b", &release("a/b", "v1", names), wanted) {
+            Ok(Pick::One(a, _)) => a.name.clone(),
+            Ok(Pick::Many(v)) => format!("? {}", v.join(" ")),
+            Err(e) => format!("! {e}"),
+        };
+        assert_eq!(pick(&["Rain-1.zip", "source.tar.gz", "Rain.pdb"], None), "Rain-1.zip");
+        assert_eq!(pick(&["Rain.dll"], None), "Rain.dll");
+        assert_eq!(pick(&["a.zip", "b.ASI", "c.txt"], None), "? a.zip b.ASI");
+        assert_eq!(pick(&["a.zip", "b.ASI"], Some("b.ASI")), "b.ASI");
+        assert!(pick(&["a.zip"], Some("c.zip")).starts_with('!'));
+        assert!(pick(&["a.7z"], None).starts_with('!'));
+    }
+
+    #[test]
+    fn a_known_package_is_sorted_out_before_going_to_the_library() {
+        let t = temp("tolib");
+        kerosene_zip(&t.0.join("zip"));
+        let k = source("kerosene").unwrap();
+        library_layout("ACDevkit/Kerosene", &t.0.join("zip"), &t.0.join("out")).unwrap();
+        let found = mods::scan_source(&t.0.join("out"));
+        assert_eq!(found.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["plugins:kerosene"]);
+        assert!(!t.0.join("out/plugins/Kerosene/update.bat").exists());
+        assert_eq!(version_of(Path::new(&found[0].dir), k.binary, Some(k), &[]).as_deref(), Some("0.14.5-alpha"));
+
+        // Um pacote com scripts do VISE não cabe na biblioteca, que só guarda mods e plugins.
+        put(&t.0.join("m/plugins/mirror.asi"), "Mirror Styles 1.0.2 loaded");
+        put(&t.0.join("m/scripts/mirror_tracker.luau"), "s");
+        assert!(library_layout("Vausito/mirror-styles", &t.0.join("m"), &t.0.join("o2")).unwrap_err().contains("scripts"));
+        assert!(library_layout("quem/sabe", &t.0.join("m"), &t.0.join("o3")).unwrap_err().contains("scripts"));
+        put(&t.0.join("n/Rain.dll"), "x");
+        library_layout("quem/sabe", &t.0.join("n"), &t.0.join("o4")).unwrap();
+        assert_eq!(mods::scan_source(&t.0.join("o4"))[0].key, "mods:rain");
     }
 
     #[test]

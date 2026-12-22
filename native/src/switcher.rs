@@ -4928,6 +4928,12 @@ impl SaveSwitcher {
         let data = &self.store.data_dir;
         let build = cfg.launcher_dir.trim();
         let build_ok = !build.is_empty() && Path::new(build).is_dir();
+        let dirs: Vec<(&str, &Path)> = cfg
+            .launchers
+            .iter()
+            .map(|l| (l.id.as_str(), Path::new(l.launcher_dir.trim())))
+            .filter(|(_, d)| !d.as_os_str().is_empty() && d.is_dir())
+            .collect();
         let list: Vec<Value> = library
             .iter()
             .map(|m| {
@@ -4938,6 +4944,14 @@ impl SaveSwitcher {
                     .filter(|r| crate::mods::is_binary(r))
                     .map(|r| r.to_string_lossy().to_string())
                     .collect();
+                let present_in: Vec<&str> = dirs
+                    .iter()
+                    .filter(|(_, d)| {
+                        let slot = crate::mods::slot_dir(d, &m.slot);
+                        binaries.iter().any(|b| slot.join(b).is_file())
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
                 json!({
                     "id": m.id,
                     "name": m.name,
@@ -4947,6 +4961,8 @@ impl SaveSwitcher {
                     "defaultOn": m.default_on,
                     "source": m.source,
                     "repo": crate::mod_updates::repo_of(&m.key, m.repo.as_deref()),
+                    "builds": m.builds,
+                    "presentIn": present_in,
                     "addedAt": m.added_at,
                     "updatedAt": m.updated_at,
                     "fileCount": files,
@@ -4963,7 +4979,8 @@ impl SaveSwitcher {
         json!(list)
     }
 
-    fn profile_mod_plan(&self, profile_id: &str) -> Vec<(crate::mods::ModMeta, bool)> {
+    /// O que o perfil quer numa build. Um mod que não é pra essa build conta como desligado.
+    fn profile_mod_plan(&self, profile_id: &str, launcher_id: Option<&str>) -> Vec<(crate::mods::ModMeta, bool)> {
         let chosen = self
             .store
             .get_profile_raw(profile_id)
@@ -4973,14 +4990,15 @@ impl SaveSwitcher {
             .into_iter()
             .map(|m| {
                 let on = chosen.get(&m.id).copied().unwrap_or(m.default_on);
-                (m, on)
+                let fits = launcher_id.map_or(true, |id| m.goes_to(id));
+                (m, on && fits)
             })
             .collect()
     }
 
     /// Deixa a build ativa com os mods do perfil. Com o jogo aberto não mexe em nada.
     fn apply_mods_unlocked(&self, cfg: &AppConfig, profile_id: &str, fail_if_running: bool) -> Result<Option<String>, AppError> {
-        let plan = self.profile_mod_plan(profile_id);
+        let plan = self.profile_mod_plan(profile_id, cfg.selected_launcher_id.as_deref());
         if plan.is_empty() {
             return Ok(None);
         }
@@ -5005,20 +5023,30 @@ impl SaveSwitcher {
         Ok(Some(step))
     }
 
-    /// Os mods das builds cadastradas (ou de uma pasta / .zip), juntos por mod.
+    /// Os mods das builds cadastradas (ou de uma pasta / .zip / repositório), juntos por mod.
     pub fn scan_mods(&self, input: &Value) -> Result<Value, AppError> {
         let data = &self.store.data_dir;
         let library = crate::mods::list(data);
         let mut found: Vec<(Option<&LauncherProfile>, crate::mods::Candidate)> = Vec::new();
         let cfg = self.store.get_config();
 
+        let github = Self::repo_input(input)?.filter(|r| !r.is_empty());
         let source_path = input.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-        if !source_path.is_empty() {
+        let mut from = "Pasta escolhida".to_string();
+        if github.is_some() || !source_path.is_empty() {
+            // O que chegou antes já foi copiado pra biblioteca (ou a pessoa desistiu).
+            let arriving = crate::mods::library_dir(data).join(".chegando");
+            let _ = fs::remove_dir_all(&arriving);
+            let dest = arriving.join(Utc::now().format("%Y%m%d-%H%M%S").to_string());
             let mut dir = PathBuf::from(source_path);
-            if dir.is_file() && dir.extension().map(|e| e.to_string_lossy().to_lowercase()) == Some("zip".into()) {
-                let dest = crate::mods::library_dir(data)
-                    .join(".chegando")
-                    .join(Utc::now().format("%Y%m%d-%H%M%S").to_string());
+            if let Some(repo) = &github {
+                let wanted = input.get("asset").and_then(|v| v.as_str());
+                match self.fetch_mod(repo, wanted, &dest)? {
+                    Ok(version) => from = format!("{repo} {version}"),
+                    Err(names) => return Ok(json!({ "repo": repo, "choose": names })),
+                }
+                dir = dest;
+            } else if dir.is_file() && dir.extension().map(|e| e.to_string_lossy().to_lowercase()) == Some("zip".into()) {
                 extract_zip_safe(&dir, &dest)?;
                 dir = dest;
             }
@@ -5044,7 +5072,7 @@ impl SaveSwitcher {
         for (l, c) in &found {
             let place = json!({
                 "launcherId": l.map(|l| l.id.clone()),
-                "launcherName": l.map(|l| l.name.clone()).unwrap_or_else(|| "Pasta escolhida".into()),
+                "launcherName": l.map(|l| l.name.clone()).unwrap_or_else(|| from.clone()),
                 "dir": c.dir,
                 "entries": c.entries,
                 "binaries": c.binaries,
@@ -5063,7 +5091,9 @@ impl SaveSwitcher {
             .map(|(key, mut places, name, slot)| {
                 places.sort_by_key(|p| -(p.get("newestMs").and_then(|v| v.as_i64()).unwrap_or(0)));
                 let lib = library.iter().find(|m| m.key == key);
-                let repo = crate::mod_updates::repo_of(&key, lib.and_then(|m| m.repo.as_deref()));
+                let repo = github
+                    .clone()
+                    .unwrap_or_else(|| crate::mod_updates::repo_of(&key, lib.and_then(|m| m.repo.as_deref())));
                 let lib_fp = lib.map(|m| crate::mods::library_fingerprint(data, m));
                 let versions = {
                     let mut fps: Vec<&str> = places.iter().filter_map(|p| p.get("fingerprint").and_then(|v| v.as_str())).collect();
@@ -5072,6 +5102,8 @@ impl SaveSwitcher {
                     fps.len()
                 };
                 json!({
+                    "fromVise": key.starts_with("plugins:vise-"),
+                    "builds": lib.and_then(|m| m.builds.clone()),
                     "key": key,
                     "name": lib.map(|m| m.name.clone()).unwrap_or(name),
                     "slot": slot,
@@ -5100,9 +5132,26 @@ impl SaveSwitcher {
         let source = input.get("sourceLabel").and_then(|v| v.as_str()).unwrap_or(&dir).to_string();
         let name = input.get("name").and_then(|v| v.as_str());
         let repo = Self::repo_input(input)?;
-        let mut m = crate::mods::import(&self.store.data_dir, &cand, name, &source).map_err(Self::mods_error)?;
-        if repo.is_some() {
-            m.repo = Self::unless_known(&m.key, repo);
+        let builds = self.builds_input(input);
+        // Um download traz a config de fábrica. Se o mod já está em uso, vale a de lá.
+        let places = self.mod_places(&self.store.get_config());
+        let settings = if places.iter().any(|(_, c)| Path::new(&c.dir) == Path::new(&cand.dir)) {
+            None
+        } else {
+            crate::mods::list(&self.store.data_dir)
+                .iter()
+                .find(|m| m.key == key)
+                .and_then(|m| self.library_candidate(m))
+                .or_else(|| places.into_iter().map(|(_, c)| c).filter(|c| c.key == key).max_by_key(|c| c.newest_ms))
+        };
+        let mut m = crate::mods::import(&self.store.data_dir, &cand, name, &source, settings.as_ref()).map_err(Self::mods_error)?;
+        if repo.is_some() || builds.is_some() {
+            if repo.is_some() {
+                m.repo = Self::unless_known(&m.key, repo);
+            }
+            if let Some(b) = builds {
+                m.builds = b;
+            }
             crate::mods::save(&self.store.data_dir, &m).map_err(Self::mods_error)?;
         }
         self.logger.info("MOD_IMPORTED", &format!("Mod \"{}\" na biblioteca (de {}).", m.name, source), None);
@@ -5128,9 +5177,34 @@ impl SaveSwitcher {
         if let Some(r) = Self::repo_input(input)? {
             m.repo = Self::unless_known(&m.key, Some(r));
         }
+        let moved = self.builds_input(input).filter(|b| *b != m.builds);
+        if let Some(b) = &moved {
+            m.builds = b.clone();
+        }
         m.updated_at = Utc::now().to_rfc3339();
         crate::mods::save(&self.store.data_dir, &m).map_err(Self::mods_error)?;
+        if moved.is_some() {
+            // Como ao ligar e desligar: a build em uso já muda, se der. Senão, muda no próximo Jogar.
+            let cfg = self.store.get_config();
+            if let Some(pid) = &cfg.selected_profile_id {
+                if let Err(e) = self.apply_mods_unlocked(&cfg, pid, false) {
+                    self.logger.info("MODS_APPLY_LATER", &e.payload.message, None);
+                }
+            }
+        }
         Ok(m)
+    }
+
+    /// O campo "builds" que veio da tela. None: não veio. Some(None): em todas.
+    fn builds_input(&self, input: &Value) -> Option<Option<Vec<String>>> {
+        let ids = input.get("builds")?;
+        let known = self.store.get_config().launchers;
+        let ids: Vec<String> = known
+            .iter()
+            .filter(|l| ids.as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(l.id.as_str()))))
+            .map(|l| l.id.clone())
+            .collect();
+        Some(if ids.is_empty() { None } else { Some(ids) })
     }
 
     /// Tira o mod de todas as builds e da biblioteca (os arquivos vão para mods\.antigos).
@@ -5211,25 +5285,41 @@ impl SaveSwitcher {
         Ok(dir)
     }
 
-    /// Todos os mods que estão em alguma build, com a versão instalada e a mais nova do GitHub.
-    /// Os plugins do próprio VISE ficam de fora: vêm e se atualizam com ele.
-    pub fn check_mod_updates(&self) -> Vec<Value> {
-        use crate::mod_updates as upd;
-        let cfg = self.store.get_config();
-        let library = crate::mods::list(&self.store.data_dir);
-        let mut found: Vec<(&LauncherProfile, crate::mods::Candidate, String)> = Vec::new();
+    /// Onde um mod está nas builds.
+    fn mod_places(&self, cfg: &AppConfig) -> Vec<(LauncherProfile, crate::mods::Candidate)> {
+        let mut out = Vec::new();
         for l in &cfg.launchers {
             let d = l.launcher_dir.trim();
             if d.is_empty() || !Path::new(d).is_dir() {
                 continue;
             }
-            for c in crate::mods::scan_build(Path::new(d)) {
-                if c.key.starts_with("plugins:vise-") {
-                    continue;
-                }
-                let chosen = library.iter().find(|m| m.key == c.key).and_then(|m| m.repo.as_deref());
-                let repo = upd::repo_of(&c.key, chosen);
-                found.push((l, c, repo));
+            out.extend(crate::mods::scan_build(Path::new(d)).into_iter().map(|c| (l.clone(), c)));
+        }
+        out
+    }
+
+    /// A cópia da biblioteca, vista como a pasta mods/plugins de uma build.
+    fn library_candidate(&self, m: &crate::mods::ModMeta) -> Option<crate::mods::Candidate> {
+        let dir = crate::mods::files_dir(&self.store.data_dir, &m.id);
+        crate::mods::scan_slot(&dir, &m.slot).into_iter().find(|c| c.key == m.key)
+    }
+
+    /// Todos os mods, um item cada, com a versão que vale e a mais nova do GitHub. Pra um mod da
+    /// biblioteca a versão que vale é a dela (é a que vai pras builds); pros outros, a mais antiga
+    /// que está numa build. Os plugins do próprio VISE ficam de fora: vêm e se atualizam com ele.
+    pub fn check_mod_updates(&self) -> Vec<Value> {
+        use crate::mod_updates as upd;
+        let cfg = self.store.get_config();
+        let library = crate::mods::list(&self.store.data_dir);
+        let places = self.mod_places(&cfg);
+        // (chave, da biblioteca, repositório)
+        let mut found: Vec<(String, Option<&crate::mods::ModMeta>, String)> = library
+            .iter()
+            .map(|m| (m.key.clone(), Some(m), upd::repo_of(&m.key, m.repo.as_deref())))
+            .collect();
+        for (_, c) in &places {
+            if !c.key.starts_with("plugins:vise-") && !found.iter().any(|(k, _, _)| *k == c.key) {
+                found.push((c.key.clone(), None, upd::repo_of(&c.key, None)));
             }
         }
         let mut repos: Vec<&str> = found.iter().map(|(_, _, r)| r.as_str()).filter(|r| !r.is_empty()).collect();
@@ -5249,47 +5339,56 @@ impl SaveSwitcher {
         }
 
         let mut items: Vec<Value> = Vec::new();
-        for (l, c, repo) in &found {
-            let lib = library.iter().find(|m| m.key == c.key);
-            let recipe = upd::recipe(&c.key, repo);
+        for (key, lib, repo) in &found {
+            let recipe = upd::recipe(key, repo);
+            let answer = answers.get(repo.as_str());
+            let list: &[upd::Release] = match answer {
+                Some(Ok(l)) => l,
+                _ => &[],
+            };
+            let here: Vec<(&LauncherProfile, Option<String>)> = places
+                .iter()
+                .filter(|(_, c)| c.key == *key)
+                .map(|(l, c)| (l, Self::candidate_version(c, recipe, list)))
+                .collect();
+            let have = match lib {
+                Some(m) => self.library_candidate(m).and_then(|c| Self::candidate_version(&c, recipe, list)),
+                None => Self::oldest(here.iter().filter_map(|(_, v)| v.clone())),
+            };
+            let newest = upd::newest(list);
+            let (status, error) = match (answer, newest) {
+                (None, _) => ("norepo", None),
+                (Some(Err(e)), _) => ("error", Some(e.clone())),
+                (_, Some(r)) => (upd::state_of(have.as_deref(), r, recipe.is_some()), None),
+                (_, None) => ("error", Some("Não achei nenhuma versão publicada.".into())),
+            };
             let name = lib
                 .map(|m| m.name.clone())
                 .or_else(|| recipe.map(|s| s.name.to_string()))
-                .unwrap_or_else(|| c.name.clone());
-            let build = Path::new(l.launcher_dir.trim());
-            let mut have = None;
-            let (status, newest, error) = match answers.get(repo.as_str()) {
-                None => ("norepo", None, None),
-                Some(Err(e)) => {
-                    have = recipe.and_then(|s| upd::installed(build, s)).flatten();
-                    ("error", None, Some(e.clone()))
-                }
-                Some(Ok(list)) => {
-                    have = upd::installed_version(build, c, recipe, list);
-                    let newest = upd::newest(list);
-                    let status = match (&have, newest) {
-                        (Some(v), Some(r)) if upd::compare(v, r.version()).is_ge() => "current",
-                        (None, _) if recipe.is_none() => "unknown",
-                        _ => "update",
-                    };
-                    (status, newest, None)
-                }
-            };
+                .or_else(|| places.iter().find(|(_, c)| c.key == *key).map(|(_, c)| c.name.clone()))
+                .unwrap_or_else(|| key.clone());
             items.push(json!({
-                "key": c.key,
+                "key": key,
                 "name": name,
                 "repo": repo,
                 "libraryId": lib.map(|m| m.id.clone()),
-                "launcherId": l.id,
-                "launcherName": l.name,
                 "installed": have,
                 "latest": newest.map(|r| r.version()),
                 "publishedAt": newest.map(|r| r.published_at.clone()),
                 "status": status,
-                "error": error
+                "error": error,
+                "places": here.iter().map(|(l, v)| json!({ "launcherId": l.id, "launcherName": l.name, "version": v })).collect::<Vec<_>>()
             }));
         }
         items
+    }
+
+    fn candidate_version(c: &crate::mods::Candidate, recipe: Option<&crate::mod_updates::Source>, list: &[crate::mod_updates::Release]) -> Option<String> {
+        crate::mod_updates::version_of(Path::new(&c.dir), c.binaries.first()?, recipe, list)
+    }
+
+    fn oldest(versions: impl Iterator<Item = String>) -> Option<String> {
+        versions.min_by(|a, b| crate::mod_updates::compare(a, b))
     }
 
     pub fn open_mod_page(&self, input: &Value) -> Result<(), AppError> {
@@ -5299,6 +5398,14 @@ impl SaveSwitcher {
             .arg(format!("https://github.com/{repo}/releases"))
             .spawn()
             .map_err(|e| AppError::from_io(e, "abrir a página do mod", None))?;
+        Ok(())
+    }
+
+    pub fn open_app_page(&self) -> Result<(), AppError> {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("https://github.com/{}/releases", crate::app_update::REPO))
+            .spawn()
+            .map_err(|e| AppError::from_io(e, "abrir a página do YAGL", None))?;
         Ok(())
     }
 
@@ -5313,87 +5420,225 @@ impl SaveSwitcher {
             None => Ok(None),
             Some(t) => crate::mod_updates::parse_repo(t)
                 .map(Some)
-                .map_err(|e| AppError::new("ERR_INVALID_REPO", "Não entendi o repositório", e)),
+                .map_err(|e| AppError::new("ERR_INVALID_REPO", "Não entendi o repositório", e).with_suggestion("Se o mod não tem repositório, deixe o campo vazio.")),
         }
     }
 
+    fn mod_update_error(e: String) -> AppError {
+        AppError::new("ERR_MOD_UPDATE", "Não deu pra atualizar o mod", e)
+            .with_suggestion("O mod continua como estava. Confira a internet, feche o jogo e tente de novo.")
+    }
+
+    /// Baixa a última versão de um mod e põe na biblioteca e em todas as builds onde ele está.
     pub fn install_mod_update(&self, input: &Value) -> Result<Value, AppError> {
         use crate::mod_updates as upd;
-        let fail = |e: String| {
-            AppError::new("ERR_MOD_UPDATE", "Não deu pra atualizar o mod", e)
-                .with_suggestion("O mod continua como estava. Confira a internet, feche o jogo e tente de novo.")
-        };
-        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let key = text("key");
-        let slot_name = if key.starts_with("plugins:") { "plugins" } else { "mods" };
+        let fail = Self::mod_update_error;
+        let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let cfg = self.store.get_config();
-        let launcher_id = text("launcherId");
-        let l = cfg.launchers.iter().find(|l| l.id == launcher_id).ok_or_else(|| fail("Essa build não está cadastrada.".into()))?;
-        let build = PathBuf::from(l.launcher_dir.trim());
-        let slot = crate::mods::slot_dir(&build, slot_name);
-        let find = || crate::mods::scan_slot(&slot, slot_name).into_iter().find(|c| c.key == key);
-        let cand = find().ok_or_else(|| fail("Esse mod não está nessa build.".into()))?;
-        let binary = cand.binaries.first().cloned().unwrap_or_default();
         let lib = crate::mods::list(&self.store.data_dir).into_iter().find(|m| m.key == key);
+        let binary = lib
+            .as_ref()
+            .and_then(|m| self.library_candidate(m))
+            .or_else(|| self.mod_places(&cfg).into_iter().map(|(_, c)| c).find(|c| c.key == key))
+            .and_then(|c| c.binaries.first().cloned())
+            .ok_or_else(|| fail("Não achei esse mod na biblioteca nem nas builds.".into()))?;
         let repo = upd::repo_of(&key, lib.as_ref().and_then(|m| m.repo.as_deref()));
         if repo.is_empty() {
             return Err(fail("Esse mod não tem repositório cadastrado.".into()));
         }
-        let recipe = upd::recipe(&key, &repo);
-        let name = lib
-            .as_ref()
-            .map(|m| m.name.clone())
-            .or_else(|| recipe.map(|s| s.name.to_string()))
-            .unwrap_or_else(|| cand.name.clone());
         self.fail_if_game_running(&cfg)?;
 
         let tmp = self.store.data_dir.join("tmp").join(format!("mod-update-{}", random_hex(6)));
         let result = (|| {
             let list = upd::releases(&repo).map_err(fail)?;
             let release = upd::newest(&list).ok_or_else(|| fail("Não achei nenhuma versão publicada.".into()))?;
-            let before = upd::installed_version(&build, &cand, recipe, &list);
-            if before.is_none() && recipe.is_none() {
-                return Err(fail("Não reconheço a versão instalada (pode ser modificada), então não troco por cima dela.".into()));
-            }
-            let file = match recipe {
+            let file = match upd::recipe(&key, &repo) {
                 Some(s) => upd::download(s, release, &tmp),
                 None => upd::download_any(&repo, &binary, release, &tmp),
             }
             .map_err(fail)?;
             let unpacked = tmp.join("files");
-            if file.extension().is_some_and(|e| e == "zip") {
-                extract_zip_safe(&file, &unpacked)?;
-            } else {
-                fs::create_dir_all(&unpacked)
-                    .and_then(|_| fs::rename(&file, unpacked.join(&binary)))
-                    .map_err(|e| fail(e.to_string()))?;
-            }
-            let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.fail_if_game_running(&cfg)?;
-            let (version, files) = match recipe {
-                Some(s) => upd::install(s, &unpacked, &build).map_err(fail)?,
-                None => {
-                    let v = release.version().to_string();
-                    let n = upd::install_any(&key, &binary, &v, &unpacked, &build).map_err(fail)?;
-                    (v, n)
-                }
-            };
-            // A DLL da biblioteca é a que vale no Jogar: sem isto a versão antiga voltaria.
-            if lib.is_some() {
-                if let Some(c) = find() {
-                    crate::mods::import(&self.store.data_dir, &c, None, &l.name).map_err(Self::mods_error)?;
-                }
-            }
-            Ok::<_, AppError>((before, version, files))
+            Self::unpack(&file, &binary, &unpacked)?;
+            self.place_mod_update(&key, &repo, &list, &unpacked, &tmp)
         })();
         let _ = fs::remove_dir_all(&tmp);
-        let (before, version, files) = result?;
+        result
+    }
+
+    /// Um .zip vira a pasta com o conteúdo; uma DLL/ASI solta vai pra pasta com o nome dela.
+    fn unpack(file: &Path, name: &str, to: &Path) -> Result<(), AppError> {
+        if file.extension().is_some_and(|e| e == "zip") {
+            extract_zip_safe(file, to)?;
+            return Ok(());
+        }
+        fs::create_dir_all(to)
+            .and_then(|_| fs::rename(file, to.join(name)))
+            .map_err(|e| Self::mod_update_error(e.to_string()))
+    }
+
+    /// A parte sem rede de install_mod_update. Confere tudo antes de mexer: um mod da biblioteca
+    /// tem uma versão só, então ou serve em todas as builds dele ou nada muda. Fora da biblioteca
+    /// cada build é independente, e as que não servem voltam em "failed".
+    fn place_mod_update(
+        &self,
+        key: &str,
+        repo: &str,
+        list: &[crate::mod_updates::Release],
+        unpacked: &Path,
+        tmp: &Path,
+    ) -> Result<Value, AppError> {
+        use crate::mod_updates as upd;
+        let fail = Self::mod_update_error;
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.store.get_config();
+        self.fail_if_game_running(&cfg)?;
+        let release = upd::newest(list).ok_or_else(|| fail("Não achei nenhuma versão publicada.".into()))?;
+        let recipe = upd::recipe(key, repo);
+        let behind = |c: &crate::mods::Candidate| {
+            upd::state_of(Self::candidate_version(c, recipe, list).as_deref(), release, recipe.is_some()) == "update"
+        };
+        let places: Vec<_> = self.mod_places(&cfg).into_iter().filter(|(_, c)| c.key == key).collect();
+        let lib = crate::mods::list(&self.store.data_dir).into_iter().find(|m| m.key == key);
+        let lib_cand = lib.as_ref().and_then(|m| self.library_candidate(m));
+        let before = match &lib_cand {
+            Some(c) => Self::candidate_version(c, recipe, list),
+            None => Self::oldest(places.iter().filter_map(|(_, c)| Self::candidate_version(c, recipe, list))),
+        };
+        if upd::state_of(before.as_deref(), release, recipe.is_some()) == "unknown" {
+            return Err(fail("Não reconheço a versão instalada (pode ser modificada), então não troco por cima dela.".into()));
+        }
+        let first = lib_cand.as_ref().or(places.first().map(|(_, c)| c));
+        let binary = first
+            .and_then(|c| c.binaries.first().cloned())
+            .ok_or_else(|| fail("Não achei esse mod na biblioteca nem nas builds.".into()))?;
+        let name = lib
+            .as_ref()
+            .map(|m| m.name.clone())
+            .or_else(|| recipe.map(|s| s.name.to_string()))
+            .or_else(|| first.map(|c| c.name.clone()))
+            .unwrap_or_default();
+        let prepare = |build: &Path| match recipe {
+            Some(s) => upd::prepare(s, unpacked, build),
+            None => upd::prepare_any(key, &binary, release.version(), unpacked, build),
+        };
+
+        let mut ready = Vec::new();
+        let mut failed: Vec<(String, String)> = Vec::new();
+        for (l, _) in places.iter().filter(|(_, c)| behind(c)) {
+            match prepare(Path::new(l.launcher_dir.trim())) {
+                Ok(r) => ready.push((l, r)),
+                Err(e) if lib.is_some() => return Err(fail(format!("Em \"{}\": {}", l.name, e))),
+                Err(e) => failed.push((l.name.clone(), e)),
+            }
+        }
+        // A cópia da biblioteca é atualizada a partir dela mesma, pra config guardada não mudar.
+        // Um mod com receita só tem como ir pra uma build com VISE, então a biblioteca copia de lá.
+        let stage = tmp.join("biblioteca");
+        let update_lib = lib.as_ref().zip(lib_cand.as_ref()).filter(|(_, c)| behind(c));
+        if let Some((m, c)) = update_lib {
+            if recipe.is_none() {
+                for e in &c.entries {
+                    crate::mods::copy_tree(&Path::new(&c.dir).join(e), &stage.join(&m.slot).join(e)).map_err(Self::mods_error)?;
+                }
+                prepare(&stage).and_then(|r| r.commit()).map_err(fail)?;
+            } else if places.is_empty() {
+                return Err(fail("Ele não está em nenhuma build agora. Ligue num perfil, use Só aplicar e atualize de novo.".into()));
+            }
+        }
+
+        let mut version = release.version().to_string();
+        let mut files = 0;
+        let mut done: Vec<String> = Vec::new();
+        for (l, r) in &ready {
+            match r.commit() {
+                Ok(n) => {
+                    files += n;
+                    version = r.version.clone();
+                    done.push(l.name.clone());
+                }
+                Err(e) => failed.push((l.name.clone(), e)),
+            }
+        }
+        if done.is_empty() && !failed.is_empty() {
+            return Err(fail(format!("Em \"{}\": {}", failed[0].0, failed[0].1)));
+        }
+        // A DLL da biblioteca é a que vale no Jogar: sem isto a versão antiga voltaria.
+        if let Some((m, _)) = update_lib {
+            let fresh = match recipe {
+                None => crate::mods::scan_slot(&stage.join(&m.slot), &m.slot).into_iter().find(|c| c.key == key),
+                Some(_) => self.mod_places(&cfg).into_iter().map(|(_, c)| c).find(|c| c.key == key && !behind(c)),
+            }
+            .ok_or_else(|| fail("Não achei a versão nova pra guardar na biblioteca.".into()))?;
+            crate::mods::import(&self.store.data_dir, &fresh, None, &m.source, None).map_err(Self::mods_error)?;
+        }
         self.logger.info(
             "MOD_UPDATED",
-            &format!("{} {} -> {} em \"{}\" ({} arquivo(s)).", name, before.as_deref().unwrap_or("?"), version, l.name, files),
+            &format!("{} {} -> {} em {:?} ({} arquivo(s)).", name, before.as_deref().unwrap_or("?"), version, done, files),
             None,
         );
-        Ok(json!({ "name": name, "launcherName": l.name, "from": before, "to": version, "files": files }))
+        Ok(json!({
+            "name": name,
+            "from": before,
+            "to": version,
+            "builds": done,
+            "failed": failed.iter().map(|(n, e)| json!({ "launcherName": n, "error": e })).collect::<Vec<_>>(),
+            "files": files
+        }))
+    }
+
+    /// Baixa a última versão de um repositório pra pasta de chegada, pronta pra scan_source.
+    /// Err(nomes) dentro do Ok: há mais de um arquivo e a pessoa precisa escolher.
+    fn fetch_mod(&self, repo: &str, wanted: Option<&str>, dest: &Path) -> Result<Result<String, Vec<String>>, AppError> {
+        use crate::mod_updates as upd;
+        let fail = |e: String| AppError::new("ERR_MOD_DOWNLOAD", "Não deu pra trazer do GitHub", e);
+        let list = upd::releases(repo).map_err(fail)?;
+        let release = upd::newest(&list).ok_or_else(|| fail("Não achei nenhuma versão publicada.".into()))?;
+        let (asset, sha) = match upd::pick_new(repo, release, wanted).map_err(fail)? {
+            upd::Pick::One(a, sha) => (a, sha),
+            upd::Pick::Many(names) => return Ok(Err(names)),
+        };
+        let tmp = self.store.data_dir.join("tmp").join(format!("mod-novo-{}", random_hex(6)));
+        let result = (|| {
+            let file = upd::fetch(asset, &sha, &tmp).map_err(fail)?;
+            let unpacked = tmp.join("files");
+            Self::unpack(&file, &asset.name, &unpacked)?;
+            upd::library_layout(repo, &unpacked, dest).map_err(fail)
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        result.map(|_| Ok(release.version().to_string()))
+    }
+
+    /// Tem versão nova do YAGL? Sem rede ou sem release publicada, "error" diz o motivo.
+    pub fn check_app_update(&self) -> Value {
+        use crate::app_update as app;
+        let page = format!("https://github.com/{}/releases", app::REPO);
+        match crate::mod_updates::releases(app::REPO) {
+            Err(e) => json!({ "current": app::VERSION, "status": "error", "error": e, "page": page }),
+            Ok(list) => match app::newer(app::VERSION, &list) {
+                Some(r) => json!({ "current": app::VERSION, "status": "update", "latest": r.version(), "publishedAt": r.published_at, "page": page }),
+                None => json!({ "current": app::VERSION, "status": "current", "page": page }),
+            },
+        }
+    }
+
+    /// Troca o exe do YAGL pela última versão. Quem reabre é a janela.
+    pub fn install_app_update(&self) -> Result<Value, AppError> {
+        use crate::app_update as app;
+        let fail = |e: String| {
+            AppError::new("ERR_APP_UPDATE", "Não deu pra atualizar o YAGL", e)
+                .with_suggestion("O YAGL continua na versão de antes. Dá pra baixar o YAGL.exe pela página de versões.")
+        };
+        // Com o jogo aberto o YAGL está contando as horas: reabrir agora perderia a sessão.
+        self.fail_if_game_running(&self.store.get_config())?;
+        let list = crate::mod_updates::releases(app::REPO).map_err(fail)?;
+        let r = app::newer(app::VERSION, &list).ok_or_else(|| fail("Você já está na última versão.".into()))?;
+        let exe = std::env::current_exe().map_err(|e| fail(e.to_string()))?;
+        let tmp = self.store.data_dir.join("tmp").join(format!("yagl-{}", random_hex(6)));
+        let result = app::download(r, &tmp).and_then(|f| app::swap_exe(&exe, &f));
+        let _ = fs::remove_dir_all(&tmp);
+        result.map_err(fail)?;
+        self.logger.info("APP_UPDATED", &format!("YAGL {} -> {}.", app::VERSION, r.version()), None);
+        Ok(json!({ "from": app::VERSION, "to": r.version() }))
     }
 
     /// Pede pro jogo fechar, como o X da janela (sem matar o processo).
@@ -5565,5 +5810,144 @@ impl SaveSwitcher {
             crate::direct_launch::launch(recipe, Path::new(l.launcher_dir.trim()))
                 .map(|pid| (l.name.clone(), pid)),
         )
+    }
+}
+
+#[cfg(test)]
+mod mod_tests {
+    use super::*;
+    use crate::mod_updates::Release;
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn put(p: PathBuf, text: &str) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn read(p: PathBuf) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+    fn release(tag: &str) -> Release {
+        serde_json::from_value(json!({ "tag_name": tag })).unwrap()
+    }
+
+    /// Duas builds com o Rain 1.0.0. A escolhida é a "a".
+    fn setup() -> (Temp, SaveSwitcher) {
+        let t = Temp(std::env::temp_dir().join(format!("yagl-sw-{}", random_hex(6))));
+        let builds: Vec<Value> = ["a", "b"]
+            .iter()
+            .map(|id| {
+                put(t.0.join(id).join("mods/Rain.dll"), "Rain 1.0.0\0");
+                put(t.0.join(id).join("mods/Rain.ini"), "padrao");
+                json!({ "id": id, "name": id.to_uppercase(), "launcherDir": t.0.join(id), "launcherExe": "yagl-teste-nada.exe" })
+            })
+            .collect();
+        put(
+            t.0.join("data/config.json"),
+            &json!({ "launchers": builds, "selectedLauncherId": "a", "launcherDir": t.0.join("a"), "launcherExe": "yagl-teste-nada.exe", "selectedProfileId": "p" }).to_string(),
+        );
+        put(
+            t.0.join("data/profiles/p/meta.json"),
+            &json!({ "id": "p", "name": "P", "createdAt": "", "updatedAt": "" }).to_string(),
+        );
+        let sw = SaveSwitcher::new(Some(t.0.join("data"))).unwrap();
+        (t, sw)
+    }
+    fn import(sw: &SaveSwitcher, t: &Temp, extra: Value) -> crate::mods::ModMeta {
+        let mut body = json!({ "dir": t.0.join("a/mods"), "key": "mods:rain", "sourceLabel": "A" });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        sw.import_mod(&body).unwrap()
+    }
+    fn package(t: &Temp) -> PathBuf {
+        put(t.0.join("zip/mods/Rain.dll"), "Rain 1.1.0\0");
+        put(t.0.join("zip/mods/Rain.ini"), "novo padrao");
+        t.0.join("zip")
+    }
+
+    #[test]
+    fn a_mod_does_not_enter_a_build_it_was_not_meant_for() {
+        let (t, sw) = setup();
+        let m = import(&sw, &t, json!({ "builds": ["b"] }));
+        assert_eq!(m.builds.as_deref(), Some(&["b".to_string()][..]));
+        sw.apply_mods_now().unwrap();
+        assert!(!t.0.join("a/mods/Rain.dll").exists());
+        assert!(t.0.join("b/mods/Rain.dll").exists());
+
+        // Escolher as builds de novo já arruma a build em uso.
+        let m = sw.update_mod(&m.id, &json!({ "builds": null })).unwrap();
+        assert_eq!(m.builds, None);
+        assert_eq!(read(t.0.join("a/mods/Rain.dll")), "Rain 1.0.0\0");
+        assert_eq!(sw.update_mod(&m.id, &json!({ "builds": [] })).unwrap().builds, None);
+        assert_eq!(sw.update_mod(&m.id, &json!({ "builds": ["b", "sumiu"] })).unwrap().builds, Some(vec!["b".to_string()]));
+        assert_eq!(sw.update_mod(&m.id, &json!({ "name": "Chuva" })).unwrap().builds, Some(vec!["b".to_string()]));
+    }
+
+    #[test]
+    fn one_update_reaches_the_library_and_every_build() {
+        let (t, sw) = setup();
+        let m = import(&sw, &t, json!({}));
+        let lib = crate::mods::files_dir(&sw.store.data_dir, &m.id);
+        fs::write(lib.join("Rain.ini"), "minha config").unwrap();
+        let list = [release("v1.0.0"), release("v1.1.0")];
+        let r = sw.place_mod_update("mods:rain", "a/b", &list, &package(&t), &t.0.join("tmp")).unwrap();
+        assert_eq!((r["from"].as_str(), r["to"].as_str()), (Some("1.0.0"), Some("1.1.0")));
+        assert_eq!(r["builds"], json!(["A", "B"]));
+        for d in [t.0.join("a/mods"), t.0.join("b/mods"), lib.clone()] {
+            assert_eq!(read(d.join("Rain.dll")), "Rain 1.1.0\0", "{}", d.display());
+        }
+        assert_eq!(read(lib.join("Rain.ini")), "minha config");
+        assert_eq!(read(t.0.join("b/mods/Rain.ini")), "padrao");
+        assert_eq!(crate::mods::list(&sw.store.data_dir)[0].source, "A");
+    }
+
+    #[test]
+    fn a_mod_that_is_off_everywhere_is_updated_in_the_library() {
+        let (t, sw) = setup();
+        let m = import(&sw, &t, json!({}));
+        fs::remove_file(t.0.join("a/mods/Rain.dll")).unwrap();
+        fs::remove_file(t.0.join("b/mods/Rain.dll")).unwrap();
+        let list = [release("v1.0.0"), release("v1.1.0")];
+        let r = sw.place_mod_update("mods:rain", "a/b", &list, &package(&t), &t.0.join("tmp")).unwrap();
+        assert_eq!(r["builds"], json!([]));
+        assert_eq!(read(crate::mods::files_dir(&sw.store.data_dir, &m.id).join("Rain.dll")), "Rain 1.1.0\0");
+        assert!(!t.0.join("a/mods/Rain.dll").exists());
+    }
+
+    #[test]
+    fn adding_a_download_keeps_the_settings_already_in_use() {
+        let (t, sw) = setup();
+        fs::write(t.0.join("a/mods/Rain.ini"), "minha config").unwrap();
+        let zip = package(&t).join("mods");
+        let body = json!({ "dir": zip, "key": "mods:rain", "sourceLabel": "a/b 1.1.0", "repo": "a/b" });
+        let m = sw.import_mod(&body).unwrap();
+        let lib = crate::mods::files_dir(&sw.store.data_dir, &m.id);
+        assert_eq!(read(lib.join("Rain.dll")), "Rain 1.1.0\0");
+        assert_eq!(read(lib.join("Rain.ini")), "minha config");
+        sw.apply_mods_now().unwrap();
+        assert_eq!(read(t.0.join("a/mods/Rain.ini")), "minha config");
+
+        // De novo por cima do que já está na biblioteca: a config de lá também fica.
+        fs::write(lib.join("Rain.ini"), "mudei").unwrap();
+        sw.import_mod(&body).unwrap();
+        assert_eq!(read(lib.join("Rain.ini")), "mudei");
+        // Já trazer de uma build é pra vir como está nela.
+        import(&sw, &t, json!({}));
+        assert_eq!(read(lib.join("Rain.ini")), "minha config");
+    }
+
+    #[test]
+    fn a_changed_mod_is_never_replaced() {
+        let (t, sw) = setup();
+        fs::write(t.0.join("a/mods/Rain.dll"), "Rain 1.0.0-meu\0").unwrap();
+        import(&sw, &t, json!({}));
+        let list = [release("v1.0.0"), release("v1.1.0")];
+        let e = sw.place_mod_update("mods:rain", "a/b", &list, &package(&t), &t.0.join("tmp")).unwrap_err();
+        assert!(e.payload.message.contains("modificada"), "{}", e.payload.message);
+        assert_eq!(read(t.0.join("a/mods/Rain.dll")), "Rain 1.0.0-meu\0");
+        assert_eq!(read(t.0.join("b/mods/Rain.dll")), "Rain 1.0.0\0");
     }
 }

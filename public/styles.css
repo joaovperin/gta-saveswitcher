@@ -64,7 +64,7 @@ body.has-gamepad span.pad-only, body.has-gamepad kbd.pad-only { display: inline-
 .app {
   height: 100vh;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   grid-template-columns: minmax(0, 1fr);
   background:
     radial-gradient(1200px 600px at 85% -10%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 60%),
@@ -139,7 +139,7 @@ body.has-gamepad span.pad-only, body.has-gamepad kbd.pad-only { display: inline-
 .views { position: relative; overflow: hidden; }
 .view {
   position: absolute; inset: 0;
-  overflow-y: auto;
+  overflow-y: auto; scrollbar-gutter: stable;
   padding: 26px 28px 30px;
   opacity: 0; visibility: hidden;
   transform: translateY(10px);
@@ -150,6 +150,22 @@ body.has-gamepad span.pad-only, body.has-gamepad kbd.pad-only { display: inline-
 .view-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 20px; }
 .view-head h1 { margin: 0; font: 800 30px/1.1 var(--display); letter-spacing: -.01em; }
 .view-head p { margin: 6px 0 0; color: var(--muted); max-width: 640px; }
+
+/* ---------- Avisos de versão nova ---------- */
+.notices { display: flex; flex-direction: column; gap: 8px; padding: 0 38px 0 28px; }
+.notices:not(:empty) { padding-top: 14px; }
+.notice {
+  display: flex; align-items: center; gap: 12px;
+  padding: 9px 10px 9px 16px; border-radius: 14px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-2));
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  animation: pop .28s var(--ease);
+}
+.notice > svg { color: color-mix(in srgb, var(--accent) 60%, #fff); }
+.notice > div { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+.notice b { font-size: 13.5px; white-space: nowrap; }
+.notice span { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.notice .modal-close svg { width: 16px; height: 16px; }
 
 /* ---------- Botões ---------- */
 .btn {
@@ -505,6 +521,7 @@ input.deck-in, select.deck-in { width: 170px; flex: none; }
   display: grid;
   grid-template-columns: 44px 1fr auto auto auto;
   align-items: center; gap: 14px;
+  min-height: 70px;
   padding: 12px 16px 12px 12px;
   border-radius: 16px;
   background: var(--panel);
@@ -512,8 +529,8 @@ input.deck-in, select.deck-in { width: 170px; flex: none; }
   transition: border-color .2s, background .2s, opacity .2s;
 }
 .mod-row:hover { border-color: var(--line-2); }
-.mod-row.off { opacity: .62; }
-.mod-row.off:hover { opacity: .85; }
+.mod-row.off .glyph, .mod-row.off .mod-main { opacity: .55; transition: opacity .2s; }
+.mod-row.off:hover .glyph, .mod-row.off:hover .mod-main { opacity: .85; }
 .glyph {
   width: 44px; height: 44px; border-radius: 13px;
   display: grid; place-items: center;
@@ -522,9 +539,18 @@ input.deck-in, select.deck-in { width: 170px; flex: none; }
   color: color-mix(in srgb, var(--g) 70%, #fff);
   border: 1px solid color-mix(in srgb, var(--g) 30%, transparent);
 }
+.mod-row.loose { grid-template-columns: 44px 1fr auto auto; border-style: dashed; }
 .mod-main { min-width: 0; }
-.scan-repo { grid-column: 3 / -1; width: 100%; font-size: 12px; }
-.mods-sub { margin: 26px 0 10px; font: 800 16px/1.2 var(--display); }
+.mod-name { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.mod-name .link.repo, .mod-name > span { flex: 0 1 auto; min-width: 0; padding: 0; font-size: 12px; font-weight: 500; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mod-name .link.repo:hover { color: var(--text); }
+.mod-name .link.repo.add { color: color-mix(in srgb, var(--accent) 70%, #fff); }
+.mod-ver { display: flex; align-items: center; gap: 12px; }
+.ver { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.ver b { color: #ffd9a0; }
+.mods-sub { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin: 28px 0 12px; }
+.mods-sub h3 { margin: 0; font: 800 16px/1.2 var(--display); }
+.mods-sub p { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; }
 .mod-main b { font: 700 15px/1.2 var(--display); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mod-main small { color: var(--muted); font-size: 12px; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
@@ -726,13 +752,15 @@ pre { font: 11.5px/1.5 var(--mono); background: rgba(0, 0, 0, .4); padding: 12px
 .menu-item.danger, .menu-item.danger svg { color: #ff8a97; }
 
 .scan-list { display: flex; flex-direction: column; gap: 8px; }
-.scan-item {
-  display: grid; grid-template-columns: auto 44px 1fr auto; gap: 12px; align-items: center;
-  padding: 11px 14px; border-radius: 14px; background: var(--panel); border: 1px solid var(--line);
-  cursor: pointer;
-}
-.scan-item:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
-.scan-item.done { opacity: .5; cursor: default; }
+.scan-item { border-radius: 14px; background: var(--panel); border: 1px solid var(--line); }
+.scan-item.on { border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+.scan-top { display: grid; grid-template-columns: auto 44px 1fr auto; gap: 12px; align-items: center; padding: 11px 14px; cursor: pointer; }
+.scan-more { display: grid; grid-template-columns: 82px 1fr; gap: 10px 12px; align-items: center; padding: 2px 14px 14px; }
+.scan-more > span { color: var(--muted); font-size: 12px; font-weight: 600; }
+.chip.small { height: 30px; padding: 0 12px; font-size: 12.5px; }
+.or { display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: 12px; }
+.or::before, .or::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.menu-item { width: 100%; }
 .scan-item input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
 .scan-item b { display: block; font-size: 14.5px; }
 .scan-item small { display: block; color: var(--muted); font-size: 12px; }

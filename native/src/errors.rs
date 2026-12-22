@@ -32,7 +32,7 @@ impl AppError {
                 title: title.into(),
                 message: message.into(),
                 suggestion: Some(
-                    "Verifique os logs na aba \"Logs & Diagnóstico\" e tente novamente.".into(),
+                    "Tente de novo. Se continuar, o Registro em Ajustes mostra o que aconteceu.".into(),
                 ),
                 rollback_status: None,
                 details: json!({}),
@@ -136,7 +136,7 @@ impl AppError {
                 format!("Ocorreu um erro ao {}{}: {}", context, hint, err),
             )
             .with_status(500)
-            .with_suggestion("Consulte os detalhes técnicos abaixo ou a aba \"Logs & Diagnóstico\". Nenhum backup anterior foi apagado.")
+            .with_suggestion("Veja os detalhes técnicos abaixo ou o Registro em Ajustes. Nenhum backup anterior foi apagado.")
             .with_details(json!({ "path": path_hint, "osError": raw_os, "originalMessage": err.to_string() })),
         }
     }

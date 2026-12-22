@@ -42,10 +42,19 @@ pub struct ModMeta {
     /// "dono/nome" no GitHub. None: a pessoa não disse; vazio: disse que não tem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Ids das builds em que ele pode entrar. None: em todas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<Vec<String>>,
     #[serde(default)]
     pub added_at: String,
     #[serde(default)]
     pub updated_at: String,
+}
+
+impl ModMeta {
+    pub fn goes_to(&self, build: &str) -> bool {
+        self.builds.as_ref().map_or(true, |b| b.iter().any(|id| id == build))
+    }
 }
 
 fn yes() -> bool {
@@ -147,6 +156,13 @@ pub fn is_binary(rel: &Path) -> bool {
 
 /// Nomes que nunca entram num mod: logs, cópias velhas, e o que o SaveSwitcher já cuida sozinho
 /// (o mod de conquistas tem o seu próprio liga e desliga).
+/// Um arquivo de configuração: o da pessoa vale mais que o que vem no pacote.
+pub fn is_config(p: &Path) -> bool {
+    p.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "ini" | "json" | "toml" | "cfg" | "yaml" | "yml"))
+}
+
 fn skipped(name: &str) -> bool {
     let n = name.to_lowercase();
     n.starts_with('.')
@@ -258,7 +274,7 @@ fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+pub fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     if src.is_dir() {
         for rel in walk(src) {
             copy_file(&src.join(&rel), &dst.join(&rel))?;
@@ -420,9 +436,23 @@ fn stamp() -> String {
     Utc::now().format("%Y%m%d-%H%M%S").to_string()
 }
 
+/// Uma pasta nova em `mods\.antigos`, mesmo pra duas trocas no mesmo segundo.
+fn old_place(data_dir: &Path, id: &str) -> PathBuf {
+    let base = library_dir(data_dir).join(OLD_DIR);
+    let name = format!("{}-{}", id, stamp());
+    let mut p = base.join(&name);
+    let mut n = 2;
+    while p.exists() {
+        p = base.join(format!("{name}-{n}"));
+        n += 1;
+    }
+    p
+}
+
 /// Põe um mod na biblioteca. Se já tem um com a mesma chave, ele é atualizado e a versão
-/// anterior fica guardada em `mods\.antigos`.
-pub fn import(data_dir: &Path, cand: &Candidate, name: Option<&str>, source: &str) -> Result<ModMeta, String> {
+/// anterior fica guardada em `mods\.antigos`. `settings` é o mesmo mod já em uso: as configs
+/// dele valem mais que as que vêm em `cand`.
+pub fn import(data_dir: &Path, cand: &Candidate, name: Option<&str>, source: &str, settings: Option<&Candidate>) -> Result<ModMeta, String> {
     let src = Path::new(&cand.dir);
     let now = Utc::now().to_rfc3339();
     let mut meta = match list(data_dir).into_iter().find(|m| m.key == cand.key) {
@@ -439,6 +469,7 @@ pub fn import(data_dir: &Path, cand: &Candidate, name: Option<&str>, source: &st
                 default_on: true,
                 source: String::new(),
                 repo: None,
+                builds: None,
                 added_at: now.clone(),
                 updated_at: now.clone(),
             }
@@ -459,9 +490,19 @@ pub fn import(data_dir: &Path, cand: &Candidate, name: Option<&str>, source: &st
     for entry in &cand.entries {
         copy_tree(&src.join(entry), &staging.join(entry))?;
     }
+    if let Some(s) = settings {
+        let from = Path::new(&s.dir);
+        for entry in &s.entries {
+            let p = from.join(entry);
+            let files = if p.is_dir() { walk(&p).into_iter().map(|r| Path::new(entry).join(r)).collect() } else { vec![PathBuf::from(entry)] };
+            for rel in files.iter().filter(|r| is_config(r)) {
+                copy_file(&from.join(rel), &staging.join(rel))?;
+            }
+        }
+    }
     let files = dir.join("files");
     if files.exists() {
-        let old = library_dir(data_dir).join(OLD_DIR).join(format!("{}-{}", meta.id, stamp()));
+        let old = old_place(data_dir, &meta.id);
         fs::create_dir_all(old.parent().unwrap_or(&dir)).map_err(|e| err("criar a pasta", &old, e))?;
         fs::rename(&files, &old).map_err(|e| err("guardar a versão anterior de", &files, e))?;
     }
@@ -479,7 +520,7 @@ pub fn remove(data_dir: &Path, id: &str) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
-    let old = library_dir(data_dir).join(OLD_DIR).join(format!("{}-{}", id, stamp()));
+    let old = old_place(data_dir, id);
     fs::create_dir_all(old.parent().unwrap_or(&dir)).map_err(|e| err("criar a pasta", &old, e))?;
     fs::rename(&dir, &old).map_err(|e| err("tirar da biblioteca", &dir, e))
 }
@@ -599,12 +640,7 @@ pub fn config_file(data_dir: &Path, m: &ModMeta) -> Option<PathBuf> {
     walk(&lib)
         .into_iter()
         .filter(|r| r.components().count() == 1)
-        .find(|r| {
-            matches!(
-                r.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(),
-                Some("ini") | Some("json") | Some("toml") | Some("cfg") | Some("yaml") | Some("yml")
-            )
-        })
+        .find(|r| is_config(r))
         .map(|r| lib.join(r))
 }
 
@@ -711,7 +747,7 @@ mod tests {
         let data = t.0.join("data");
         let b = vodka_build(&t.0);
         let weather = scan_build(&b).into_iter().find(|c| c.key == "mods:variableweather").unwrap();
-        let m = import(&data, &weather, None, "vodka").unwrap();
+        let m = import(&data, &weather, None, "vodka", None).unwrap();
 
         let r = apply(&data, &b, &[(m.clone(), false)]).unwrap();
         assert_eq!(r.removed, 1);
@@ -733,7 +769,7 @@ mod tests {
         let other = t.0.join("other");
         put(&other.join("mods/VarIableWeather.dll"), "weather v0");
         let weather = scan_build(&b).into_iter().find(|c| c.key == "mods:variableweather").unwrap();
-        let m = import(&data, &weather, None, "vodka").unwrap();
+        let m = import(&data, &weather, None, "vodka", None).unwrap();
 
         let r = apply(&data, &other, &[(m.clone(), false)]).unwrap();
         assert_eq!(r.kept_aside, 1);
@@ -756,7 +792,7 @@ mod tests {
         let b = t.0.join("lmb");
         fs::create_dir_all(b.join("mods")).unwrap();
         let weather = scan_build(&a).into_iter().find(|c| c.key == "mods:variableweather").unwrap();
-        let m = import(&data, &weather, None, "vodka").unwrap();
+        let m = import(&data, &weather, None, "vodka", None).unwrap();
         age(&files_dir(&data, &m.id).join("VarIableWeather.ini"), 600);
 
         put(&a.join("mods/VarIableWeather.ini"), "rain=9");
@@ -775,7 +811,7 @@ mod tests {
         let data = t.0.join("data");
         let b = vodka_build(&t.0);
         let menyoo = scan_build(&b).into_iter().find(|c| c.key == "mods:menyoodx12").unwrap();
-        let m = import(&data, &menyoo, Some("Menyoo"), "vodka").unwrap();
+        let m = import(&data, &menyoo, Some("Menyoo"), "vodka", None).unwrap();
         assert_eq!(m.name, "Menyoo");
         put(&b.join("mods/menyooStuff/Spooner/new.xml"), "<new/>");
         apply(&data, &b, &[(m.clone(), true)]).unwrap();
@@ -787,9 +823,9 @@ mod tests {
         let t = temp("update");
         let data = t.0.join("data");
         let b = vodka_build(&t.0);
-        let first = import(&data, &scan_build(&b)[1], None, "vodka").unwrap();
+        let first = import(&data, &scan_build(&b)[1], None, "vodka", None).unwrap();
         put(&b.join("mods/VarIableWeather.dll"), "weather v2");
-        let again = import(&data, &scan_build(&b)[1], None, "vodka").unwrap();
+        let again = import(&data, &scan_build(&b)[1], None, "vodka", None).unwrap();
         assert_eq!(first.id, again.id);
         assert_eq!(list(&data).len(), 1);
         assert_eq!(read(&files_dir(&data, &again.id).join("VarIableWeather.dll")), "weather v2");
@@ -813,11 +849,24 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_can_be_kept_to_some_builds() {
+        let text = r#"{"id":"a-1","name":"A","slot":"mods","key":"mods:a"}"#;
+        let mut m: ModMeta = serde_json::from_str(text).unwrap();
+        assert!(m.goes_to("lmb") && m.goes_to("vodka"), "a mod saved before this existed goes everywhere");
+        assert!(!serde_json::to_string(&m).unwrap().contains("builds"));
+        m.builds = Some(vec!["lmb".into()]);
+        assert!(m.goes_to("lmb"));
+        assert!(!m.goes_to("vodka"));
+        let back: ModMeta = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.builds, m.builds);
+    }
+
+    #[test]
     fn removing_keeps_the_files_aside() {
         let t = temp("remove");
         let data = t.0.join("data");
         let b = vodka_build(&t.0);
-        let m = import(&data, &scan_build(&b)[1], None, "vodka").unwrap();
+        let m = import(&data, &scan_build(&b)[1], None, "vodka", None).unwrap();
         remove(&data, &m.id).unwrap();
         assert!(list(&data).is_empty());
         assert_eq!(fs::read_dir(library_dir(&data).join(OLD_DIR)).unwrap().count(), 1);
