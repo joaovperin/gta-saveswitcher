@@ -90,31 +90,118 @@ pub fn repo_of(key: &str, chosen: Option<&str>) -> String {
         .to_string()
 }
 
-/// "https://github.com/dono/nome/releases" ou "dono/nome" -> "dono/nome". Vazio continua vazio.
+/// O endereço colado vira "dono/nome" no GitHub e "https://site/dono/nome" em outro site (Gitea,
+/// Forgejo ou GitLab). Vazio continua vazio.
 pub fn parse_repo(text: &str) -> Result<String, String> {
-    let bad = || "Use o endereço do GitHub, tipo https://github.com/dono/nome.".to_string();
+    let bad = || "Use o endereço do repositório, tipo https://github.com/dono/nome. Outros sites (Gitea, Forgejo, GitLab) também servem.".to_string();
     let t = text.trim();
     if t.is_empty() {
         return Ok(String::new());
     }
-    let t = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t);
+    let bare = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://"));
+    let t = bare.unwrap_or(t);
     let t = t.strip_prefix("www.").unwrap_or(t);
-    let (path, is_url) = match t.strip_prefix("github.com/") {
-        Some(p) => (p, true),
-        None => (t, false),
-    };
-    let parts: Vec<&str> = path.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').split('/').collect();
-    if parts.len() < 2 || (!is_url && parts.len() != 2) {
-        return Err(bad());
-    }
-    let (owner, name) = (parts[0], parts[1].trim_end_matches(".git"));
+    let path = t.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    let parts: Vec<&str> = path.split('/').collect();
     let ok = |s: &str| {
         !s.is_empty() && s.len() <= 100 && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
-    if !ok(owner) || !ok(name) {
+    if bare.is_none() && parts.len() == 2 && !parts[0].eq_ignore_ascii_case("github.com") {
+        let name = parts[1].trim_end_matches(".git");
+        return if ok(parts[0]) && ok(name) { Ok(format!("{}/{name}", parts[0])) } else { Err(bad()) };
+    }
+    let host = parts[0].to_lowercase();
+    let (name, port) = host.split_once(':').unwrap_or((&host, "443"));
+    if !ok(name) || !name.contains('.') || port.parse::<u16>().is_err() {
         return Err(bad());
     }
-    Ok(format!("{owner}/{name}"))
+    // No GitLab um projeto pode ficar dentro de grupos: o endereço dele vai até o "/-/".
+    let end = parts.iter().position(|p| *p == "-").unwrap_or(if is_gitlab(&host) { parts.len() } else { parts.len().min(3) });
+    let mut names: Vec<&str> = parts[1..end].to_vec();
+    if let Some(last) = names.last_mut() {
+        *last = last.trim_end_matches(".git");
+    }
+    if names.len() < 2 || !names.iter().all(|n| ok(n)) {
+        return Err(bad());
+    }
+    let names = names.join("/");
+    Ok(if host == "github.com" { names } else { format!("https://{host}/{names}") })
+}
+
+fn is_gitlab(host: &str) -> bool {
+    host.split('.').any(|p| p == "gitlab")
+}
+
+/// Fora do GitHub, o site e o caminho do repositório.
+fn elsewhere(repo: &str) -> Option<(&str, &str)> {
+    repo.strip_prefix("https://")?.split_once('/')
+}
+
+/// O endereço da página de um repositório.
+pub fn repo_url(repo: &str) -> String {
+    match elsewhere(repo) {
+        Some(_) => repo.to_string(),
+        None => format!("https://github.com/{repo}"),
+    }
+}
+
+/// A página de versões de um repositório.
+pub fn releases_url(repo: &str) -> String {
+    let gitlab = elsewhere(repo).is_some_and(|(host, _)| is_gitlab(host));
+    format!("{}{}", repo_url(repo), if gitlab { "/-/releases" } else { "/releases" })
+}
+
+fn gitlab_api(host: &str, path: &str) -> String {
+    format!("https://{host}/api/v4/projects/{}/releases?per_page=60", path.replace('/', "%2F"))
+}
+
+/// Onde perguntar as versões, na ordem em que vale tentar.
+fn api_urls(repo: &str) -> Vec<String> {
+    let Some((host, path)) = elsewhere(repo) else {
+        return vec![format!("https://api.github.com/repos/{repo}/releases?per_page=60")];
+    };
+    if is_gitlab(host) {
+        return vec![gitlab_api(host, path)];
+    }
+    // Pelo endereço não dá pra saber: a maioria é Gitea ou Forgejo, mas pode ser um GitLab.
+    vec![format!("https://{host}/api/v1/repos/{path}/releases?limit=50"), gitlab_api(host, path)]
+}
+
+/// A lista de versões do GitHub, do Gitea e do Forgejo é igual; a do GitLab tem outro formato.
+fn read_releases(body: &[u8]) -> Result<Vec<Release>, String> {
+    let bad = |e: serde_json::Error| format!("Não entendi a resposta do site: {e}");
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(bad)?;
+    let gitlab = v.get(0).is_some_and(|r| r.get("released_at").is_some());
+    if !gitlab {
+        return serde_json::from_value(v).map_err(bad);
+    }
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    Ok(v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| Release {
+            tag_name: text(&r["tag_name"]),
+            published_at: text(&r["released_at"]),
+            draft: r["upcoming_release"].as_bool().unwrap_or(false),
+            // O GitLab não marca prévia: vale o que o número diz (1.0-rc.1).
+            prerelease: text(&r["tag_name"]).contains('-'),
+            assets: r["assets"]["links"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| Asset { name: text(&a["name"]), browser_download_url: text(&a["direct_asset_url"]), digest: None })
+                .collect(),
+        })
+        .collect())
+}
+
+/// O SHA-256 de um arquivo numa lista tipo SHA256SUMS ("<hash>  nome" ou "<hash> *nome").
+fn sum_of(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let (hash, file) = l.trim().split_once(char::is_whitespace)?;
+        let file = file.trim().trim_start_matches('*').trim_start_matches("./");
+        (file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("sha256:{}", hash.to_lowercase()))
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,19 +375,19 @@ pub fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     Err(curl_error(String::from_utf8_lossy(&out.stderr).trim()))
 }
 
-const LIMITED: &str = "O GitHub limitou as consultas por agora. Tente de novo mais tarde.";
+const LIMITED: &str = "O site limitou as consultas por agora. Tente de novo mais tarde.";
 
 fn curl_error(msg: &str) -> String {
     if msg.contains("403") || msg.contains("429") {
         return LIMITED.into();
     }
     if msg.contains("451") {
-        return "O GitHub tirou esse repositório do ar.".into();
+        return "O site tirou esse repositório do ar.".into();
     }
     if msg.contains("404") {
-        return "Não achei esse repositório no GitHub (ou ele é privado).".into();
+        return "Não achei esse repositório (ou ele é privado).".into();
     }
-    format!("O GitHub não respondeu: {msg}")
+    format!("O site não respondeu: {msg}")
 }
 
 pub fn is_limited(error: &str) -> bool {
@@ -333,7 +420,7 @@ fn kept(file: &Path) -> Option<Kept> {
 }
 
 fn cache_file(data_dir: &Path, repo: &str) -> PathBuf {
-    data_dir.join("releases").join(format!("{}.json", repo.replace('/', "__").to_lowercase()))
+    data_dir.join("releases").join(format!("{}.json", repo.trim_start_matches("https://").replace(['/', ':'], "__").to_lowercase()))
 }
 
 fn cached(file: &Path, tag: Option<&str>, ask: impl FnOnce() -> Result<Vec<Release>, String>) -> Result<Vec<Release>, String> {
@@ -375,23 +462,45 @@ fn known(file: &Path, tag: Option<&str>, ask: impl FnOnce() -> Result<Vec<Releas
 
 /// As versões de um repositório, pra conferir.
 pub fn known_releases(data_dir: &Path, repo: &str) -> Result<Known, String> {
+    if elsewhere(repo).is_some() {
+        return releases(repo).map(|releases| Known { releases, missing: None });
+    }
     known(&cache_file(data_dir, repo), latest_tag(repo)?.as_deref(), || releases(repo))
 }
 
 /// As versões de um repositório, pra baixar: pergunta de novo, porque um arquivo pode ter sido
 /// trocado na mesma versão. Se o GitHub não responde, vale a lista da última conferência.
 pub fn fresh_releases(data_dir: &Path, repo: &str) -> Result<Vec<Release>, String> {
+    if elsewhere(repo).is_some() {
+        let mut list = releases(repo)?;
+        add_sums(&mut list);
+        return Ok(list);
+    }
     releases(repo).or_else(|e| kept(&cache_file(data_dir, repo)).map(|k| k.releases).ok_or(e))
 }
 
-fn releases(repo: &str) -> Result<Vec<Release>, String> {
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=60");
-    let body = curl(&["--max-time", "20", &url])?;
-    let list: Vec<Release> = serde_json::from_slice(&body).map_err(|e| format!("Não entendi a resposta do GitHub: {e}"))?;
-    if newest(&list).is_none() {
-        return Err("Esse repositório não publica versões (releases).".into());
+/// Fora do GitHub o site não informa o SHA-256; muitos projetos publicam uma lista junto da versão.
+fn add_sums(list: &mut [Release]) {
+    let Some(tag) = newest(list).map(|r| r.tag_name.clone()) else { return };
+    let Some(r) = list.iter_mut().find(|r| r.tag_name == tag) else { return };
+    let Some(url) = r.assets.iter().find(|a| a.name.to_lowercase().contains("sha256")).map(|a| a.browser_download_url.clone()) else { return };
+    let Ok(sums) = curl(&["--max-time", "20", "--max-filesize", "1000000", &url]) else { return };
+    let sums = String::from_utf8_lossy(&sums);
+    for a in r.assets.iter_mut().filter(|a| a.digest.is_none()) {
+        a.digest = sum_of(&sums, &a.name);
     }
-    Ok(list)
+}
+
+fn releases(repo: &str) -> Result<Vec<Release>, String> {
+    let mut first = None;
+    for url in api_urls(repo) {
+        match curl(&["--max-time", "20", &url]).and_then(|b| read_releases(&b)) {
+            Ok(list) if newest(&list).is_none() => return Err("Esse repositório não publica versões (releases).".into()),
+            Ok(list) => return Ok(list),
+            Err(e) => first = first.or(Some(e)),
+        }
+    }
+    Err(first.unwrap_or_default())
 }
 
 fn pick_asset<'a>(s: &Source, r: &'a Release) -> Result<(&'a Asset, String), String> {
@@ -403,18 +512,21 @@ fn pick_asset<'a>(s: &Source, r: &'a Release) -> Result<(&'a Asset, String), Str
     checked(s.repo, a)
 }
 
-/// Só vale arquivo da página do próprio mod e com SHA-256 publicado.
+/// Só vale arquivo da página do próprio mod. No GitHub o SHA-256 é obrigatório; em outro site ele
+/// vem vazio quando o projeto não publica.
 pub fn checked<'a>(repo: &str, a: &'a Asset) -> Result<(&'a Asset, String), String> {
-    let base = format!("https://github.com/{repo}/releases/download/").to_lowercase();
-    if !a.browser_download_url.to_lowercase().starts_with(&base) {
+    let other = elsewhere(repo).is_some();
+    let base = repo_url(repo).to_lowercase();
+    let url = a.browser_download_url.to_lowercase();
+    let own = |p: &str| url.starts_with(&format!("{base}{p}"));
+    if !own("/releases/download/") && !(other && own("/-/")) {
         return Err("O endereço do download não é o da página do mod.".into());
     }
-    let sha = a
-        .digest
-        .as_deref()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .ok_or("O GitHub não informou o SHA-256 do arquivo, então não dá pra conferir o download.")?;
-    Ok((a, sha.to_lowercase()))
+    match a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
+        Some(sha) => Ok((a, sha.to_lowercase())),
+        None if other => Ok((a, String::new())),
+        None => Err("O GitHub não informou o SHA-256 do arquivo, então não dá pra conferir o download.".into()),
+    }
 }
 
 /// O arquivo de um mod sem receita: o único .zip; se há vários (um por port, por exemplo), a
@@ -467,15 +579,15 @@ pub fn download_any(repo: &str, binary: &str, r: &Release, dir: &Path) -> Result
     fetch(asset, &want, dir)
 }
 
-/// Baixa o arquivo da release e confere com o SHA-256 que o GitHub publica.
+/// Baixa o arquivo da release e confere com o SHA-256 publicado, se houver um.
 pub fn fetch(asset: &Asset, want: &str, dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let zip = dir.join(if asset.name.to_lowercase().ends_with(".zip") { "pacote.zip" } else { "pacote.bin" });
     curl(&["--max-time", "300", "-o", &zip.to_string_lossy(), &asset.browser_download_url])?;
     let bytes = fs::read(&zip).map_err(|e| e.to_string())?;
     let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    if got != want {
-        return Err("O arquivo baixado não bate com o SHA-256 do GitHub. Nada foi instalado.".into());
+    if !want.is_empty() && got != want {
+        return Err("O arquivo baixado não bate com o SHA-256 publicado. Nada foi instalado.".into());
     }
     Ok(zip)
 }
@@ -1032,7 +1144,7 @@ mod tests {
             assert_eq!(parse_repo(t).unwrap(), "Vausito/mirror-styles", "{t}");
         }
         assert_eq!(parse_repo("  ").unwrap(), "");
-        for t in ["mirror", "https://gitlab.com/a/b", "a/..", "a b/c", "https://github.com/a", "https://evil.com/github.com/a/b"] {
+        for t in ["mirror", "a/..", "a b/c", "https://github.com/a", "github.com/a"] {
             assert!(parse_repo(t).is_err(), "{t}");
         }
     }
@@ -1177,5 +1289,60 @@ mod tests {
         assert!(install_any("plugins:gyro", "gyro.asi", "1.1.0", &z, &b).unwrap_err().contains("scripts"));
         assert_eq!(read(b.join("bin/plugins/gyro.asi")), "gyro 1.0.0\0");
         assert!(!b.join(mods::BACKUP_DIR).exists());
+    }
+
+    #[test]
+    fn a_repository_can_live_outside_github() {
+        for t in ["https://git.vodka.build/skuza/vodka", " https://git.vodka.build/skuza/vodka/releases/tag/v0.9.0 ", "http://git.vodka.build/skuza/vodka.git", "git.vodka.build/skuza/vodka/"] {
+            assert_eq!(parse_repo(t).unwrap(), "https://git.vodka.build/skuza/vodka", "{t}");
+        }
+        for t in ["https://gitlab.com/grupo/sub/nome", "https://gitlab.com/grupo/sub/nome/-/releases/v1", "gitlab.com/grupo/sub/nome.git"] {
+            assert_eq!(parse_repo(t).unwrap(), "https://gitlab.com/grupo/sub/nome", "{t}");
+        }
+        assert_eq!(parse_repo("https://git.site.com:3000/a/b").unwrap(), "https://git.site.com:3000/a/b");
+        for t in ["https://git.site.com/so-um", "https://site.com:x/a/b", "https://eu@site.com/a/b", "https://si te.com/a/b", "https://site.com/a/..", "file:///c/a/b"] {
+            assert!(parse_repo(t).is_err(), "{t}");
+        }
+        let r = parse_repo("https://git.site.com:3000/a/b").unwrap();
+        assert_eq!(parse_repo(&r).unwrap(), r, "o que foi guardado volta igual");
+    }
+
+    #[test]
+    fn asks_each_site_in_its_own_way() {
+        assert_eq!(releases_url("dono/port"), "https://github.com/dono/port/releases");
+        assert_eq!(releases_url("https://git.site.com/dono/port"), "https://git.site.com/dono/port/releases");
+        assert_eq!(releases_url("https://gitlab.com/g/s/p"), "https://gitlab.com/g/s/p/-/releases");
+        assert_eq!(api_urls("dono/port"), ["https://api.github.com/repos/dono/port/releases?per_page=60"]);
+        assert_eq!(api_urls("https://gitlab.com/g/s/p"), ["https://gitlab.com/api/v4/projects/g%2Fs%2Fp/releases?per_page=60"]);
+        assert_eq!(api_urls("https://git.site.com/dono/port")[0], "https://git.site.com/api/v1/repos/dono/port/releases?limit=50");
+        let name = |r: &str| cache_file(Path::new("d"), r).file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(name("Dono/port"), "dono__port.json");
+        assert_eq!(name("https://git.site.com:3000/dono/port"), "git.site.com__3000__dono__port.json");
+    }
+
+    #[test]
+    fn reads_the_gitlab_list_too() {
+        let l = read_releases(br#"[{"tag_name":"v2.0-rc.1","released_at":"2026-02-01","upcoming_release":false,"assets":{"links":[]}},{"tag_name":"v1.9","released_at":"2026-01-01","assets":{"links":[{"name":"mod.zip","direct_asset_url":"https://gitlab.com/g/p/-/releases/v1.9/downloads/mod.zip"}]}}]"#).unwrap();
+        let r = newest(&l).unwrap();
+        assert_eq!((r.version(), r.published_at.as_str(), r.assets[0].name.as_str()), ("1.9", "2026-01-01", "mod.zip"));
+        assert!(checked("https://gitlab.com/g/p", &r.assets[0]).is_ok());
+        assert_eq!(read_releases(br#"[{"tag_name":"v1","published_at":"x"}]"#).unwrap()[0].published_at, "x");
+        assert!(read_releases(b"<html>").is_err());
+    }
+
+    #[test]
+    fn a_download_outside_github_must_still_come_from_the_repository() {
+        let repo = "https://git.site.com/dono/mod";
+        let a = |url: &str, digest: Option<String>| Asset { name: "mod.zip".into(), browser_download_url: url.into(), digest };
+        let good = "https://git.site.com/dono/mod/releases/download/v1/mod.zip";
+        assert_eq!(checked(repo, &a(good, None)).unwrap().1, "", "sem SHA-256 publicado");
+        for bad in ["https://evil.com/mod.zip", "http://git.site.com/dono/mod/releases/download/v1/mod.zip", "https://git.site.com/outro/mod/releases/download/v1/mod.zip"] {
+            assert!(checked(repo, &a(bad, None)).is_err(), "{bad}");
+        }
+        let h = "AB".repeat(32);
+        let sums = format!("{h}  outro.zip\n{h} *mod.zip\n");
+        assert_eq!(checked(repo, &a(good, sum_of(&sums, "mod.zip"))).unwrap().1, h.to_lowercase());
+        assert_eq!(sum_of(&sums, "nada.zip"), None);
+        assert_eq!(sum_of("curto mod.zip", "mod.zip"), None);
     }
 }

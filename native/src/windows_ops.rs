@@ -219,19 +219,11 @@ pub fn open_file_default(target_path: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Os exes do jogo que o YAGL conhece, em minúsculas.
+const GAME_PROCESSES: &[&str] = &["gta6.exe", "gtavi.exe", "playgtavi.exe", "playgta6.exe", "larp.exe", "larp-znver5.exe", "larp-night.exe", "larp-night-znver5.exe", "vodka.exe", "game_scarlett_master.exe"];
+
 pub fn detect_running_game_processes(launcher_exe_path: &str) -> Vec<String> {
-    let mut candidates: HashSet<String> = [
-        "gta6.exe",
-        "gtavi.exe",
-        "playgtavi.exe",
-        "playgta6.exe",
-        "larp.exe",
-        "vodka.exe",
-        "game_scarlett_master.exe",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    let mut candidates: HashSet<String> = GAME_PROCESSES.iter().map(|n| n.to_string()).collect();
 
     if !launcher_exe_path.trim().is_empty() {
         if let Some(name) = Path::new(launcher_exe_path).file_name() {
@@ -445,5 +437,15 @@ pub fn request_close_processes(names: &[String]) {
             .args(["/IM", n.as_str()])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
+    }
+}
+
+#[cfg(test)]
+mod game_process_tests {
+    #[test]
+    fn knows_the_other_engines_of_the_ports() {
+        for exe in ["larp.exe", "vodka.exe", "larp-znver5.exe", "larp-night.exe", "larp-night-znver5.exe"] {
+            assert!(super::GAME_PROCESSES.contains(&exe), "{exe}");
+        }
     }
 }

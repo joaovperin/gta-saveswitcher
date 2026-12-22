@@ -761,7 +761,7 @@ function versionCell(u, key) {
 }
 
 function repoLink(repo, key, id) {
-  if (repo) return `<button class="link repo" data-mod-page="${esc(repo)}" data-k="mp-${esc(key)}" title="Abrir a página no GitHub">${esc(repo)}</button>`;
+  if (repo) return `<button class="link repo" data-mod-page="${esc(repo)}" data-k="mp-${esc(key)}" title="Abrir a página">${esc(repo.replace('https://', ''))}</button>`;
   return id ? `<button class="link repo add" data-mod-repo="${esc(id)}" data-k="mr-${esc(key)}">Apontar repositório</button>` : '<span>Sem repositório</span>';
 }
 
@@ -794,7 +794,7 @@ function renderMods() {
         <h3>A biblioteca ainda está vazia</h3>
         <p>${found
           ? `Achei <b>${found} mods</b> soltos nas suas builds. Cadastre pra guardar cada um uma vez só e ligar e desligar por perfil.`
-          : 'Cole o link do GitHub de um mod, ou traga um de uma pasta ou de um .zip.'}</p>
+          : 'Cole o link do repositório de um mod, ou traga um de uma pasta ou de um .zip.'}</p>
         <div class="row gap-s" style="justify-content:center">
           ${found ? `<button class="btn primary" id="btnEmptyScan">${icon('search')}Cadastrar os ${found} mods</button>` : ''}
           <button class="btn ${found ? 'ghost' : 'primary'}" id="btnEmptyAdd">${icon('plus')}Adicionar mod</button>
@@ -851,6 +851,8 @@ let noticesHtml = '';
 const noticesClosed = new Set();
 let buildUpdates = null;
 let buildUpdatesBusy = false;
+// Do GitHub o YAGL guarda só "dono/nome"; de outro site, o endereço inteiro.
+const repoUrl = (r) => (r.startsWith('https://') ? r : `https://github.com/${r}`);
 const freshBuilds = () => (buildUpdates || []).filter((u) => u.status === 'update');
 const freshMods = () => (modUpdates || []).filter((u) => u.status === 'update');
 
@@ -883,7 +885,7 @@ function renderNotices() {
     });
   }
   if (appUpdate?.limited || (buildUpdates || []).some((u) => u.limited) || (modUpdates || []).some((u) => u.limited)) {
-    list.push({ id: 'limit', t: 'Não deu pra conferir se há versão nova', x: 'O GitHub limita as consultas por hora. Tente de novo daqui a pouco.', b: 'Tentar de novo' });
+    list.push({ id: 'limit', t: 'Não deu pra conferir se há versão nova', x: 'O site limita as consultas por hora. Tente de novo daqui a pouco.', b: 'Tentar de novo' });
   }
   const html = list.filter((n) => !noticesClosed.has(n.id)).map((n) => `
     <div class="notice" role="status">
@@ -902,7 +904,7 @@ async function checkBuildUpdates(manual) {
   if (buildUpdatesBusy) return;
   buildUpdatesBusy = true;
   renderBuilds();
-  const r = await api('/api/build-updates', { quiet: !manual, busy: manual ? 'Perguntando ao GitHub…' : null });
+  const r = await api('/api/build-updates', { quiet: !manual, busy: manual ? 'Procurando versão nova…' : null });
   buildUpdatesBusy = false;
   if (r) buildUpdates = r.items || [];
   if (manual) noticesClosed.delete('builds');
@@ -921,7 +923,7 @@ async function checkModUpdates(manual) {
   if (modUpdatesBusy) return;
   modUpdatesBusy = true;
   renderMods();
-  const r = await api('/api/mod-updates', { quiet: !manual, busy: manual ? 'Perguntando ao GitHub…' : null });
+  const r = await api('/api/mod-updates', { quiet: !manual, busy: manual ? 'Procurando versão nova…' : null });
   modUpdatesBusy = false;
   if (r) modUpdates = r.items || [];
   if (manual) noticesClosed.delete('mods');
@@ -968,7 +970,7 @@ function renderAppUpdate() {
 }
 
 async function checkAppUpdate(manual) {
-  const r = await api('/api/app-update', { quiet: !manual, busy: manual ? 'Perguntando ao GitHub…' : null });
+  const r = await api('/api/app-update', { quiet: !manual, busy: manual ? 'Procurando versão nova…' : null });
   if (r) appUpdate = r.app;
   if (manual) noticesClosed.delete('app');
   renderAppUpdate();
@@ -1032,15 +1034,15 @@ function openAddModal() {
   $('addRepo').focus();
 }
 
-async function addFromGithub(repo, asset) {
-  const r = await api('/api/mods/scan', { method: 'POST', body: { repo, asset }, busy: 'Baixando do GitHub…' });
+async function addFromRepo(repo, asset) {
+  const r = await api('/api/mods/scan', { method: 'POST', body: { repo, asset }, busy: 'Baixando…' });
   if (!r) return;
   closeModal('addModal');
   if (r.choose) {
-    openMenu('Qual arquivo é o seu?', r.choose.map((n) => ({ icon: 'in', label: n, go: () => addFromGithub(repo, n) })));
+    openMenu('Qual arquivo é o seu?', r.choose.map((n) => ({ icon: 'in', label: n, go: () => addFromRepo(repo, n) })));
     return;
   }
-  openFound(r.candidates || [], 'Mod do GitHub');
+  openFound(r.candidates || [], 'Mod do repositório');
 }
 
 async function scanMods(body, title, only = null) {
@@ -1062,7 +1064,7 @@ function openFound(list, title) {
   scanData = list.filter((c) => !same(c)).map((c) => ({
     ...c, pick: 0, on: !c.libraryId && !c.fromVise, isNew: !c.libraryId,
     builds: c.libraryId ? c.builds : home(c),
-    repo: c.repo ? `https://github.com/${c.repo}` : ''
+    repo: c.repo ? repoUrl(c.repo) : ''
   }));
   if (!scanData.length) { toast('Nada novo por aqui', `Já na biblioteca: ${names(known)}. Pra mudar o repositório ou as builds, use Editar.`); return; }
   if (scanData.length === 1) scanData[0].on = true;
@@ -1152,7 +1154,7 @@ function openModModal(id) {
   $('mmTitle').textContent = m.name;
   $('mmName').value = m.name;
   $('mmDesc').value = m.description || '';
-  $('mmRepo').value = m.repo ? `https://github.com/${m.repo}` : '';
+  $('mmRepo').value = m.repo ? repoUrl(m.repo) : '';
   $('mmDefaultOn').checked = Boolean(m.defaultOn);
   $('mmOpenConfig').classList.toggle('hidden', !m.configFile);
   const u = updateOf(m.key);
@@ -1280,7 +1282,7 @@ function openBuildModal(id = null) {
   $('bmDesc').value = b?.description || '';
   $('bmDir').value = b?.launcherDir || '';
   $('bmExe').value = b?.launcherExe || '';
-  $('bmRepo').value = b?.repo ? `https://github.com/${b.repo}` : '';
+  $('bmRepo').value = b?.repo ? repoUrl(b.repo) : '';
   $('bmRepo').dataset.init = $('bmRepo').value;
   $('bmArgs').value = b?.launcherArgs || '';
   $('bmSaveDir').value = b?.gameSaveDir || '';
@@ -1633,7 +1635,7 @@ function wire() {
   });
   $('btnLooseAll').addEventListener('click', () => scanMods({}, 'Cadastrar mods', looseMods().map((c) => c.key)));
   $('btnAddMod').addEventListener('click', openAddModal);
-  $('addRepoForm').addEventListener('submit', (e) => { e.preventDefault(); const r = $('addRepo').value.trim(); if (r) addFromGithub(r); });
+  $('addRepoForm').addEventListener('submit', (e) => { e.preventDefault(); const r = $('addRepo').value.trim(); if (r) addFromRepo(r); });
   $('smList').addEventListener('change', (e) => {
     const d = e.target.dataset;
     if (d.scan) scanData[Number(d.scan)].on = e.target.checked;

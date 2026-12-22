@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "gta6-saveswitcher"
-version = "1.0.20"
+version = "1.0.21"
 dependencies = [
  "chrono",
  "fs2",

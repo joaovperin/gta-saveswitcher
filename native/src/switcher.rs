@@ -1493,6 +1493,7 @@ impl SaveSwitcher {
             "launcherDir": src.launcher_dir,
             "launcherExe": src.launcher_exe,
             "launcherArgs": src.launcher_args,
+            "repo": src.repo,
             "disableTrueKeys": src.disable_true_keys,
             "disableAchievements": src.disable_achievements,
             "selectAfterCreate": false
@@ -5308,7 +5309,7 @@ impl SaveSwitcher {
         crate::mods::scan_slot(&dir, &m.slot).into_iter().find(|c| c.key == m.key)
     }
 
-    /// Todos os mods, um item cada, com a versão que vale e a mais nova do GitHub. Pra um mod da
+    /// Todos os mods, um item cada, com a versão que vale e a mais nova publicada. Pra um mod da
     /// biblioteca a versão que vale é a dela (é a que vai pras builds); pros outros, a mais antiga
     /// que está numa build. Os plugins do próprio VISE ficam de fora: vêm e se atualizam com ele.
     /// Pergunta por vários repositórios ao mesmo tempo.
@@ -5435,7 +5436,7 @@ impl SaveSwitcher {
         let repo = Self::repo_input(input)?.filter(|r| !r.is_empty());
         let repo = repo.ok_or_else(|| AppError::new("ERR_INVALID_REPO", "Sem repositório", "Não há repositório cadastrado."))?;
         std::process::Command::new("explorer.exe")
-            .arg(format!("https://github.com/{repo}/releases"))
+            .arg(crate::mod_updates::releases_url(&repo))
             .spawn()
             .map_err(|e| AppError::from_io(e, "abrir a página de versões", None))?;
         Ok(())
@@ -5454,7 +5455,7 @@ impl SaveSwitcher {
         repo.filter(|r| *r != crate::mod_updates::repo_of(key, None))
     }
 
-    /// O campo "repo" que veio da tela, já no formato "dono/nome". None se não veio.
+    /// O campo "repo" que veio da tela, já no formato de parse_repo. None se não veio.
     fn repo_input(input: &Value) -> Result<Option<String>, AppError> {
         match input.get("repo").and_then(|v| v.as_str()) {
             None => Ok(None),
@@ -5630,7 +5631,7 @@ impl SaveSwitcher {
     /// Err(nomes) dentro do Ok: há mais de um arquivo e a pessoa precisa escolher.
     fn fetch_mod(&self, repo: &str, wanted: Option<&str>, dest: &Path) -> Result<Result<String, Vec<String>>, AppError> {
         use crate::mod_updates as upd;
-        let fail = |e: String| AppError::new("ERR_MOD_DOWNLOAD", "Não deu pra trazer do GitHub", e);
+        let fail = |e: String| AppError::new("ERR_MOD_DOWNLOAD", "Não deu pra baixar o mod", e);
         let list = upd::fresh_releases(&self.store.data_dir, repo).map_err(fail)?;
         let release = upd::newest(&list).ok_or_else(|| fail("Não achei nenhuma versão publicada.".into()))?;
         let (asset, sha) = match upd::pick_new(repo, release, wanted).map_err(fail)? {
