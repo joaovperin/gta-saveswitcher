@@ -39,7 +39,7 @@ pub struct ModMeta {
     pub default_on: bool,
     #[serde(default)]
     pub source: String,
-    /// "dono/nome" no GitHub. None: a pessoa não disse; vazio: disse que não tem.
+    /// "dono/nome" no GitHub, ou "https://site/dono/nome". None: a pessoa não disse; vazio: disse que não tem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     /// Ids das builds em que ele pode entrar. None: em todas.

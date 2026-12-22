@@ -39,11 +39,13 @@ cargo build --release --manifest-path native/Cargo.toml
 
 A aba **Mods** guarda cada mod uma vez só. Cada perfil liga os seus, e cada mod diz em quais builds pode entrar.
 
-Dá pra adicionar pelo link do GitHub, de uma pasta, de um .zip ou do que já está numa build. Com o repositório apontado, o YAGL avisa ao abrir quando sai versão nova e atualiza a biblioteca e as builds de uma vez. Um mod modificado só recebe o aviso.
+Dá pra adicionar pelo link do repositório (GitHub, GitLab ou qualquer site com Gitea ou Forgejo), de uma pasta, de um .zip ou do que já está numa build. Com o repositório apontado, o YAGL avisa ao abrir quando sai versão nova e atualiza a biblioteca e as builds de uma vez. Um mod modificado só recebe o aviso.
+
+O download só vale se vier do próprio repositório, por HTTPS. No GitHub o SHA-256 é obrigatório; nos outros sites ele é conferido quando o projeto publica um `SHA256SUMS`.
 
 ## Builds
 
-Cada build pode ter um repositório do GitHub, que dá pra trocar em **Editar**. Se a build informa o dela (`recomplauncher.json` ou `version.json`), o YAGL usa esse. Ele compara com a versão da build (`version.json` ou `BUILD.txt`) e avisa quando sai outra, com o link da página. Trocar os arquivos da build fica com você.
+Cada build pode ter um repositório (nos mesmos sites), que dá pra trocar em **Editar**. Se a build informa o dela (`recomplauncher.json` ou `version.json`), o YAGL usa esse. Ele compara com a versão da build (`version.json`, `BUILD.txt` ou as propriedades do exe) e avisa quando sai outra, com o link da página. Trocar os arquivos da build fica com você.
 
 ## Lançar uma versão
 
