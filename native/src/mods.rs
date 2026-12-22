@@ -39,6 +39,9 @@ pub struct ModMeta {
     pub default_on: bool,
     #[serde(default)]
     pub source: String,
+    /// "dono/nome" no GitHub. None: a pessoa não disse; vazio: disse que não tem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default)]
     pub added_at: String,
     #[serde(default)]
@@ -166,18 +169,42 @@ fn common_prefix(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }
 
-/// A pasta da build onde fica um mod desse tipo. O LARP põe os plugins em bin\plugins.
+/// A pasta da build onde fica um mod desse tipo.
+/// Os .asi são carregados pelo VISE, da pasta `plugins_dir` (padrão "plugins") ao lado do
+/// vise.ini / vise_core.dll: na raiz na VODKA, em bin no LARP more better. Uma pasta
+/// plugins solta na raiz de uma build com VISE em bin não é lida por ninguém.
 pub fn slot_dir(build: &Path, slot: &str) -> PathBuf {
-    if slot == "plugins" {
-        let root = build.join("plugins");
-        let bin = build.join("bin").join("plugins");
-        if !root.is_dir() && bin.is_dir() {
-            return bin;
-        }
-        root
-    } else {
-        build.join("mods")
+    if slot != "plugins" {
+        return build.join("mods");
     }
+    for home in [build.join("bin"), build.to_path_buf()] {
+        if home.join("vise_core.dll").is_file() || home.join("vise.ini").is_file() {
+            return home.join(vise_plugins_dir(&home.join("vise.ini")));
+        }
+    }
+    let root = build.join("plugins");
+    let bin = build.join("bin").join("plugins");
+    if !root.is_dir() && bin.is_dir() {
+        return bin;
+    }
+    root
+}
+
+/// O `plugins_dir` do vise.ini, se for um caminho relativo simples; senão "plugins".
+fn vise_plugins_dir(ini: &Path) -> String {
+    let text = fs::read_to_string(ini).unwrap_or_default();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("plugins_dir") {
+                let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !v.is_empty() && !v.contains(':') && !v.starts_with(['\\', '/']) && !v.contains("..") {
+                    return v.to_string();
+                }
+            }
+        }
+    }
+    "plugins".into()
 }
 
 /// Todos os arquivos dentro de `root`, em caminho relativo, sem logs nem links.
@@ -411,6 +438,7 @@ pub fn import(data_dir: &Path, cand: &Candidate, name: Option<&str>, source: &st
                 key: cand.key.clone(),
                 default_on: true,
                 source: String::new(),
+                repo: None,
                 added_at: now.clone(),
                 updated_at: now.clone(),
             }
@@ -656,6 +684,25 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slot, "plugins");
         assert_eq!(Path::new(&found[0].dir), b.join("bin").join("plugins"));
+    }
+
+    #[test]
+    fn plugins_go_where_vise_reads_them() {
+        let t = temp("vise");
+        // LMB: VISE in bin, and a stray plugins folder at the root that nothing loads.
+        let lmb = t.0.join("lmb");
+        put(&lmb.join("bin/vise_core.dll"), "vise");
+        put(&lmb.join("plugins/old.asi"), "old");
+        assert_eq!(slot_dir(&lmb, "plugins"), lmb.join("bin").join("plugins"));
+        // VODKA: VISE at the root.
+        let vodka = t.0.join("vodka");
+        put(&vodka.join("vise_core.dll"), "vise");
+        assert_eq!(slot_dir(&vodka, "plugins"), vodka.join("plugins"));
+        // plugins_dir from vise.ini, relative only.
+        put(&vodka.join("vise.ini"), "[vise]\nplugins_dir = asi\n");
+        assert_eq!(slot_dir(&vodka, "plugins"), vodka.join("asi"));
+        put(&vodka.join("vise.ini"), "[vise]\nplugins_dir = C:\\elsewhere\n");
+        assert_eq!(slot_dir(&vodka, "plugins"), vodka.join("plugins"));
     }
 
     #[test]

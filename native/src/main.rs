@@ -5,6 +5,7 @@ mod errors;
 mod fs_utils;
 mod local_achievements;
 mod logger;
+mod mod_updates;
 mod mods;
 mod direct_launch;
 mod resolution;
@@ -318,6 +319,18 @@ fn handle_api(
         ("POST", "/api/mods/apply") => {
             let res = switcher.apply_mods_now()?;
             Ok((200, json!({ "ok": true, "applied": res["applied"], "state": switcher.get_state()? })))
+        }
+
+        ("GET", "/api/mod-updates") => Ok((200, json!({ "ok": true, "items": switcher.check_mod_updates() }))),
+
+        ("POST", "/api/mod-updates/open") => {
+            switcher.open_mod_page(&body)?;
+            Ok((200, json!({ "ok": true })))
+        }
+
+        ("POST", "/api/mod-updates/install") => {
+            let res = switcher.install_mod_update(&body)?;
+            Ok((200, json!({ "ok": true, "updated": res, "state": switcher.get_state()? })))
         }
 
         ("POST", "/api/game/close") => {

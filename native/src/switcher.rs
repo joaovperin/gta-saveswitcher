@@ -4946,6 +4946,7 @@ impl SaveSwitcher {
                     "key": m.key,
                     "defaultOn": m.default_on,
                     "source": m.source,
+                    "repo": crate::mod_updates::repo_of(&m.key, m.repo.as_deref()),
                     "addedAt": m.added_at,
                     "updatedAt": m.updated_at,
                     "fileCount": files,
@@ -5062,6 +5063,7 @@ impl SaveSwitcher {
             .map(|(key, mut places, name, slot)| {
                 places.sort_by_key(|p| -(p.get("newestMs").and_then(|v| v.as_i64()).unwrap_or(0)));
                 let lib = library.iter().find(|m| m.key == key);
+                let repo = crate::mod_updates::repo_of(&key, lib.and_then(|m| m.repo.as_deref()));
                 let lib_fp = lib.map(|m| crate::mods::library_fingerprint(data, m));
                 let versions = {
                     let mut fps: Vec<&str> = places.iter().filter_map(|p| p.get("fingerprint").and_then(|v| v.as_str())).collect();
@@ -5076,6 +5078,7 @@ impl SaveSwitcher {
                     "places": places,
                     "versions": versions,
                     "libraryId": lib.map(|m| m.id.clone()),
+                    "repo": repo,
                     "libraryFingerprint": lib_fp
                 })
             })
@@ -5096,7 +5099,12 @@ impl SaveSwitcher {
             })?;
         let source = input.get("sourceLabel").and_then(|v| v.as_str()).unwrap_or(&dir).to_string();
         let name = input.get("name").and_then(|v| v.as_str());
-        let m = crate::mods::import(&self.store.data_dir, &cand, name, &source).map_err(Self::mods_error)?;
+        let repo = Self::repo_input(input)?;
+        let mut m = crate::mods::import(&self.store.data_dir, &cand, name, &source).map_err(Self::mods_error)?;
+        if repo.is_some() {
+            m.repo = Self::unless_known(&m.key, repo);
+            crate::mods::save(&self.store.data_dir, &m).map_err(Self::mods_error)?;
+        }
         self.logger.info("MOD_IMPORTED", &format!("Mod \"{}\" na biblioteca (de {}).", m.name, source), None);
         Ok(m)
     }
@@ -5116,6 +5124,9 @@ impl SaveSwitcher {
         }
         if let Some(b) = input.get("defaultOn").and_then(|v| v.as_bool()) {
             m.default_on = b;
+        }
+        if let Some(r) = Self::repo_input(input)? {
+            m.repo = Self::unless_known(&m.key, Some(r));
         }
         m.updated_at = Utc::now().to_rfc3339();
         crate::mods::save(&self.store.data_dir, &m).map_err(Self::mods_error)?;
@@ -5198,6 +5209,191 @@ impl SaveSwitcher {
         let dir = crate::mods::files_dir(&self.store.data_dir, &m.id).to_string_lossy().to_string();
         open_in_explorer(&dir)?;
         Ok(dir)
+    }
+
+    /// Todos os mods que estão em alguma build, com a versão instalada e a mais nova do GitHub.
+    /// Os plugins do próprio VISE ficam de fora: vêm e se atualizam com ele.
+    pub fn check_mod_updates(&self) -> Vec<Value> {
+        use crate::mod_updates as upd;
+        let cfg = self.store.get_config();
+        let library = crate::mods::list(&self.store.data_dir);
+        let mut found: Vec<(&LauncherProfile, crate::mods::Candidate, String)> = Vec::new();
+        for l in &cfg.launchers {
+            let d = l.launcher_dir.trim();
+            if d.is_empty() || !Path::new(d).is_dir() {
+                continue;
+            }
+            for c in crate::mods::scan_build(Path::new(d)) {
+                if c.key.starts_with("plugins:vise-") {
+                    continue;
+                }
+                let chosen = library.iter().find(|m| m.key == c.key).and_then(|m| m.repo.as_deref());
+                let repo = upd::repo_of(&c.key, chosen);
+                found.push((l, c, repo));
+            }
+        }
+        let mut repos: Vec<&str> = found.iter().map(|(_, _, r)| r.as_str()).filter(|r| !r.is_empty()).collect();
+        repos.sort();
+        repos.dedup();
+        let answers: std::collections::HashMap<&str, Result<Vec<upd::Release>, String>> = std::thread::scope(|t| {
+            let asked: Vec<_> = repos.iter().map(|r| (*r, t.spawn(move || upd::releases(r)))).collect();
+            asked
+                .into_iter()
+                .map(|(r, h)| (r, h.join().unwrap_or_else(|_| Err("A consulta falhou.".into()))))
+                .collect()
+        });
+        for (r, a) in &answers {
+            if let Err(e) = a {
+                self.logger.info("MOD_UPDATE_CHECK_FAILED", &format!("{}: {}", r, e), None);
+            }
+        }
+
+        let mut items: Vec<Value> = Vec::new();
+        for (l, c, repo) in &found {
+            let lib = library.iter().find(|m| m.key == c.key);
+            let recipe = upd::recipe(&c.key, repo);
+            let name = lib
+                .map(|m| m.name.clone())
+                .or_else(|| recipe.map(|s| s.name.to_string()))
+                .unwrap_or_else(|| c.name.clone());
+            let build = Path::new(l.launcher_dir.trim());
+            let mut have = None;
+            let (status, newest, error) = match answers.get(repo.as_str()) {
+                None => ("norepo", None, None),
+                Some(Err(e)) => {
+                    have = recipe.and_then(|s| upd::installed(build, s)).flatten();
+                    ("error", None, Some(e.clone()))
+                }
+                Some(Ok(list)) => {
+                    have = upd::installed_version(build, c, recipe, list);
+                    let newest = upd::newest(list);
+                    let status = match (&have, newest) {
+                        (Some(v), Some(r)) if upd::compare(v, r.version()).is_ge() => "current",
+                        (None, _) if recipe.is_none() => "unknown",
+                        _ => "update",
+                    };
+                    (status, newest, None)
+                }
+            };
+            items.push(json!({
+                "key": c.key,
+                "name": name,
+                "repo": repo,
+                "libraryId": lib.map(|m| m.id.clone()),
+                "launcherId": l.id,
+                "launcherName": l.name,
+                "installed": have,
+                "latest": newest.map(|r| r.version()),
+                "publishedAt": newest.map(|r| r.published_at.clone()),
+                "status": status,
+                "error": error
+            }));
+        }
+        items
+    }
+
+    pub fn open_mod_page(&self, input: &Value) -> Result<(), AppError> {
+        let repo = Self::repo_input(input)?.filter(|r| !r.is_empty());
+        let repo = repo.ok_or_else(|| AppError::new("ERR_INVALID_REPO", "Sem repositório", "Esse mod não tem repositório cadastrado."))?;
+        std::process::Command::new("explorer.exe")
+            .arg(format!("https://github.com/{repo}/releases"))
+            .spawn()
+            .map_err(|e| AppError::from_io(e, "abrir a página do mod", None))?;
+        Ok(())
+    }
+
+    /// Só guarda o que difere do que o YAGL já conhece, pra uma lista nova valer pra quem não mexeu.
+    fn unless_known(key: &str, repo: Option<String>) -> Option<String> {
+        repo.filter(|r| *r != crate::mod_updates::repo_of(key, None))
+    }
+
+    /// O campo "repo" que veio da tela, já no formato "dono/nome". None se não veio.
+    fn repo_input(input: &Value) -> Result<Option<String>, AppError> {
+        match input.get("repo").and_then(|v| v.as_str()) {
+            None => Ok(None),
+            Some(t) => crate::mod_updates::parse_repo(t)
+                .map(Some)
+                .map_err(|e| AppError::new("ERR_INVALID_REPO", "Não entendi o repositório", e)),
+        }
+    }
+
+    pub fn install_mod_update(&self, input: &Value) -> Result<Value, AppError> {
+        use crate::mod_updates as upd;
+        let fail = |e: String| {
+            AppError::new("ERR_MOD_UPDATE", "Não deu pra atualizar o mod", e)
+                .with_suggestion("O mod continua como estava. Confira a internet, feche o jogo e tente de novo.")
+        };
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let key = text("key");
+        let slot_name = if key.starts_with("plugins:") { "plugins" } else { "mods" };
+        let cfg = self.store.get_config();
+        let launcher_id = text("launcherId");
+        let l = cfg.launchers.iter().find(|l| l.id == launcher_id).ok_or_else(|| fail("Essa build não está cadastrada.".into()))?;
+        let build = PathBuf::from(l.launcher_dir.trim());
+        let slot = crate::mods::slot_dir(&build, slot_name);
+        let find = || crate::mods::scan_slot(&slot, slot_name).into_iter().find(|c| c.key == key);
+        let cand = find().ok_or_else(|| fail("Esse mod não está nessa build.".into()))?;
+        let binary = cand.binaries.first().cloned().unwrap_or_default();
+        let lib = crate::mods::list(&self.store.data_dir).into_iter().find(|m| m.key == key);
+        let repo = upd::repo_of(&key, lib.as_ref().and_then(|m| m.repo.as_deref()));
+        if repo.is_empty() {
+            return Err(fail("Esse mod não tem repositório cadastrado.".into()));
+        }
+        let recipe = upd::recipe(&key, &repo);
+        let name = lib
+            .as_ref()
+            .map(|m| m.name.clone())
+            .or_else(|| recipe.map(|s| s.name.to_string()))
+            .unwrap_or_else(|| cand.name.clone());
+        self.fail_if_game_running(&cfg)?;
+
+        let tmp = self.store.data_dir.join("tmp").join(format!("mod-update-{}", random_hex(6)));
+        let result = (|| {
+            let list = upd::releases(&repo).map_err(fail)?;
+            let release = upd::newest(&list).ok_or_else(|| fail("Não achei nenhuma versão publicada.".into()))?;
+            let before = upd::installed_version(&build, &cand, recipe, &list);
+            if before.is_none() && recipe.is_none() {
+                return Err(fail("Não reconheço a versão instalada (pode ser modificada), então não troco por cima dela.".into()));
+            }
+            let file = match recipe {
+                Some(s) => upd::download(s, release, &tmp),
+                None => upd::download_any(&repo, &binary, release, &tmp),
+            }
+            .map_err(fail)?;
+            let unpacked = tmp.join("files");
+            if file.extension().is_some_and(|e| e == "zip") {
+                extract_zip_safe(&file, &unpacked)?;
+            } else {
+                fs::create_dir_all(&unpacked)
+                    .and_then(|_| fs::rename(&file, unpacked.join(&binary)))
+                    .map_err(|e| fail(e.to_string()))?;
+            }
+            let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.fail_if_game_running(&cfg)?;
+            let (version, files) = match recipe {
+                Some(s) => upd::install(s, &unpacked, &build).map_err(fail)?,
+                None => {
+                    let v = release.version().to_string();
+                    let n = upd::install_any(&key, &binary, &v, &unpacked, &build).map_err(fail)?;
+                    (v, n)
+                }
+            };
+            // A DLL da biblioteca é a que vale no Jogar: sem isto a versão antiga voltaria.
+            if lib.is_some() {
+                if let Some(c) = find() {
+                    crate::mods::import(&self.store.data_dir, &c, None, &l.name).map_err(Self::mods_error)?;
+                }
+            }
+            Ok::<_, AppError>((before, version, files))
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        let (before, version, files) = result?;
+        self.logger.info(
+            "MOD_UPDATED",
+            &format!("{} {} -> {} em \"{}\" ({} arquivo(s)).", name, before.as_deref().unwrap_or("?"), version, l.name, files),
+            None,
+        );
+        Ok(json!({ "name": name, "launcherName": l.name, "from": before, "to": version, "files": files }))
     }
 
     /// Pede pro jogo fechar, como o X da janela (sem matar o processo).
