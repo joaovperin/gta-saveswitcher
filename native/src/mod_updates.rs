@@ -12,7 +12,7 @@
 //! trocado vai antes para `.saveswitcher-mods-backup\<data>\` dentro da build.
 
 use crate::mods;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -117,7 +117,7 @@ pub fn parse_repo(text: &str) -> Result<String, String> {
     Ok(format!("{owner}/{name}"))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Asset {
     pub name: String,
     pub browser_download_url: String,
@@ -125,7 +125,7 @@ pub struct Asset {
     pub digest: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Release {
     pub tag_name: String,
     #[serde(default)]
@@ -285,17 +285,103 @@ pub fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     if out.status.success() {
         return Ok(out.stdout);
     }
-    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if msg.contains("403") || msg.contains("429") {
-        return Err("O GitHub limitou as consultas por agora. Tente de novo mais tarde.".into());
-    }
-    if msg.contains("404") {
-        return Err("Não achei esse repositório no GitHub (ou ele é privado).".into());
-    }
-    Err(format!("O GitHub não respondeu: {msg}"))
+    Err(curl_error(String::from_utf8_lossy(&out.stderr).trim()))
 }
 
-pub fn releases(repo: &str) -> Result<Vec<Release>, String> {
+const LIMITED: &str = "O GitHub limitou as consultas por agora. Tente de novo mais tarde.";
+
+fn curl_error(msg: &str) -> String {
+    if msg.contains("403") || msg.contains("429") {
+        return LIMITED.into();
+    }
+    if msg.contains("404") {
+        return "Não achei esse repositório no GitHub (ou ele é privado).".into();
+    }
+    format!("O GitHub não respondeu: {msg}")
+}
+
+pub fn is_limited(error: &str) -> bool {
+    error == LIMITED
+}
+
+// A lista de versões vem da API, que sem login só aceita 60 consultas por hora. A página
+// "releases/latest" não tem esse limite e diz qual é a última: a lista só é pedida de novo
+// quando a última muda, e fica guardada em `releases\` na pasta de dados.
+
+/// ".../releases/tag/v1.2" -> "v1.2". Quem não publicou nada cai em ".../releases".
+fn tag_in(url: &str) -> Option<String> {
+    url.split_once("/releases/tag/").map(|(_, t)| t.to_string()).filter(|t| !t.is_empty())
+}
+
+pub fn latest_tag(repo: &str) -> Result<Option<String>, String> {
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let end = curl(&["--max-time", "20", "-I", "-o", "NUL", "-w", "%{url_effective}", &url])?;
+    Ok(tag_in(String::from_utf8_lossy(&end).trim()))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    tag: String,
+    releases: Vec<Release>,
+}
+
+fn kept(file: &Path) -> Option<Kept> {
+    serde_json::from_slice(&fs::read(file).ok()?).ok()
+}
+
+fn cache_file(data_dir: &Path, repo: &str) -> PathBuf {
+    data_dir.join("releases").join(format!("{}.json", repo.replace('/', "__").to_lowercase()))
+}
+
+fn cached(file: &Path, tag: Option<&str>, ask: impl FnOnce() -> Result<Vec<Release>, String>) -> Result<Vec<Release>, String> {
+    if let Some(k) = kept(file).filter(|k| Some(k.tag.as_str()) == tag) {
+        return Ok(k.releases);
+    }
+    let list = ask()?;
+    if let Some(tag) = tag.filter(|t| list.iter().any(|r| r.tag_name == *t)) {
+        let k = Kept { tag: tag.into(), releases: list.clone() };
+        // Sem conseguir guardar, só pergunta de novo na próxima.
+        let _ = file.parent().map(fs::create_dir_all);
+        let _ = serde_json::to_vec(&k).map(|b| fs::write(file, b));
+    }
+    Ok(list)
+}
+
+/// As versões de um repositório cuja última já se sabe qual é.
+pub fn releases_at(data_dir: &Path, repo: &str, tag: Option<&str>) -> Result<Vec<Release>, String> {
+    cached(&cache_file(data_dir, repo), tag, || releases(repo))
+}
+
+pub struct Known {
+    pub releases: Vec<Release>,
+    /// Por que a lista não veio inteira. Aí ela tem a última versão e as que já se conhecia, e só
+    /// serve pra quem sabe dizer a própria versão.
+    pub missing: Option<String>,
+}
+
+fn known(file: &Path, tag: Option<&str>, ask: impl FnOnce() -> Result<Vec<Release>, String>) -> Result<Known, String> {
+    let error = match cached(file, tag, ask) {
+        Ok(releases) => return Ok(Known { releases, missing: None }),
+        Err(e) => e,
+    };
+    let Some(tag) = tag else { return Err(error) };
+    let last = Release { tag_name: tag.into(), published_at: String::new(), draft: false, prerelease: false, assets: Vec::new() };
+    let before = kept(file).map(|k| k.releases).unwrap_or_default();
+    Ok(Known { releases: std::iter::once(last).chain(before).collect(), missing: Some(error) })
+}
+
+/// As versões de um repositório, pra conferir.
+pub fn known_releases(data_dir: &Path, repo: &str) -> Result<Known, String> {
+    known(&cache_file(data_dir, repo), latest_tag(repo)?.as_deref(), || releases(repo))
+}
+
+/// As versões de um repositório, pra baixar: pergunta de novo, porque um arquivo pode ter sido
+/// trocado na mesma versão. Se o GitHub não responde, vale a lista da última conferência.
+pub fn fresh_releases(data_dir: &Path, repo: &str) -> Result<Vec<Release>, String> {
+    releases(repo).or_else(|e| kept(&cache_file(data_dir, repo)).map(|k| k.releases).ok_or(e))
+}
+
+fn releases(repo: &str) -> Result<Vec<Release>, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=60");
     let body = curl(&["--max-time", "20", &url])?;
     let list: Vec<Release> = serde_json::from_slice(&body).map_err(|e| format!("Não entendi a resposta do GitHub: {e}"))?;
@@ -727,6 +813,76 @@ mod tests {
     }
     fn read(p: PathBuf) -> String {
         fs::read_to_string(p).unwrap()
+    }
+    fn rel(tag: &str) -> Release {
+        serde_json::from_value(serde_json::json!({ "tag_name": tag, "published_at": "2026-12-22T00:00:00Z" })).unwrap()
+    }
+
+    #[test]
+    fn the_latest_tag_comes_from_where_the_page_ends_up() {
+        let at = |u: &str| tag_in(u);
+        assert_eq!(at("https://github.com/a/b/releases/tag/v1.0.18").as_deref(), Some("v1.0.18"));
+        assert_eq!(at("https://github.com/novo-dono/b/releases/tag/0.14.5-alpha").as_deref(), Some("0.14.5-alpha"));
+        // Sem release publicada (ou só prévias) a página cai na lista.
+        assert_eq!(at("https://github.com/a/b/releases"), None);
+        assert_eq!(at("https://github.com/a/b/releases/tag/"), None);
+    }
+
+    #[test]
+    fn the_list_is_asked_again_only_when_the_tag_changes() {
+        let t = temp("cache");
+        let f = t.0.join("releases/a__b.json");
+        let asked = std::cell::Cell::new(0);
+        let ask = |tags: &[&str]| {
+            asked.set(asked.get() + 1);
+            Ok(tags.iter().map(|x| rel(x)).collect::<Vec<_>>())
+        };
+        assert_eq!(cached(&f, Some("v1"), || ask(&["v1"])).unwrap().len(), 1);
+        let again = cached(&f, Some("v1"), || ask(&["v1"])).unwrap();
+        assert_eq!((asked.get(), again[0].version(), again[0].published_at.as_str()), (1, "1", "2026-12-22T00:00:00Z"));
+        assert_eq!(cached(&f, Some("v2"), || ask(&["v2", "v1"])).unwrap().len(), 2);
+        assert_eq!(asked.get(), 2);
+        // Sem saber a última, pergunta sempre.
+        cached(&f, None, || ask(&["v2"])).unwrap();
+        assert_eq!(asked.get(), 3);
+    }
+
+    #[test]
+    fn a_bad_answer_is_not_kept() {
+        let t = temp("cache-ruim");
+        let f = t.0.join("a__b.json");
+        assert!(cached(&f, Some("v1"), || Err("caiu".into())).is_err());
+        // A lista ainda não tem a versão que a página mostra: vale agora, mas não fica guardada.
+        assert_eq!(cached(&f, Some("v2"), || Ok(vec![rel("v1")])).unwrap()[0].version(), "1");
+        assert_eq!(cached(&f, Some("v2"), || Ok(vec![rel("v2")])).unwrap()[0].version(), "2");
+        fs::write(&f, "lixo").unwrap();
+        assert_eq!(cached(&f, Some("v2"), || Ok(vec![rel("v2")])).unwrap()[0].version(), "2");
+    }
+
+    #[test]
+    fn without_the_list_the_latest_tag_still_helps() {
+        let t = temp("sem-lista");
+        let f = t.0.join("a__b.json");
+        let no = || Err(LIMITED.to_string());
+        // Nunca viu a lista: só sabe a última.
+        let k = known(&f, Some("v2"), no).unwrap();
+        assert_eq!(newest(&k.releases).unwrap().version(), "2");
+        assert_eq!(k.missing.as_deref(), Some(LIMITED));
+        // Já viu a lista de antes: ela continua valendo, com a última por cima.
+        cached(&f, Some("v1"), || Ok(vec![rel("v1")])).unwrap();
+        let k = known(&f, Some("v2"), no).unwrap();
+        assert_eq!(k.releases.iter().map(|r| r.version()).collect::<Vec<_>>(), ["2", "1"]);
+        // Com a lista, nada falta. Sem a última e sem lista, é erro.
+        assert!(known(&f, Some("v1"), no).unwrap().missing.is_none());
+        assert!(known(&f, None, no).is_err());
+    }
+
+    #[test]
+    fn a_limited_answer_is_told_apart() {
+        assert!(is_limited(&curl_error("curl: (22) The requested URL returned error: 403")));
+        assert!(is_limited(&curl_error("curl: (22) The requested URL returned error: 429")));
+        assert!(!is_limited(&curl_error("curl: (22) The requested URL returned error: 404")));
+        assert!(!is_limited(&curl_error("curl: (6) Could not resolve host: github.com")));
     }
     fn lmb(t: &Temp) -> PathBuf {
         let b = t.0.join("lmb");

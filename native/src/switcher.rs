@@ -5325,15 +5325,15 @@ impl SaveSwitcher {
         let mut repos: Vec<&str> = found.iter().map(|(_, _, r)| r.as_str()).filter(|r| !r.is_empty()).collect();
         repos.sort();
         repos.dedup();
-        let answers: std::collections::HashMap<&str, Result<Vec<upd::Release>, String>> = std::thread::scope(|t| {
-            let asked: Vec<_> = repos.iter().map(|r| (*r, t.spawn(move || upd::releases(r)))).collect();
+        let answers: std::collections::HashMap<&str, Result<upd::Known, String>> = std::thread::scope(|t| {
+            let asked: Vec<_> = repos.iter().map(|r| (*r, t.spawn(move || upd::known_releases(&self.store.data_dir, r)))).collect();
             asked
                 .into_iter()
                 .map(|(r, h)| (r, h.join().unwrap_or_else(|_| Err("A consulta falhou.".into()))))
                 .collect()
         });
         for (r, a) in &answers {
-            if let Err(e) = a {
+            if let Err(e) | Ok(upd::Known { missing: Some(e), .. }) = a {
                 self.logger.info("MOD_UPDATE_CHECK_FAILED", &format!("{}: {}", r, e), None);
             }
         }
@@ -5343,7 +5343,7 @@ impl SaveSwitcher {
             let recipe = upd::recipe(key, repo);
             let answer = answers.get(repo.as_str());
             let list: &[upd::Release] = match answer {
-                Some(Ok(l)) => l,
+                Some(Ok(k)) => &k.releases,
                 _ => &[],
             };
             let here: Vec<(&LauncherProfile, Option<String>)> = places
@@ -5359,6 +5359,7 @@ impl SaveSwitcher {
             let (status, error) = match (answer, newest) {
                 (None, _) => ("norepo", None),
                 (Some(Err(e)), _) => ("error", Some(e.clone())),
+                (Some(Ok(upd::Known { missing: Some(e), .. })), _) if have.is_none() => ("error", Some(e.clone())),
                 (_, Some(r)) => (upd::state_of(have.as_deref(), r, recipe.is_some()), None),
                 (_, None) => ("error", Some("Não achei nenhuma versão publicada.".into())),
             };
@@ -5376,6 +5377,7 @@ impl SaveSwitcher {
                 "latest": newest.map(|r| r.version()),
                 "publishedAt": newest.map(|r| r.published_at.clone()),
                 "status": status,
+                "limited": error.as_deref().is_some_and(upd::is_limited),
                 "error": error,
                 "places": here.iter().map(|(l, v)| json!({ "launcherId": l.id, "launcherName": l.name, "version": v })).collect::<Vec<_>>()
             }));
@@ -5450,7 +5452,7 @@ impl SaveSwitcher {
 
         let tmp = self.store.data_dir.join("tmp").join(format!("mod-update-{}", random_hex(6)));
         let result = (|| {
-            let list = upd::releases(&repo).map_err(fail)?;
+            let list = upd::fresh_releases(&self.store.data_dir, &repo).map_err(fail)?;
             let release = upd::newest(&list).ok_or_else(|| fail("Não achei nenhuma versão publicada.".into()))?;
             let file = match upd::recipe(&key, &repo) {
                 Some(s) => upd::download(s, release, &tmp),
@@ -5591,7 +5593,7 @@ impl SaveSwitcher {
     fn fetch_mod(&self, repo: &str, wanted: Option<&str>, dest: &Path) -> Result<Result<String, Vec<String>>, AppError> {
         use crate::mod_updates as upd;
         let fail = |e: String| AppError::new("ERR_MOD_DOWNLOAD", "Não deu pra trazer do GitHub", e);
-        let list = upd::releases(repo).map_err(fail)?;
+        let list = upd::fresh_releases(&self.store.data_dir, repo).map_err(fail)?;
         let release = upd::newest(&list).ok_or_else(|| fail("Não achei nenhuma versão publicada.".into()))?;
         let (asset, sha) = match upd::pick_new(repo, release, wanted).map_err(fail)? {
             upd::Pick::One(a, sha) => (a, sha),
@@ -5610,14 +5612,26 @@ impl SaveSwitcher {
 
     /// Tem versão nova do YAGL? Sem rede ou sem release publicada, "error" diz o motivo.
     pub fn check_app_update(&self) -> Value {
-        use crate::app_update as app;
+        use crate::{app_update as app, mod_updates as upd};
         let page = format!("https://github.com/{}/releases", app::REPO);
-        match crate::mod_updates::releases(app::REPO) {
-            Err(e) => json!({ "current": app::VERSION, "status": "error", "error": e, "page": page }),
-            Ok(list) => match app::newer(app::VERSION, &list) {
-                Some(r) => json!({ "current": app::VERSION, "status": "update", "latest": r.version(), "publishedAt": r.published_at, "page": page }),
-                None => json!({ "current": app::VERSION, "status": "current", "page": page }),
-            },
+        let tag = upd::latest_tag(app::REPO).and_then(|t| t.ok_or_else(|| "O YAGL ainda não publicou versões.".into()));
+        let tag = match tag {
+            Ok(t) => t,
+            Err(e) => {
+                self.logger.info("APP_UPDATE_CHECK_FAILED", &e, None);
+                return json!({ "current": app::VERSION, "status": "error", "limited": upd::is_limited(&e), "error": e, "page": page });
+            }
+        };
+        match app::newer_tag(app::VERSION, &tag) {
+            Some(v) => {
+                // A data é só um detalhe: sem ela, o aviso sai do mesmo jeito.
+                let date = upd::releases_at(&self.store.data_dir, app::REPO, Some(&tag))
+                    .ok()
+                    .and_then(|l| l.into_iter().find(|r| r.tag_name == tag))
+                    .map(|r| r.published_at);
+                json!({ "current": app::VERSION, "status": "update", "latest": v, "publishedAt": date, "page": page })
+            }
+            None => json!({ "current": app::VERSION, "status": "current", "page": page }),
         }
     }
 
@@ -5630,7 +5644,7 @@ impl SaveSwitcher {
         };
         // Com o jogo aberto o YAGL está contando as horas: reabrir agora perderia a sessão.
         self.fail_if_game_running(&self.store.get_config())?;
-        let list = crate::mod_updates::releases(app::REPO).map_err(fail)?;
+        let list = crate::mod_updates::fresh_releases(&self.store.data_dir, app::REPO).map_err(fail)?;
         let r = app::newer(app::VERSION, &list).ok_or_else(|| fail("Você já está na última versão.".into()))?;
         let exe = std::env::current_exe().map_err(|e| fail(e.to_string()))?;
         let tmp = self.store.data_dir.join("tmp").join(format!("yagl-{}", random_hex(6)));

@@ -18,6 +18,12 @@ pub fn newer<'a>(current: &str, releases: &'a [Release]) -> Option<&'a Release> 
     upd::newest(releases).filter(|r| upd::compare(r.version(), current).is_gt())
 }
 
+/// A versão de uma tag, se for mais nova que a em uso.
+pub fn newer_tag<'a>(current: &str, tag: &'a str) -> Option<&'a str> {
+    let v = tag.trim_start_matches(['v', 'V']);
+    upd::compare(v, current).is_gt().then_some(v)
+}
+
 /// Baixa o exe da release, já conferido, para dentro de `dir`.
 pub fn download(r: &Release, dir: &Path) -> Result<PathBuf, String> {
     let asset = r
@@ -86,6 +92,13 @@ mod tests {
         assert!(newer("1.0.17", &list).is_none());
         assert!(newer("1.1.0", &list).is_none());
         assert!(newer("1.0.0", &[]).is_none());
+    }
+
+    #[test]
+    fn the_tag_alone_tells_if_there_is_a_newer_version() {
+        assert_eq!(newer_tag("1.0.18", "v1.0.19"), Some("1.0.19"));
+        assert_eq!(newer_tag("1.0.19", "v1.0.19"), None);
+        assert_eq!(newer_tag("1.0.20", "v1.0.19"), None);
     }
 
     #[test]
