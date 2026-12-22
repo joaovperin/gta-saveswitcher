@@ -849,12 +849,18 @@ let modUpdatesBusy = false;
 let appUpdate = null;
 let noticesHtml = '';
 const noticesClosed = new Set();
+let buildUpdates = null;
+let buildUpdatesBusy = false;
+const freshBuilds = () => (buildUpdates || []).filter((u) => u.status === 'update');
 const freshMods = () => (modUpdates || []).filter((u) => u.status === 'update');
 
 function renderNotices() {
   const fresh = freshMods();
   $('tabModsCount').classList.toggle('has-update', fresh.length > 0);
   $('tabModsCount').title = fresh.length ? `${fresh.length} com versão nova` : '';
+  const newer = freshBuilds();
+  $('tabBuildsCount').classList.toggle('has-update', newer.length > 0);
+  $('tabBuildsCount').title = newer.length ? `${newer.length} com versão nova` : '';
   $('tabSettingsDot').classList.toggle('hidden', appUpdate?.status !== 'update');
   const list = [];
   if (appUpdate?.status === 'update') {
@@ -868,7 +874,15 @@ function renderNotices() {
       b: fresh.length === 1 ? 'Atualizar' : 'Atualizar todos', l: currentTab === 'mods' ? '' : 'Ver mods'
     });
   }
-  if (appUpdate?.limited || (modUpdates || []).some((u) => u.limited)) {
+  if (newer.length) {
+    list.push({
+      id: 'builds',
+      t: newer.length === 1 ? 'Uma build tem versão nova' : `${newer.length} builds têm versão nova`,
+      x: names(newer.map((u) => `${u.name} ${u.latest}`)),
+      b: newer.length === 1 ? 'Abrir a página' : 'Ver builds', l: newer.length === 1 && currentTab !== 'builds' ? 'Ver builds' : ''
+    });
+  }
+  if (appUpdate?.limited || (buildUpdates || []).some((u) => u.limited) || (modUpdates || []).some((u) => u.limited)) {
     list.push({ id: 'limit', t: 'Não deu pra conferir se há versão nova', x: 'O GitHub limita as consultas por hora. Tente de novo daqui a pouco.', b: 'Tentar de novo' });
   }
   const html = list.filter((n) => !noticesClosed.has(n.id)).map((n) => `
@@ -883,6 +897,25 @@ function renderNotices() {
   noticesHtml = html;
   $('notices').innerHTML = html;
 }
+
+async function checkBuildUpdates(manual) {
+  if (buildUpdatesBusy) return;
+  buildUpdatesBusy = true;
+  renderBuilds();
+  const r = await api('/api/build-updates', { quiet: !manual, busy: manual ? 'Perguntando ao GitHub…' : null });
+  buildUpdatesBusy = false;
+  if (r) buildUpdates = r.items || [];
+  if (manual) noticesClosed.delete('builds');
+  renderBuilds();
+  renderNotices();
+  if (!r || !manual || freshBuilds().length) return;
+  const bad = buildUpdates.find((u) => u.status === 'error');
+  const blind = buildUpdates.filter((u) => u.status === 'norepo' || u.status === 'unknown').map((u) => u.name);
+  if (bad) toast('Não deu pra conferir tudo', `${bad.name}: ${bad.error}`, 'warn');
+  else toast('Nenhuma atualização', blind.length ? `Estas não dá pra comparar: ${names(blind)}.` : 'Todas as builds estão em dia.');
+}
+
+const openRepoPage = (repo) => api('/api/mod-updates/open', { method: 'POST', body: { repo } });
 
 async function checkModUpdates(manual) {
   if (modUpdatesBusy) return;
@@ -1164,7 +1197,20 @@ async function saveMod() {
 // ===========================================================================
 // BUILDS
 // ===========================================================================
+function buildVersion(b) {
+  const u = (buildUpdates || []).find((x) => x.launcherId === b.id);
+  if (!u) return buildUpdatesBusy ? 'conferindo…' : '—';
+  const have = u.installed || 'não informada';
+  const page = (text) => `<button class="link" data-build-act="page" data-id="${esc(b.id)}" data-k="bv-${esc(b.id)}" title="${esc(u.repo)}">${esc(text)}</button>`;
+  if (u.status === 'update') return `${esc(have)} ${page(`${u.latest} disponível`)}`;
+  if (u.status === 'current') return `${esc(have)} · em dia`;
+  if (u.status === 'unknown') return `${esc(have)} ${page(`última: ${u.latest}`)}`;
+  if (u.status === 'error') return `<span title="${esc(u.error)}">${esc(have)} · não deu pra conferir</span>`;
+  return `${esc(have)} · sem repositório`;
+}
+
 function renderBuilds() {
+  $('btnBuildUpdates').disabled = buildUpdatesBusy;
   const grid = $('buildsGrid');
   const list = builds();
   if (!list.length) {
@@ -1184,6 +1230,7 @@ function renderBuilds() {
         ${b.description ? `<p>${esc(b.description)}</p>` : ''}
         <div class="kv">
           <span>Abre</span><code class="${b.exeExists ? '' : 'bad'}" title="${esc(b.resolvedExe)}">${esc(exe)}</code>
+          <span>Versão</span><code class="kv-text">${buildVersion(b)}</code>
           <span>Pasta</span><code class="${b.dirExists ? '' : 'bad'}" title="${esc(b.launcherDir)}">${esc(b.launcherDir || '—')}</code>
           <span>Saves</span><code title="${esc(b.gameSaveDir)}">${esc(saveType)}</code>
           <span>Jogar</span><code>${esc(launchHow)}</code>
@@ -1233,6 +1280,8 @@ function openBuildModal(id = null) {
   $('bmDesc').value = b?.description || '';
   $('bmDir').value = b?.launcherDir || '';
   $('bmExe').value = b?.launcherExe || '';
+  $('bmRepo').value = b?.repo ? `https://github.com/${b.repo}` : '';
+  $('bmRepo').dataset.init = $('bmRepo').value;
   $('bmArgs').value = b?.launcherArgs || '';
   $('bmSaveDir').value = b?.gameSaveDir || '';
   $('bmLaunchMode').value = b?.launchMode === 'direct' ? 'direct' : 'launcher';
@@ -1606,8 +1655,10 @@ function wire() {
     if (d.noticeClose) { noticesClosed.add(d.noticeClose); renderNotices(); }
     else if (d.noticeGo === 'mods') updateMods(freshMods());
     else if (d.noticeGo === 'app') installAppUpdate();
-    else if (d.noticeGo === 'limit') checkAppUpdate(true).then(() => checkModUpdates(true));
+    else if (d.noticeGo === 'builds') { const [u, more] = freshBuilds(); if (u && !more) openRepoPage(u.repo); else switchTab('builds'); }
+    else if (d.noticeGo === 'limit') checkAppUpdate(true).then(() => checkModUpdates(true)).then(() => checkBuildUpdates(true));
     else if (d.noticeMore === 'mods') switchTab('mods');
+    else if (d.noticeMore === 'builds') switchTab('builds');
     else if (d.noticeMore === 'app') api('/api/app-update/open', { method: 'POST', body: {} });
   });
   $('btnAppUpdate').addEventListener('click', installAppUpdate);
@@ -1644,6 +1695,7 @@ function wire() {
 
   // Builds
   $('btnNewBuild').addEventListener('click', () => openBuildModal());
+  $('btnBuildUpdates').addEventListener('click', () => checkBuildUpdates(true));
   $('buildsGrid').addEventListener('click', async (e) => {
     if (e.target.closest('#btnEmptyBuild')) { openBuildModal(); return; }
     const a = e.target.closest('[data-build-act]');
@@ -1652,6 +1704,7 @@ function wire() {
     if (!b) return;
     const act = a.dataset.buildAct;
     if (act === 'use') useBuild(b.id);
+    if (act === 'page') openRepoPage((buildUpdates || []).find((u) => u.launcherId === b.id)?.repo || b.repo);
     if (act === 'edit') openBuildModal(b.id);
     if (act === 'open') api('/api/open-explorer', { method: 'POST', body: { path: b.launcherDir } });
     if (act === 'clone') { const r = await api(`/api/launchers/${encodeURIComponent(b.id)}/duplicate`, { method: 'POST', body: {} }); if (r) toast('Build clonada', r.launcher.name); }
@@ -1686,12 +1739,14 @@ function wire() {
       launcherDir: $('bmDir').value.trim(), launcherExe: $('bmExe').value.trim(), launcherArgs: $('bmArgs').value.trim(),
       gameSaveDir: $('bmSaveDir').value.trim(),
       launchMode: $('bmLaunchMode').value,
+      // Sem mexer no campo, vale o que a build informa.
+      ...($('bmRepo').value.trim() !== $('bmRepo').dataset.init ? { repo: $('bmRepo').value.trim() } : {}),
       disableTrueKeys: Boolean(old?.disableTrueKeys), disableAchievements: Boolean(old?.disableAchievements)
     };
     const r = id
       ? await api(`/api/launchers/${encodeURIComponent(id)}`, { method: 'PUT', body, busy: 'Salvando…' })
       : await api('/api/launchers', { method: 'POST', body: { ...body, selectAfterCreate: true }, busy: 'Conferindo e salvando…' });
-    if (r) { closeModal('buildModal'); toast(id ? 'Build salva' : `"${r.launcher.name}" cadastrada`, id ? '' : 'Já é a build em uso.'); }
+    if (r) { closeModal('buildModal'); checkBuildUpdates(false); toast(id ? 'Build salva' : `"${r.launcher.name}" cadastrada`, id ? '' : 'Já é a build em uso.'); }
   });
 
   // Conquistas
@@ -1825,6 +1880,7 @@ async function boot() {
     tabFromHash();
     scanBuildsQuietly();
     checkModUpdates(false);
+    checkBuildUpdates(false);
     checkAppUpdate(false);
   }
 }

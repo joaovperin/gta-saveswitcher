@@ -1292,7 +1292,9 @@ impl SaveSwitcher {
             last_used_at: None,
             direct_launch: None,
             launch_mode: String::new(),
+            repo: None,
         };
+        let launcher = Self::with_build_repo(launcher, Self::repo_input(input)?);
 
         let select_after = input
             .get("selectAfterCreate")
@@ -1411,6 +1413,7 @@ impl SaveSwitcher {
         next.launcher_dir = norm_dir;
         next.launcher_exe = norm_exe;
         next.game_save_dir = norm_save;
+        next = Self::with_build_repo(next, Self::repo_input(input)?);
 
         let new_save_norm = normalize_win_path(&next.game_save_dir);
         if old_save_norm != new_save_norm {
@@ -1717,6 +1720,7 @@ impl SaveSwitcher {
                 "launcherDir": l.launcher_dir,
                 "launcherExe": l.launcher_exe,
                 "launcherArgs": l.launcher_args,
+                "repo": crate::build_updates::repo_of(l),
                 "disableTrueKeys": l.disable_true_keys,
                 "disableAchievements": l.disable_achievements,
                 "activeProfileId": l.active_profile_id,
@@ -5307,6 +5311,51 @@ impl SaveSwitcher {
     /// Todos os mods, um item cada, com a versão que vale e a mais nova do GitHub. Pra um mod da
     /// biblioteca a versão que vale é a dela (é a que vai pras builds); pros outros, a mais antiga
     /// que está numa build. Os plugins do próprio VISE ficam de fora: vêm e se atualizam com ele.
+    /// Pergunta por vários repositórios ao mesmo tempo.
+    fn ask_repos<'a>(&self, repos: &[&'a str], failed: &str) -> std::collections::HashMap<&'a str, Result<crate::mod_updates::Known, String>> {
+        use crate::mod_updates as upd;
+        let answers: std::collections::HashMap<&str, Result<upd::Known, String>> = std::thread::scope(|t| {
+            let asked: Vec<_> = repos.iter().map(|r| (*r, t.spawn(move || upd::known_releases(&self.store.data_dir, r)))).collect();
+            asked
+                .into_iter()
+                .map(|(r, h)| (r, h.join().unwrap_or_else(|_| Err("A consulta falhou.".into()))))
+                .collect()
+        });
+        for (r, a) in &answers {
+            if let Err(e) | Ok(upd::Known { missing: Some(e), .. }) = a {
+                self.logger.info(failed, &format!("{}: {}", r, e), None);
+            }
+        }
+        answers
+    }
+
+    /// O repositório que veio da tela. Igual ao que a build informa, não é guardado: se a build mudar, acompanha.
+    fn with_build_repo(mut l: LauncherProfile, repo: Option<String>) -> LauncherProfile {
+        if let Some(r) = repo {
+            l.repo = None;
+            if r != crate::build_updates::repo_of(&l) {
+                l.repo = Some(r);
+            }
+        }
+        l
+    }
+
+    /// Se há versão nova de cada build cadastrada. Só avisa: quem troca os arquivos é a pessoa.
+    pub fn check_build_updates(&self) -> Vec<Value> {
+        let builds: Vec<(LauncherProfile, String)> = self
+            .store
+            .get_config()
+            .launchers
+            .into_iter()
+            .map(|l| { let r = crate::build_updates::repo_of(&l); (l, r) })
+            .collect();
+        let mut repos: Vec<&str> = builds.iter().map(|(_, r)| r.as_str()).filter(|r| !r.is_empty()).collect();
+        repos.sort();
+        repos.dedup();
+        let answers = self.ask_repos(&repos, "BUILD_UPDATE_CHECK_FAILED");
+        builds.iter().map(|(l, r)| crate::build_updates::report(l, answers.get(r.as_str()))).collect()
+    }
+
     pub fn check_mod_updates(&self) -> Vec<Value> {
         use crate::mod_updates as upd;
         let cfg = self.store.get_config();
@@ -5325,18 +5374,7 @@ impl SaveSwitcher {
         let mut repos: Vec<&str> = found.iter().map(|(_, _, r)| r.as_str()).filter(|r| !r.is_empty()).collect();
         repos.sort();
         repos.dedup();
-        let answers: std::collections::HashMap<&str, Result<upd::Known, String>> = std::thread::scope(|t| {
-            let asked: Vec<_> = repos.iter().map(|r| (*r, t.spawn(move || upd::known_releases(&self.store.data_dir, r)))).collect();
-            asked
-                .into_iter()
-                .map(|(r, h)| (r, h.join().unwrap_or_else(|_| Err("A consulta falhou.".into()))))
-                .collect()
-        });
-        for (r, a) in &answers {
-            if let Err(e) | Ok(upd::Known { missing: Some(e), .. }) = a {
-                self.logger.info("MOD_UPDATE_CHECK_FAILED", &format!("{}: {}", r, e), None);
-            }
-        }
+        let answers = self.ask_repos(&repos, "MOD_UPDATE_CHECK_FAILED");
 
         let mut items: Vec<Value> = Vec::new();
         for (key, lib, repo) in &found {
@@ -5395,11 +5433,11 @@ impl SaveSwitcher {
 
     pub fn open_mod_page(&self, input: &Value) -> Result<(), AppError> {
         let repo = Self::repo_input(input)?.filter(|r| !r.is_empty());
-        let repo = repo.ok_or_else(|| AppError::new("ERR_INVALID_REPO", "Sem repositório", "Esse mod não tem repositório cadastrado."))?;
+        let repo = repo.ok_or_else(|| AppError::new("ERR_INVALID_REPO", "Sem repositório", "Não há repositório cadastrado."))?;
         std::process::Command::new("explorer.exe")
             .arg(format!("https://github.com/{repo}/releases"))
             .spawn()
-            .map_err(|e| AppError::from_io(e, "abrir a página do mod", None))?;
+            .map_err(|e| AppError::from_io(e, "abrir a página de versões", None))?;
         Ok(())
     }
 
@@ -5422,7 +5460,7 @@ impl SaveSwitcher {
             None => Ok(None),
             Some(t) => crate::mod_updates::parse_repo(t)
                 .map(Some)
-                .map_err(|e| AppError::new("ERR_INVALID_REPO", "Não entendi o repositório", e).with_suggestion("Se o mod não tem repositório, deixe o campo vazio.")),
+                .map_err(|e| AppError::new("ERR_INVALID_REPO", "Não entendi o repositório", e).with_suggestion("Se não há repositório, deixe o campo vazio.")),
         }
     }
 

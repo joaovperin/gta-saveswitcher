@@ -586,6 +586,8 @@ input.deck-in, select.deck-in { width: 170px; flex: none; }
 .kv span { color: var(--faint); }
 .kv code { font: 12px/1.4 var(--mono); color: #d8d5e2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .kv code.bad { color: #ff9aa6; }
+.kv code.kv-text { direction: ltr; }
+.kv-text .link { padding: 0 0 0 6px; font: inherit; color: var(--sun-3); }
 .bcard-foot { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .bcard-foot .btn { margin-right: auto; }
 

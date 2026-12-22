@@ -41,6 +41,10 @@ A aba **Mods** guarda cada mod uma vez só. Cada perfil liga os seus, e cada mod
 
 Dá pra adicionar pelo link do GitHub, de uma pasta, de um .zip ou do que já está numa build. Com o repositório apontado, o YAGL avisa ao abrir quando sai versão nova e atualiza a biblioteca e as builds de uma vez. Um mod modificado só recebe o aviso.
 
+## Builds
+
+Cada build pode ter um repositório do GitHub, que dá pra trocar em **Editar**. Se a build informa o dela (`recomplauncher.json` ou `version.json`), o YAGL usa esse. Ele compara com a versão da build (`version.json` ou `BUILD.txt`) e avisa quando sai outra, com o link da página. Trocar os arquivos da build fica com você.
+
 ## Lançar uma versão
 
 ```bash

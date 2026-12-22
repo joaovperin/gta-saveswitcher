@@ -185,7 +185,10 @@
             <h1>Builds</h1>
             <p>Cada port do jogo, com o que abre, a pasta de save e onde ficam os mods.</p>
           </div>
+          <div class="row gap-s">
+          <button class="btn ghost" id="btnBuildUpdates"><svg><use href="#i-refresh"/></svg>Conferir atualizações</button>
           <button class="btn" id="btnNewBuild"><svg><use href="#i-plus"/></svg>Nova build</button>
+          </div>
         </div>
         <div class="cards" id="buildsGrid"></div>
       </section>
@@ -406,6 +409,10 @@
         <div class="field"><label>Descrição</label><input type="text" id="bmDesc" maxlength="200" placeholder="Opcional" /></div>
         <div class="field"><label>Pasta da build</label>
           <div class="row gap-s"><input type="text" id="bmDir" placeholder="C:\Jogos\..." /><button type="button" class="btn ghost" id="bmPickDir"><svg><use href="#i-folder"/></svg>Procurar</button></div>
+        </div>
+        <div class="field"><label for="bmRepo">Repositório no GitHub</label>
+          <input type="text" id="bmRepo" maxlength="200" placeholder="https://github.com/dono/nome" spellcheck="false" autocomplete="off" />
+          <small class="hint">É de onde vem o aviso de versão nova. Se a build informa o dela, preencho sozinho. Vazio desliga o aviso.</small>
         </div>
         <div class="field"><label>O que abrir no Jogar</label>
           <div class="row gap-s"><select id="bmExeSelect"><option value="">Achados na pasta…</option></select><input type="text" id="bmExe" placeholder="launcher.exe, JOGAR.cmd ou um atalho" /><button type="button" class="btn ghost" id="bmPickExe">Escolher</button></div>
