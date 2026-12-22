@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_update;
 mod cloud;
 mod errors;
 mod fs_utils;
@@ -321,6 +322,18 @@ fn handle_api(
             Ok((200, json!({ "ok": true, "applied": res["applied"], "state": switcher.get_state()? })))
         }
 
+        ("GET", "/api/app-update") => Ok((200, json!({ "ok": true, "app": switcher.check_app_update() }))),
+
+        ("POST", "/api/app-update/open") => {
+            switcher.open_app_page()?;
+            Ok((200, json!({ "ok": true })))
+        }
+
+        ("POST", "/api/app-update/install") => {
+            let res = switcher.install_app_update()?;
+            Ok((200, json!({ "ok": true, "updated": res })))
+        }
+
         ("GET", "/api/mod-updates") => Ok((200, json!({ "ok": true, "items": switcher.check_mod_updates() }))),
 
         ("POST", "/api/mod-updates/open") => {
@@ -603,6 +616,8 @@ fn wants_fullscreen() -> bool {
 /// Pedidos da página que só a thread da janela pode atender.
 enum UiEvent {
     ToggleFullscreen,
+    /// Fechar e abrir de novo, pelo exe que está agora no lugar deste.
+    Restart,
 }
 
 fn main() {
@@ -683,8 +698,9 @@ fn main() {
                 return;
             }
 
-            if path == "/api/window/fullscreen" {
-                let _ = ui_proxy.send_event(UiEvent::ToggleFullscreen);
+            if path == "/api/window/fullscreen" || path == "/api/window/restart" {
+                let restart = path.ends_with("restart");
+                let _ = ui_proxy.send_event(if restart { UiEvent::Restart } else { UiEvent::ToggleFullscreen });
                 let resp = Response::builder()
                     .status(StatusCode::OK)
                     .header("Content-Type", "application/json")
@@ -707,6 +723,8 @@ fn main() {
         .build(&window)
         .expect("Falha ao inicializar WebView2 nativo");
 
+    // Guardado agora: depois da troca, este processo aparece com o nome do exe antigo.
+    let own_exe = std::env::current_exe();
     let switcher_exit = Arc::clone(&switcher);
     if start_fullscreen {
         switcher.logger.info("APP_FULLSCREEN", "Aberto em tela cheia (--fullscreen).", None);
@@ -716,6 +734,15 @@ fn main() {
         if let Event::UserEvent(UiEvent::ToggleFullscreen) = event {
             let next = if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
             window.set_fullscreen(next);
+            return;
+        }
+        if let Event::UserEvent(UiEvent::Restart) = event {
+            if let Ok(exe) = &own_exe {
+                switcher_exit.flush_playtime_on_exit();
+                if std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn().is_ok() {
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
             return;
         }
         if let Event::WindowEvent {

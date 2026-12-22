@@ -1,0 +1,53 @@
+# Publica uma release quando a main recebe um número de versão que ainda não saiu.
+# Pra lançar: node scripts/versao.mjs 1.2.3, commit, PR e merge. O YAGL instalado avisa sozinho.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versão
+        id: versao
+        run: |
+          v=$(node scripts/versao.mjs --check)
+          echo "numero=$v" >> "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$v" > /dev/null 2>&1; then
+            echo "A v$v já saiu. Nada a publicar."
+            echo "nova=nao" >> "$GITHUB_OUTPUT"
+          else
+            echo "nova=sim" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Testes
+        if: steps.versao.outputs.nova == 'sim'
+        run: cargo test --locked --manifest-path native/Cargo.toml
+
+      - name: Compilar
+        if: steps.versao.outputs.nova == 'sim'
+        run: |
+          cargo build --release --locked --manifest-path native/Cargo.toml
+          cp native/target/release/gta6-saveswitcher.exe YAGL.exe
+
+      # O nome YAGL.exe é o que o próprio app procura (native/src/app_update.rs).
+      - name: Publicar
+        if: steps.versao.outputs.nova == 'sim'
+        run: gh release create "v${{ steps.versao.outputs.numero }}" YAGL.exe --target "$GITHUB_SHA" --title "YAGL ${{ steps.versao.outputs.numero }}" --generate-notes

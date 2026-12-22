@@ -34,6 +34,18 @@ Tudo fica organizado no seu `%APPDATA%`:
 cargo build --release --manifest-path native/Cargo.toml
 ```
 
-## Versionamento (Releases)
+## Mods
 
-A versão atual do SaveSwitcher fica sincronizada em `package.json`, `native/Cargo.toml` e no fallback da interface (`public/index.html`). A cada nova release, incremente o último dígito (**patch**, ex.: `1.0.6` → `1.0.7`).
+A aba **Mods** guarda cada mod uma vez só. Cada perfil liga os seus, e cada mod diz em quais builds pode entrar.
+
+Dá pra adicionar pelo link do GitHub, de uma pasta, de um .zip ou do que já está numa build. Com o repositório apontado, o YAGL avisa ao abrir quando sai versão nova e atualiza a biblioteca e as builds de uma vez. Um mod modificado só recebe o aviso.
+
+## Lançar uma versão
+
+```bash
+node scripts/versao.mjs 1.0.18
+```
+
+Isso troca o número em `package.json`, `native/Cargo.toml` e `native/Cargo.lock`. Faça o commit e o merge na `main`: o GitHub Actions (`.github/workflows/release.yml`) testa, compila e publica a release com o `YAGL.exe`. Um merge sem número novo não publica nada.
+
+O YAGL instalado procura versão nova ao abrir, confere o SHA-256 do download, guarda o exe atual como `YAGL.anterior.exe` e abre de novo. A consulta ao GitHub é sem login, então o repositório das releases (`REPO` em `native/src/app_update.rs`) precisa ser público.

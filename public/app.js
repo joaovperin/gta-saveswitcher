@@ -292,7 +292,7 @@ const gameOpen = () => (S?.gameRunning || []).length > 0 || Boolean(S?.activePla
 // ===========================================================================
 // Conversa com o app
 // ===========================================================================
-async function api(url, { method = 'GET', body = null, busy = null, quiet = false } = {}) {
+async function api(url, { method = 'GET', body = null, busy = null, quiet = false, onError = showError } = {}) {
   if (busy) showBusy(busy);
   try {
     const res = await fetch(url, {
@@ -302,13 +302,13 @@ async function api(url, { method = 'GET', body = null, busy = null, quiet = fals
     });
     const data = await res.json().catch(() => ({ ok: false, error: { code: 'ERR_INVALID_RESPONSE', title: 'Resposta estranha do app', message: `HTTP ${res.status}` } }));
     if (!res.ok || !data.ok) {
-      if (!quiet) showError(data.error || { code: 'ERR', title: 'Não deu certo', message: 'A ação não foi concluída.' });
+      if (!quiet) onError(data.error || { code: 'ERR', title: 'Não deu certo', message: 'A ação não foi concluída.' });
       return null;
     }
     if (data.state) setState(data.state);
     return data;
   } catch (e) {
-    if (!quiet) showError({ code: 'ERR_CONNECTION_LOST', title: 'Perdi a conexão com o app', message: 'Feche esta janela e abra o YAGL de novo.', details: { message: e.message } });
+    if (!quiet) onError({ code: 'ERR_CONNECTION_LOST', title: 'Perdi a conexão com o app', message: 'Feche esta janela e abra o YAGL de novo.', details: { message: e.message } });
     return null;
   } finally {
     if (busy) hideBusy();
@@ -364,10 +364,8 @@ function renderAll() {
   document.title = 'YAGL';
   $('appVersion').textContent = `Yet Another GTA VI Launcher · v${S.appVersion}`;
   $('tabModsCount').textContent = mods().length || '';
-  renderModUpdates();
   $('tabBuildsCount').textContent = builds().length || '';
   $('tabBackupsCount').textContent = (S.backups || []).length || '';
-  $('tabSettingsDot').classList.toggle('hidden', true);
 
   renderStage();
   renderLaunch();
@@ -379,6 +377,7 @@ function renderAll() {
   renderAchChips();
   renderPhotos();
   renderLive();
+  renderNotices();
   if (currentTab === 'achievements' && !achData) loadAch();
   moveInk();
 }
@@ -402,7 +401,7 @@ function switchTab(name) {
   if (name === 'achievements') loadAch();
   if (name === 'settings') loadLogs();
   watchCloud(name === 'settings');
-  if (name === 'mods' && !mods().length) scanBuildsQuietly();
+  renderNotices();
 }
 
 // ===========================================================================
@@ -742,6 +741,37 @@ function openConfirm({ title, text = '', details = [], options = [], nameFor = n
 // MODS
 // ===========================================================================
 const SLOT_LABEL = { mods: 'pasta mods', plugins: 'plugins (.asi)' };
+const modOn = (p, m) => Boolean(p.mods?.[m.id] ?? m.defaultOn);
+const buildName = (id) => builds().find((b) => b.id === id)?.name || id;
+const updateOf = (key) => (modUpdates || []).find((u) => u.key === key);
+const names = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} e ${list[list.length - 1]}`);
+
+// A versão de um mod e o que dá pra fazer com ela. Uma vez por mod, na biblioteca ou fora dela.
+function versionCell(u, key) {
+  const pill = (kind, text, title = '') => `<span class="pill ${kind}" title="${esc(title)}"><i></i>${esc(text)}</span>`;
+  if (!u) return modUpdatesBusy ? pill('', 'Conferindo…') : '<span></span>';
+  if (u.status === 'update') {
+    return `<span class="ver" title="Saiu ${esc(relDate(u.publishedAt))}">${esc(u.installed || '?')} → <b>${esc(u.latest)}</b></span>
+      <button class="btn small" data-mod-update="${esc(key)}" data-k="mu-${esc(key)}">Atualizar</button>`;
+  }
+  if (u.status === 'current') return pill('on', `${u.installed} · em dia`);
+  if (u.status === 'unknown') return pill('', `Modificado · a última é ${u.latest}`, 'A versão instalada não é nenhuma das publicadas, então eu só aviso: atualizar apagaria a mudança.');
+  if (u.status === 'error') return pill('', 'Não deu pra conferir', u.error);
+  return '<span></span>';
+}
+
+function repoLink(repo, key, id) {
+  if (repo) return `<button class="link repo" data-mod-page="${esc(repo)}" data-k="mp-${esc(key)}" title="Abrir a página no GitHub">${esc(repo)}</button>`;
+  return id ? `<button class="link repo add" data-mod-repo="${esc(id)}" data-k="mr-${esc(key)}">Apontar repositório</button>` : '<span>Sem repositório</span>';
+}
+
+function modWhere(m) {
+  const present = m.presentIn || [];
+  let t = present.length ? `Em ${names(present.map(buildName))}` : 'Em nenhuma build agora';
+  if (m.builds && m.builds.join() !== present.join()) t += ` · só pode entrar em ${names(m.builds.map(buildName))}`;
+  if (m.inBuild === 'differs') t += ` · em ${buildName(S.selectedLauncherId)} está outra versão, e ao jogar vale a daqui`;
+  return t;
+}
 
 function renderMods() {
   const list = $('modsList');
@@ -754,124 +784,176 @@ function renderMods() {
   const bulk = lib.length > 0 && p;
   $('btnModsAllOn').classList.toggle('hidden', !bulk);
   $('btnModsAllOff').classList.toggle('hidden', !bulk);
+  $('btnModUpdates').disabled = modUpdatesBusy;
+  renderLooseMods();
 
   if (!lib.length) {
-    const found = buildsScanCache?.length || 0;
+    const found = looseMods().length;
     list.innerHTML = `
       <div class="empty">
         <h3>A biblioteca ainda está vazia</h3>
         <p>${found
-          ? `Achei <b>${found} mods</b> soltos nas suas builds. Trago todos pra cá: ficam guardados uma vez só, e daí você liga e desliga por perfil.`
-          : 'Traga os mods que já estão nas suas builds, ou adicione um de uma pasta ou de um .zip.'}</p>
+          ? `Achei <b>${found} mods</b> soltos nas suas builds. Cadastre pra guardar cada um uma vez só e ligar e desligar por perfil.`
+          : 'Cole o link do GitHub de um mod, ou traga um de uma pasta ou de um .zip.'}</p>
         <div class="row gap-s" style="justify-content:center">
-          <button class="btn primary" id="btnEmptyScan">${icon('search')}${found ? `Trazer os ${found} mods` : 'Procurar nas builds'}</button>
-          <button class="btn ghost" id="btnEmptyAdd">${icon('plus')}Adicionar de uma pasta</button>
+          ${found ? `<button class="btn primary" id="btnEmptyScan">${icon('search')}Cadastrar os ${found} mods</button>` : ''}
+          <button class="btn ${found ? 'ghost' : 'primary'}" id="btnEmptyAdd">${icon('plus')}Adicionar mod</button>
         </div>
       </div>`;
     $('modsFoot').textContent = '';
     return;
   }
 
-  const editingSelected = modsProfileId === selectedProfileId;
   list.innerHTML = lib.map((m) => {
-    const on = p ? (p.mods?.[m.id] ?? m.defaultOn) : m.defaultOn;
-    let pill = '';
-    if (editingSelected && build) {
-      if (m.inBuild === 'on') pill = '<span class="pill on"><i></i>Na build</span>';
-      else if (m.inBuild === 'differs') pill = '<span class="pill warn"><i></i>Outra versão na build</span>';
-      else pill = '<span class="pill"><i></i>Fora da build</span>';
-    }
-    const files = (m.binaries || []).join(', ');
+    const on = p ? modOn(p, m) : m.defaultOn;
+    const about = [m.description, modWhere(m)].filter(Boolean).join(' · ');
     return `
       <div class="mod-row ${on ? '' : 'off'}" data-mod-id="${esc(m.id)}">
         <div class="glyph" style="--g:${hueColor(m.key)}">${esc(initials(m.name))}</div>
-        <div class="mod-main"><b>${esc(m.name)}</b><small>${esc(m.description || files)} · ${esc(SLOT_LABEL[m.slot] || m.slot)} · ${esc(m.formattedSize)}</small></div>
-        ${pill || '<span></span>'}
-        <button class="link" data-mod-open="${esc(m.id)}" data-k="mo-${esc(m.id)}">Detalhes</button>
+        <div class="mod-main"><div class="mod-name"><b>${esc(m.name)}</b>${repoLink(m.repo, m.key, m.id)}</div><small title="${esc(about)}">${esc(about)}</small></div>
+        <div class="mod-ver">${versionCell(updateOf(m.key), m.key)}</div>
+        <button class="link" data-mod-open="${esc(m.id)}" data-k="mo-${esc(m.id)}">Editar</button>
         <input type="checkbox" class="switch" data-mod-toggle="${esc(m.id)}" data-k="mt-${esc(m.id)}" ${on ? 'checked' : ''} ${p ? '' : 'disabled'} title="${on ? 'Ligado' : 'Desligado'} em ${esc(p?.name || '')}" />
       </div>`;
   }).join('');
-  const onCount = p ? lib.filter((m) => p.mods?.[m.id] ?? m.defaultOn).length : 0;
+  const onCount = p ? lib.filter((m) => modOn(p, m)).length : 0;
   $('modsFoot').textContent = p
-    ? `${onCount} de ${lib.length} ligados em "${p.name}". ` + (editingSelected
-      ? `Com o jogo fechado, a build ${build ? `"${build.name}"` : 'ativa'} já muda na hora. Nas outras builds muda quando você joga nelas.`
+    ? `${onCount} de ${lib.length} ligados em "${p.name}". ` + (modsProfileId === selectedProfileId
+      ? `Com o jogo fechado, a build ${build ? `"${build.name}"` : 'ativa'} já muda na hora. Nas outras muda quando você joga nelas.`
       : 'Entra na build quando você jogar com este perfil.')
     : '';
 }
 
-// Todos os mods das builds. Os que têm repositório são comparados com a última versão do GitHub.
-let modUpdates = null;
-let modUpdatesBusy = false;
+// Mods que estão numa build e ninguém cadastrou. Os plugins que vêm com o VISE não contam.
+const looseMods = () => (buildsScanCache || []).filter((c) => !c.fromVise && !mods().some((m) => m.key === c.key));
 
-// Quem tem repositório aparece uma vez por build; quem não tem, uma vez só.
-function modUpdateRows() {
-  const order = { update: 0, error: 1, unknown: 2, current: 3, norepo: 4 };
-  const rows = [];
-  for (const u of modUpdates || []) {
-    const same = u.status === 'norepo' && rows.find((r) => r.key === u.key && r.status === 'norepo');
-    if (same) same.launcherName += `, ${u.launcherName}`;
-    else rows.push({ ...u });
-  }
-  return rows.sort((a, b) => order[a.status] - order[b.status]);
-}
-
-function renderModUpdates() {
-  const items = modUpdateRows();
-  const fresh = items.filter((u) => u.status === 'update').length;
-  $('tabModsCount').classList.toggle('has-update', fresh > 0);
-  $('tabModsCount').title = fresh ? `${fresh} atualização(ões) de mod` : '';
-  $('btnModUpdates').disabled = modUpdatesBusy;
-  $('modUpdates').classList.toggle('hidden', !items.length);
-  $('modUpdatesList').innerHTML = items.map((u) => {
-    const have = u.installed || 'versão desconhecida';
-    const line = u.status === 'update' ? `${have} → ${u.latest}, saiu ${relDate(u.publishedAt)}`
-      : u.status === 'error' ? `${have} · ${u.error}`
-        : u.status === 'unknown' ? `Modificado ou sem número de versão. A última no GitHub é a ${u.latest}, de ${relDate(u.publishedAt)}`
-          : u.status === 'norepo' ? 'Aponte o repositório pra eu conferir' : have;
-    const pill = u.status === 'update' ? '<span class="pill warn"><i></i>Tem versão nova</span>'
-      : u.status === 'error' ? '<span class="pill"><i></i>Não deu pra conferir</span>'
-        : u.status === 'unknown' ? '<span class="pill"><i></i>Só aviso</span>'
-        : u.status === 'norepo' ? '<span class="pill"><i></i>Sem repositório</span>'
-        : '<span class="pill on"><i></i>Em dia</span>';
+function renderLooseMods() {
+  const loose = looseMods();
+  $('modsLoose').classList.toggle('hidden', !loose.length || !mods().length);
+  $('btnLooseAll').classList.toggle('hidden', loose.length < 2);
+  $('modsLooseList').innerHTML = loose.map((c) => {
+    const u = updateOf(c.key);
     return `
-      <div class="mod-row">
-        <div class="glyph" style="--g:${hueColor(u.key)}">${esc(initials(u.name))}</div>
-        <div class="mod-main"><b>${esc(u.name)}</b><small title="${esc(line)}">${esc(u.launcherName)} · ${esc(line)}</small></div>
-        ${pill}
-        ${u.repo ? `<button class="link" data-mod-page="${esc(u.repo)}" data-k="mp-${esc(u.key)}-${esc(u.launcherId)}">Página</button>` : '<span></span>'}
-        ${u.status === 'update' ? `<button class="btn small" data-mod-update="${esc(u.key)}" data-build="${esc(u.launcherId)}" data-k="mu-${esc(u.key)}-${esc(u.launcherId)}">Atualizar</button>`
-          : u.status === 'norepo' ? `<button class="btn small ghost" data-mod-repo="${esc(u.libraryId || '')}" data-k="mr-${esc(u.key)}">${u.libraryId ? 'Apontar' : 'Cadastrar'}</button>` : ''}
+      <div class="mod-row loose">
+        <div class="glyph" style="--g:${hueColor(c.key)}">${esc(initials(c.name))}</div>
+        <div class="mod-main"><div class="mod-name"><b>${esc(u?.name || c.name)}</b>${repoLink(c.repo, c.key, '')}</div><small>Em ${esc(names(c.places.map((pl) => pl.launcherName)))}</small></div>
+        <div class="mod-ver">${versionCell(u, c.key)}</div>
+        <button class="btn small ghost" data-mod-add="${esc(c.key)}" data-k="ma-${esc(c.key)}">Cadastrar</button>
       </div>`;
   }).join('');
+}
+
+// ---------------------------------------------------------------- versões novas: mods e YAGL
+let modUpdates = null;
+let modUpdatesBusy = false;
+let appUpdate = null;
+let noticesHtml = '';
+const noticesClosed = new Set();
+const freshMods = () => (modUpdates || []).filter((u) => u.status === 'update');
+
+function renderNotices() {
+  const fresh = freshMods();
+  $('tabModsCount').classList.toggle('has-update', fresh.length > 0);
+  $('tabModsCount').title = fresh.length ? `${fresh.length} com versão nova` : '';
+  $('tabSettingsDot').classList.toggle('hidden', appUpdate?.status !== 'update');
+  const list = [];
+  if (appUpdate?.status === 'update') {
+    list.push({ id: 'app', t: `YAGL ${appUpdate.latest} disponível`, x: `Você está na ${appUpdate.current}. Baixa, troca e abre de novo sozinho.`, b: 'Atualizar e reabrir', l: 'Novidades' });
+  }
+  if (fresh.length) {
+    list.push({
+      id: 'mods',
+      t: fresh.length === 1 ? 'Um mod tem versão nova' : `${fresh.length} mods têm versão nova`,
+      x: names(fresh.map((u) => `${u.name} ${u.latest}`)),
+      b: fresh.length === 1 ? 'Atualizar' : 'Atualizar todos', l: currentTab === 'mods' ? '' : 'Ver mods'
+    });
+  }
+  const html = list.filter((n) => !noticesClosed.has(n.id)).map((n) => `
+    <div class="notice" role="status">
+      ${icon('refresh')}
+      <div><b>${esc(n.t)}</b><span title="${esc(n.x)}">${esc(n.x)}</span></div>
+      ${n.l ? `<button class="link" data-notice-more="${n.id}" data-k="nm-${n.id}">${n.l}</button>` : ''}
+      <button class="btn small primary" data-notice-go="${n.id}" data-k="ng-${n.id}">${n.b}</button>
+      <button class="modal-close" data-notice-close="${n.id}" data-k="nc-${n.id}" title="Esconder até abrir o YAGL de novo">${icon('x')}</button>
+    </div>`).join('');
+  if (html === noticesHtml) return; // a tela se refaz a cada poucos segundos; o aviso não precisa piscar
+  noticesHtml = html;
+  $('notices').innerHTML = html;
 }
 
 async function checkModUpdates(manual) {
   if (modUpdatesBusy) return;
   modUpdatesBusy = true;
-  $('btnModUpdates').disabled = true;
+  renderMods();
   const r = await api('/api/mod-updates', { quiet: !manual, busy: manual ? 'Perguntando ao GitHub…' : null });
   modUpdatesBusy = false;
   if (r) modUpdates = r.items || [];
-  renderModUpdates();
-  if (!r) return;
-  const fresh = modUpdates.filter((u) => u.status === 'update');
-  if (fresh.length) toast('Tem mod pra atualizar', [...new Set(fresh.map((u) => `${u.name} ${u.latest}`))].join(', '));
-  else if (!manual) return;
-  else if (!modUpdates.length) toast('Nada pra conferir', 'Não achei mods nas suas builds.', 'warn');
-  else if (modUpdates.some((u) => u.status === 'error')) toast('Não deu pra conferir tudo', modUpdates.find((u) => u.status === 'error').error, 'warn');
+  if (manual) noticesClosed.delete('mods');
+  renderMods();
+  renderNotices();
+  if (!r || !manual || freshMods().length) return;
+  const of = (st) => modUpdates.filter((u) => u.status === st);
+  if (!modUpdates.length) toast('Nada pra conferir', 'Não achei mods na biblioteca nem nas builds.', 'warn');
+  else if (of('error').length) toast('Não deu pra conferir tudo', `${of('error')[0].name}: ${of('error')[0].error}`, 'warn');
   else {
-    const names = (st) => [...new Set(modUpdates.filter((u) => u.status === st).map((u) => u.name))];
-    const loose = [...names('norepo'), ...names('unknown')];
-    toast('Nenhuma atualização', loose.length ? `Não consigo comparar: ${loose.join(', ')}.` : 'Todos os mods estão em dia.');
+    const blind = [...of('norepo'), ...of('unknown')].map((u) => u.name);
+    toast('Nenhuma atualização', blind.length ? `Estes não dá pra comparar: ${names(blind)}.` : 'Todos os mods estão em dia.');
   }
 }
 
-async function installModUpdate(u) {
-  const r = await api('/api/mod-updates/install', { method: 'POST', body: { key: u.key, launcherId: u.launcherId }, busy: `Atualizando ${u.name}…` });
+async function updateMods(list) {
+  const done = [];
+  let stop = false;
+  for (const [i, u] of list.entries()) {
+    if (stop) break;
+    const r = await api('/api/mod-updates/install', {
+      method: 'POST', body: { key: u.key },
+      busy: `Atualizando ${u.name}${list.length > 1 ? ` (${i + 1} de ${list.length})` : ''}…`,
+      onError: (e) => { showError({ ...e, title: e.code === 'ERR_GAME_RUNNING' ? e.title : `${u.name}: ${e.title}` }); stop = true; }
+    });
+    if (!r) continue;
+    const { to, failed } = r.updated;
+    Object.assign(u, { installed: to, latest: to, status: 'current' });
+    done.push(`${u.name} ${to}`);
+    if (failed.length) toast(`${u.name} não entrou em ${failed[0].launcherName}`, failed[0].error, 'warn');
+  }
+  renderMods();
+  renderNotices();
+  if (done.length) toast(done.length === 1 ? 'Mod atualizado' : `${done.length} mods atualizados`, `${names(done)}. O que foi trocado ficou guardado na build.`);
+}
+
+function renderAppUpdate() {
+  const u = appUpdate;
+  $('btnAppUpdate').classList.toggle('hidden', u?.status !== 'update');
+  $('appUpdateText').textContent = !u ? 'Conferindo…'
+    : u.status === 'update' ? `Você está na ${u.current}. A ${u.latest} saiu ${relDate(u.publishedAt)}.`
+      : u.status === 'current' ? `Você está na ${u.current}, a última.`
+        : `Você está na ${u.current}. Não deu pra ver se há versão nova: ${u.error}`;
+}
+
+async function checkAppUpdate(manual) {
+  const r = await api('/api/app-update', { quiet: !manual, busy: manual ? 'Perguntando ao GitHub…' : null });
+  if (r) appUpdate = r.app;
+  if (manual) noticesClosed.delete('app');
+  renderAppUpdate();
+  renderNotices();
+}
+
+async function installAppUpdate() {
+  const r = await api('/api/app-update/install', { method: 'POST', body: {}, busy: 'Baixando o YAGL novo…' });
   if (!r) return;
-  Object.assign(u, { installed: r.updated.to, latest: r.updated.to, status: 'current' });
-  renderModUpdates();
-  toast(`${u.name} ${r.updated.to}`, `Atualizado em "${u.launcherName}". Os arquivos antigos ficaram guardados na build.`);
+  showBusy(`YAGL ${r.updated.to} pronto. Abrindo de novo…`);
+  fetch('/api/window/restart', { method: 'POST' }).catch(() => {});
+}
+
+// Os botões de versão e de repositório de uma linha. Diz se o clique era num deles.
+function modVersionClick(e) {
+  const d = e.target.closest('button')?.dataset;
+  if (d?.modPage) api('/api/mod-updates/open', { method: 'POST', body: { repo: d.modPage } });
+  else if (d?.modUpdate) { const u = updateOf(d.modUpdate); if (u) updateMods([u]); }
+  else if (d?.modRepo) { openModModal(d.modRepo); $('mmRepo').focus(); }
+  else return false;
+  return true;
 }
 
 async function toggleMod(modId, enabled) {
@@ -890,82 +972,146 @@ async function setAllMods(all) {
 async function scanBuildsQuietly() {
   const r = await api('/api/mods/scan', { method: 'POST', body: {}, quiet: true });
   if (!r) return;
-  buildsScanCache = (r.candidates || []).filter((c) => !c.libraryId);
+  buildsScanCache = r.candidates || [];
   renderMods();
 }
 
-async function scanMods(body, title) {
-  const r = await api('/api/mods/scan', { method: 'POST', body, busy: 'Procurando mods…' });
-  if (!r || r.cancelled) return;
-  const list = r.candidates || [];
-  if (!list.length) { toast('Não achei nenhum mod ali', 'Procuro arquivos .dll e .asi (e o que vem junto com eles).', 'warn'); return; }
-  openScan(list, title);
+function openAddModal() {
+  const loose = looseMods().length;
+  const items = [
+    { icon: 'folder', label: 'De uma pasta', hint: 'A pasta com a DLL/ASI, ou com as pastas mods e plugins', go: () => scanMods({ pick: 'folder' }, 'Mods da pasta') },
+    { icon: 'in', label: 'De um .zip', hint: 'Do jeito que veio do download', go: () => scanMods({ pick: 'zip' }, 'Mods do .zip') },
+    { icon: 'search', label: 'Das builds', hint: loose ? `${loose} ainda fora da biblioteca` : 'O que já está instalado nelas', go: () => scanMods({}, 'Mods nas suas builds') }
+  ];
+  $('addList').innerHTML = items.map((it, i) => `
+    <button class="menu-item" data-add="${i}" data-k="add-${i}">${icon(it.icon)}<div>${esc(it.label)}<small>${esc(it.hint)}</small></div></button>`).join('');
+  $('addList').onclick = (e) => {
+    const b = e.target.closest('[data-add]');
+    if (!b) return;
+    closeModal('addModal');
+    items[Number(b.dataset.add)].go();
+  };
+  $('addRepo').value = '';
+  openModal('addModal');
+  $('addRepo').focus();
 }
 
-function openScan(list, title) {
-  scanData = list.map((c) => ({ ...c, pick: 0 }));
+async function addFromGithub(repo, asset) {
+  const r = await api('/api/mods/scan', { method: 'POST', body: { repo, asset }, busy: 'Baixando do GitHub…' });
+  if (!r) return;
+  closeModal('addModal');
+  if (r.choose) {
+    openMenu('Qual arquivo é o seu?', r.choose.map((n) => ({ icon: 'in', label: n, go: () => addFromGithub(repo, n) })));
+    return;
+  }
+  openFound(r.candidates || [], 'Mod do GitHub');
+}
+
+async function scanMods(body, title, only = null) {
+  const r = await api('/api/mods/scan', { method: 'POST', body, busy: 'Procurando mods…' });
+  if (!r || r.cancelled) return;
+  openFound((r.candidates || []).filter((c) => !only || only.includes(c.key)), title);
+}
+
+function openFound(list, title) {
+  if (!list.length) { toast('Não achei nenhum mod ali', 'Procuro arquivos .dll e .asi (e o que vem junto com eles).', 'warn'); return; }
+  const same = (c) => c.libraryId && c.places.every((pl) => pl.fingerprint === c.libraryFingerprint);
+  const known = list.filter(same).map((c) => c.name);
+  // Entra só onde já está. Um mod que veio de fora vai pra build em uso, até a pessoa abrir pras outras.
+  const home = (c) => {
+    const at = c.places.map((pl) => pl.launcherId).filter(Boolean);
+    const ids = at.length ? at : [S.selectedLauncherId].filter(Boolean);
+    return ids.length === builds().length ? null : ids;
+  };
+  scanData = list.filter((c) => !same(c)).map((c) => ({
+    ...c, pick: 0, on: !c.libraryId && !c.fromVise, isNew: !c.libraryId,
+    builds: c.libraryId ? c.builds : home(c),
+    repo: c.repo ? `https://github.com/${c.repo}` : ''
+  }));
+  if (!scanData.length) { toast('Nada novo por aqui', `Já na biblioteca: ${names(known)}. Pra mudar o repositório ou as builds, use Editar.`); return; }
+  if (scanData.length === 1) scanData[0].on = true;
   $('smTitle').textContent = title;
+  $('smIntro').textContent = known.length ? `Já na biblioteca, sem mudança: ${names(known)}.` : '';
+  $('smIntro').classList.toggle('hidden', !known.length);
   renderScan();
   openModal('scanModal');
 }
 
+// As builds onde um mod pode entrar. null = todas, inclusive as que você cadastrar depois.
+function buildChips(chosen, k) {
+  const chip = (id, name, on, color) => `<button type="button" class="chip small ${on ? 'active' : ''}" data-build-chip="${esc(id)}" data-k="${esc(k)}-${esc(id || 'all')}" style="--c:${esc(color)}"><span>${esc(name)}</span></button>`;
+  return chip('', 'Todas', !chosen, 'var(--accent)') + builds().map((b) => chip(b.id, b.name, Boolean(chosen?.includes(b.id)), b.color || 'var(--accent)')).join('');
+}
+function flipBuild(chosen, id) {
+  if (!id) return null;
+  const next = chosen?.includes(id) ? chosen.filter((x) => x !== id) : [...(chosen || []), id];
+  return next.length ? builds().map((b) => b.id).filter((x) => next.includes(x)) : null;
+}
+
 function renderScan() {
-  const fresh = scanData.filter((c) => !c.libraryId).length;
-  $('smIntro').textContent = fresh
-    ? `Marque o que entra na biblioteca. Quando a mesma DLL está em várias builds, eu guardo uma vez só e escolho a mais nova (dá pra trocar).`
-    : 'Tudo isso já está na biblioteca. Dá pra atualizar algum com a versão de uma build.';
   $('smList').innerHTML = scanData.map((c, i) => {
     const place = c.places[c.pick];
-    const same = c.libraryId && c.libraryFingerprint === place.fingerprint;
-    const where = c.places.map((pl) => pl.launcherName).join(', ');
-    const status = !c.libraryId ? '' : same ? ' · já está na biblioteca' : ' · na biblioteca, mas esta versão é diferente';
     const picker = c.places.length > 1 && c.versions > 1
-      ? `<select data-scan-pick="${i}">${c.places.map((pl, j) => `<option value="${j}" ${j === c.pick ? 'selected' : ''}>Versão de ${esc(pl.launcherName)}</option>`).join('')}</select>`
+      ? `<select data-scan-pick="${i}" data-k="sp-${i}">${c.places.map((pl, j) => `<option value="${j}" ${j === c.pick ? 'selected' : ''}>Versão de ${esc(pl.launcherName)}</option>`).join('')}</select>`
       : '<span></span>';
+    const note = !c.isNew ? 'Já está na biblioteca, mas esta versão é diferente. Marque pra trocar.'
+      : c.fromVise ? 'Este vem junto com o VISE' : `${place.entries.join(', ')} · ${place.formattedSize}`;
     return `
-      <label class="scan-item ${same ? 'done' : ''}">
-        <input type="checkbox" data-scan="${i}" ${(!c.libraryId) ? 'checked' : ''} ${same ? 'disabled' : ''} />
-        <div class="glyph" style="--g:${hueColor(c.key)}">${esc(initials(c.name))}</div>
-        <div><b>${esc(c.name)}${c.libraryId && !same ? ' (atualizar)' : ''}</b><small>${esc(place.entries.join(', '))} · ${esc(place.formattedSize)}<br/>em ${esc(where)}${c.versions > 1 ? ` · ${c.versions} versões diferentes` : ''}${status}</small></div>
-        ${picker}
-        ${same ? '' : `<input type="text" class="scan-repo" data-scan-repo="${i}" value="${esc(c.repo && !c.repo.includes(':') ? `https://github.com/${c.repo}` : c.repo || '')}" placeholder="Repositório no GitHub (pra avisar de atualização)" maxlength="200" spellcheck="false" />`}
-      </label>`;
+      <div class="scan-item ${c.on ? 'on' : ''}">
+        <label class="scan-top">
+          <input type="checkbox" data-scan="${i}" data-k="sc-${i}" ${c.on ? 'checked' : ''} />
+          <div class="glyph" style="--g:${hueColor(c.key)}">${esc(initials(c.name))}</div>
+          <div><b>${esc(c.name)}</b><small>${esc(note)}<br/>de ${esc(names([...new Set(c.places.map((pl) => pl.launcherName))]))}</small></div>
+          ${picker}
+        </label>
+        ${c.on ? `<div class="scan-more">
+          <span>Repositório</span><input type="text" data-scan-repo="${i}" data-k="sr-${i}" value="${esc(c.repo)}" placeholder="https://github.com/dono/nome (pra avisar de atualização)" maxlength="200" spellcheck="false" autocomplete="off" />
+          <span>Entra em</span><div class="chips" data-scan-builds="${i}">${buildChips(c.builds, `sb-${i}`)}</div>
+        </div>` : ''}
+      </div>`;
   }).join('');
-  const n = () => $('smList').querySelectorAll('input[data-scan]:checked').length;
-  const upd = () => { $('smImport').textContent = n() ? `Trazer ${n()}` : 'Trazer'; $('smImport').disabled = !n(); };
-  $('smList').onchange = (e) => {
-    const sel = e.target.closest('[data-scan-pick]');
-    const repo = e.target.closest('[data-scan-repo]');
-    if (repo) scanData[Number(repo.dataset.scanRepo)].repo = repo.value.trim();
-    if (sel) { scanData[Number(sel.dataset.scanPick)].pick = Number(sel.value); }
-    upd();
-  };
-  upd();
+  const n = scanData.filter((c) => c.on).length;
+  $('smImport').textContent = n > 1 ? `Adicionar ${n}` : 'Adicionar';
+  $('smImport').disabled = !n;
 }
 
 async function importScanned() {
-  const picks = [...$('smList').querySelectorAll('input[data-scan]:checked')].map((i) => scanData[Number(i.dataset.scan)]);
+  const picks = scanData.filter((c) => c.on);
   if (!picks.length) return;
   closeModal('scanModal');
-  let ok = 0;
+  const done = [];
+  let failed = null;
   for (const [i, c] of picks.entries()) {
     const place = c.places[c.pick];
     const r = await api('/api/mods/import', {
       method: 'POST',
-      body: { dir: place.dir, key: c.key, sourceLabel: place.launcherName, repo: c.repo || '' },
-      busy: `Trazendo ${c.name} (${i + 1} de ${picks.length})…`
+      body: { dir: place.dir, key: c.key, sourceLabel: place.launcherName, repo: c.repo, builds: c.builds },
+      busy: `Guardando ${c.name} (${i + 1} de ${picks.length})…`,
+      onError: (e) => { failed = e; }
     });
     if (!r) break;
-    ok++;
+    done.push(c);
   }
-  buildsScanCache = null;
-  if (ok) checkModUpdates(false);
-  if (ok) toast(`${ok} mod(s) na biblioteca`, 'Agora é ligar e desligar por perfil. Os arquivos nas builds continuam onde estavam.');
+  if (done.length) {
+    scanBuildsQuietly();
+    checkModUpdates(false);
+    toast(done.length === 1 ? `${done[0].name} na biblioteca` : `${done.length} mods na biblioteca`, 'Ligue ou desligue em cada perfil. Entra na build quando você jogar.');
+  }
+  // O que faltou volta pra tela, pra corrigir (um repositório digitado errado, por exemplo).
+  if (failed) {
+    scanData = scanData.filter((c) => !done.includes(c));
+    renderScan();
+    openModal('scanModal');
+    showError(failed);
+  }
 }
+
+let editing = null; // { id, on: {perfil: ligado}, builds }
 
 function openModModal(id) {
   const m = mods().find((x) => x.id === id);
   if (!m) return;
+  editing = { id, on: Object.fromEntries(profiles().map((p) => [p.id, modOn(p, m)])), builds: m.builds || null };
   $('mmId').value = m.id;
   $('mmTitle').textContent = m.name;
   $('mmName').value = m.name;
@@ -973,16 +1119,43 @@ function openModModal(id) {
   $('mmRepo').value = m.repo ? `https://github.com/${m.repo}` : '';
   $('mmDefaultOn').checked = Boolean(m.defaultOn);
   $('mmOpenConfig').classList.toggle('hidden', !m.configFile);
-  const usedBy = profiles().filter((p) => p.mods?.[m.id] ?? m.defaultOn).map((p) => p.name);
+  const u = updateOf(m.key);
+  $('mmVersion').textContent = !u || u.status === 'norepo' ? 'Com o endereço aqui, eu aviso quando sair versão nova.'
+    : u.status === 'update' ? `Você tem a ${u.installed || '?'}. A ${u.latest} saiu ${relDate(u.publishedAt)}.`
+      : u.status === 'current' ? `Você tem a ${u.installed}, a última.`
+        : u.status === 'unknown' ? `A sua é modificada, então eu só aviso. A última é a ${u.latest}, de ${relDate(u.publishedAt)}.` : u.error;
   $('mmFacts').innerHTML = [
     ['Arquivos', `${(m.binaries || []).join(', ')} (${m.fileCount} no total, ${m.formattedSize})`],
     ['Vai para', SLOT_LABEL[m.slot] || m.slot],
-    ['Ligado em', usedBy.length ? usedBy.join(', ') : 'nenhum perfil'],
+    ['Está em', (m.presentIn || []).map((b) => { const v = u?.places?.find((x) => x.launcherId === b)?.version; return buildName(b) + (v ? ` (${v})` : ''); }).join(', ') || 'nenhuma build agora'],
     ['Veio de', m.source || '—'],
     ['Guardado em', m.folder],
-    ['Atualizado', relDate(m.updatedAt)]
+    ['Mudou', relDate(m.updatedAt)]
   ].map(([k, v]) => `<span>${esc(k)}</span><em>${esc(v)}</em>`).join('');
+  renderModChips();
   openModal('modModal');
+}
+
+function renderModChips() {
+  $('mmProfiles').innerHTML = profiles().map((p) => `
+    <button type="button" class="chip small ${editing.on[p.id] ? 'active' : ''}" data-profile-chip="${esc(p.id)}" data-k="mmp-${esc(p.id)}" style="--c:${esc(p.color || COLORS[0])}"><i></i><span>${esc(p.name)}</span></button>`).join('') || '<span class="hint">Nenhum perfil ainda</span>';
+  $('mmBuilds').innerHTML = buildChips(editing.builds, 'mmb');
+}
+
+async function saveMod() {
+  const { id, on, builds: where } = editing;
+  const body = { name: $('mmName').value.trim(), description: $('mmDesc').value.trim(), defaultOn: $('mmDefaultOn').checked, repo: $('mmRepo').value.trim(), builds: where };
+  const oldRepo = mods().find((x) => x.id === id)?.repo;
+  if (!(await api(`/api/mods/${encodeURIComponent(id)}`, { method: 'PUT', body, busy: 'Salvando…' }))) return;
+  // Depois do mod: "ligado em perfis novos" também vale pra perfil que nunca escolheu.
+  for (const p of profiles()) {
+    const m = mods().find((x) => x.id === id);
+    if (!m || !(p.id in on) || modOn(p, m) === on[p.id]) continue;
+    if (!(await api(`/api/profiles/${encodeURIComponent(p.id)}/mods`, { method: 'POST', body: { modId: id, enabled: on[p.id] } }))) return;
+  }
+  closeModal('modModal');
+  toast('Mod salvo');
+  if (mods().find((x) => x.id === id)?.repo !== oldRepo) checkModUpdates(false);
 }
 
 // ===========================================================================
@@ -1395,36 +1568,60 @@ function wire() {
   $('modsList').addEventListener('change', (e) => { const t = e.target.closest('[data-mod-toggle]'); if (t) toggleMod(t.dataset.modToggle, t.checked); });
   $('modsList').addEventListener('click', (e) => {
     if (e.target.closest('#btnEmptyScan')) { scanMods({}, 'Mods nas suas builds'); return; }
-    if (e.target.closest('#btnEmptyAdd')) { scanMods({ pick: 'folder' }, 'Mods da pasta'); return; }
-    if (e.target.closest('[data-mod-toggle]')) return;
+    if (e.target.closest('#btnEmptyAdd')) { openAddModal(); return; }
+    if (e.target.closest('[data-mod-toggle]') || modVersionClick(e)) return;
     const row = e.target.closest('[data-mod-id]');
     if (row) openModModal(row.dataset.modId);
   });
-  $('btnModUpdates').addEventListener('click', () => checkModUpdates(true));
-  $('modUpdatesList').addEventListener('click', (e) => {
-    const b = e.target.closest('button');
-    if (!b) return;
-    if (b.dataset.modPage) api('/api/mod-updates/open', { method: 'POST', body: { repo: b.dataset.modPage } });
-    else if (b.dataset.modUpdate) {
-      const u = (modUpdates || []).find((x) => x.key === b.dataset.modUpdate && x.launcherId === b.dataset.build);
-      if (u) installModUpdate(u);
-    } else if (b.dataset.modRepo) { openModModal(b.dataset.modRepo); $('mmRepo').focus(); }
-    else if ('modRepo' in b.dataset) scanMods({}, 'Mods nas suas builds');
+  $('btnModUpdates').addEventListener('click', () => { scanBuildsQuietly(); checkModUpdates(true); });
+  $('modsLooseList').addEventListener('click', (e) => {
+    if (modVersionClick(e)) return;
+    const b = e.target.closest('[data-mod-add]');
+    if (b) scanMods({}, 'Cadastrar mod', [b.dataset.modAdd]);
   });
-  $('btnScanBuilds').addEventListener('click', () => scanMods({}, 'Mods nas suas builds'));
-  $('btnAddMod').addEventListener('click', () => openMenu('Adicionar mod', [
-    { icon: 'folder', label: 'De uma pasta', hint: 'A pasta com a DLL/ASI (ou com as pastas mods e plugins)', go: () => scanMods({ pick: 'folder' }, 'Mods da pasta') },
-    { icon: 'in', label: 'De um .zip', hint: 'Do jeito que veio do download', go: () => scanMods({ pick: 'zip' }, 'Mods do .zip') },
-    { icon: 'search', label: 'Das builds', hint: 'O que já está instalado nelas', go: () => scanMods({}, 'Mods nas suas builds') }
-  ]));
+  $('btnLooseAll').addEventListener('click', () => scanMods({}, 'Cadastrar mods', looseMods().map((c) => c.key)));
+  $('btnAddMod').addEventListener('click', openAddModal);
+  $('addRepoForm').addEventListener('submit', (e) => { e.preventDefault(); const r = $('addRepo').value.trim(); if (r) addFromGithub(r); });
+  $('smList').addEventListener('change', (e) => {
+    const d = e.target.dataset;
+    if (d.scan) scanData[Number(d.scan)].on = e.target.checked;
+    else if (d.scanPick) scanData[Number(d.scanPick)].pick = Number(e.target.value);
+    else return;
+    renderScan();
+  });
+  $('smList').addEventListener('input', (e) => { const i = e.target.dataset.scanRepo; if (i) scanData[Number(i)].repo = e.target.value.trim(); });
+  $('smList').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-build-chip]');
+    if (!chip) return;
+    const c = scanData[Number(chip.closest('[data-scan-builds]').dataset.scanBuilds)];
+    c.builds = flipBuild(c.builds, chip.dataset.buildChip);
+    renderScan();
+  });
+  $('notices').addEventListener('click', (e) => {
+    const d = e.target.closest('button')?.dataset;
+    if (!d) return;
+    if (d.noticeClose) { noticesClosed.add(d.noticeClose); renderNotices(); }
+    else if (d.noticeGo === 'mods') updateMods(freshMods());
+    else if (d.noticeGo === 'app') installAppUpdate();
+    else if (d.noticeMore === 'mods') switchTab('mods');
+    else if (d.noticeMore === 'app') api('/api/app-update/open', { method: 'POST', body: {} });
+  });
+  $('btnAppUpdate').addEventListener('click', installAppUpdate);
+  $('btnAppCheck').addEventListener('click', () => checkAppUpdate(true));
+  $('btnAppPage').addEventListener('click', () => api('/api/app-update/open', { method: 'POST', body: {} }));
   $('btnModsAllOn').addEventListener('click', () => setAllMods(true));
   $('btnModsAllOff').addEventListener('click', () => setAllMods(false));
   $('smImport').addEventListener('click', importScanned);
-  $('modForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const r = await api(`/api/mods/${encodeURIComponent($('mmId').value)}`, { method: 'PUT', body: { name: $('mmName').value.trim(), description: $('mmDesc').value.trim(), defaultOn: $('mmDefaultOn').checked, repo: $('mmRepo').value.trim() } });
-    if (r) { closeModal('modModal'); toast('Mod salvo'); checkModUpdates(false); }
+  $('modForm').addEventListener('submit', (e) => { e.preventDefault(); saveMod(); });
+  $('modForm').addEventListener('click', (e) => {
+    const p = e.target.closest('[data-profile-chip]');
+    const b = e.target.closest('[data-build-chip]');
+    if (p) editing.on[p.dataset.profileChip] = !editing.on[p.dataset.profileChip];
+    else if (b) editing.builds = flipBuild(editing.builds, b.dataset.buildChip);
+    else return;
+    renderModChips();
   });
+  $('mmPage').addEventListener('click', () => api('/api/mod-updates/open', { method: 'POST', body: { repo: $('mmRepo').value.trim() } }));
   $('mmOpenFolder').addEventListener('click', () => api(`/api/mods/${encodeURIComponent($('mmId').value)}/open`, { method: 'POST', body: { what: 'folder' } }));
   $('mmOpenConfig').addEventListener('click', () => api(`/api/mods/${encodeURIComponent($('mmId').value)}/open`, { method: 'POST', body: { what: 'config' } }));
   $('mmDelete').addEventListener('click', () => {
@@ -1437,7 +1634,7 @@ function wire() {
       okLabel: 'Tirar', danger: true
     }, async () => {
       const r = await api(`/api/mods/${encodeURIComponent(m.id)}`, { method: 'DELETE', busy: 'Tirando…' });
-      if (r) toast(`"${m.name}" saiu`, r.removed.builds ? `Saiu de ${r.removed.builds} build(s).` : '');
+      if (r) { scanBuildsQuietly(); toast(`"${m.name}" saiu`, r.removed.builds ? `Saiu de ${r.removed.builds} build(s).` : ''); }
     });
   });
 
@@ -1622,8 +1819,9 @@ async function boot() {
   if (d?.state) {
     setState(d.state);
     tabFromHash();
-    if (!mods().length) scanBuildsQuietly();
+    scanBuildsQuietly();
     checkModUpdates(false);
+    checkAppUpdate(false);
   }
 }
 boot();

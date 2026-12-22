@@ -60,6 +60,9 @@
       </div>
     </header>
 
+    <!-- Avisos de versão nova (do YAGL e dos mods) -->
+    <div class="notices" id="notices"></div>
+
     <main class="views">
       <!-- ===== JOGAR ===== -->
       <section class="view active" id="view-play">
@@ -147,11 +150,10 @@
         <div class="view-head">
           <div>
             <h1>Mods</h1>
-            <p>Cada mod fica guardado uma vez só. Cada perfil escolhe quais vão pra build quando você joga.</p>
+            <p>Escolha o perfil e ligue o que ele usa. O que está ligado entra na build quando você joga.</p>
           </div>
           <div class="row gap-s">
             <button class="btn ghost" id="btnModUpdates"><svg><use href="#i-refresh"/></svg>Conferir atualizações</button>
-            <button class="btn ghost" id="btnScanBuilds"><svg><use href="#i-search"/></svg>Procurar nas builds</button>
             <button class="btn" id="btnAddMod"><svg><use href="#i-plus"/></svg>Adicionar mod</button>
           </div>
         </div>
@@ -167,9 +169,12 @@
         </div>
         <div class="mods-list" id="modsList"></div>
         <p class="foot-note" id="modsFoot"></p>
-        <div class="hidden" id="modUpdates">
-          <h3 class="mods-sub">Versões dos mods nas builds</h3>
-          <div class="mods-list" id="modUpdatesList"></div>
+        <div class="hidden" id="modsLoose">
+          <div class="mods-sub">
+            <div><h3>Fora da biblioteca</h3><p>Estão instalados direto numa build. Cadastre pra ligar e desligar por perfil.</p></div>
+            <button class="link" id="btnLooseAll">Cadastrar todos</button>
+          </div>
+          <div class="mods-list" id="modsLooseList"></div>
         </div>
       </section>
 
@@ -304,6 +309,15 @@
             <p class="hint">Vale quando a chave Steam Deck da tela Jogar está ligada. Pra abrir o YAGL em tela cheia pelo Apollo / Moonlight, use <code>YAGL.exe --fullscreen</code>. F11 alterna.</p>
           </div>
           <div class="panel">
+            <h3>Versão do YAGL</h3>
+            <p class="hint" id="appUpdateText">Conferindo…</p>
+            <div class="row gap-s wrap">
+              <button class="btn small hidden" id="btnAppUpdate"><svg><use href="#i-refresh"/></svg>Atualizar e reabrir</button>
+              <button class="btn ghost small" id="btnAppCheck">Conferir agora</button>
+              <button class="btn ghost small" id="btnAppPage">Página de versões</button>
+            </div>
+          </div>
+          <div class="panel">
             <h3>Vice Network</h3>
             <label class="toggle-row plain"><div><b>Faixa de anúncios lá embaixo</b><small>Os patrocinadores de Leonida</small></div><input type="checkbox" class="switch" id="setAds" /></label>
           </div>
@@ -409,16 +423,38 @@
     </form>
   </div>
 
-  <!-- Detalhes do mod -->
+  <!-- Adicionar mod -->
+  <div class="modal-backdrop hidden" id="addModal">
+    <div class="modal">
+      <div class="modal-header"><h2>Adicionar mod</h2><button class="modal-close" data-close-modal="addModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <form class="field" id="addRepoForm">
+          <label for="addRepo">Link do GitHub</label>
+          <div class="row gap-s"><input type="text" id="addRepo" maxlength="200" placeholder="https://github.com/dono/nome" spellcheck="false" autocomplete="off" /><button type="submit" class="btn primary">Baixar</button></div>
+          <p class="hint">Baixo a última versão, e o repositório já fica apontado pra avisar quando sair outra.</p>
+        </form>
+        <div class="or"><span>ou do computador</span></div>
+        <div class="menu-list" id="addList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Editar mod -->
   <div class="modal-backdrop hidden" id="modModal">
     <form class="modal" id="modForm">
-      <div class="modal-header"><h2 id="mmTitle">Mod</h2><button type="button" class="modal-close" data-close-modal="modModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-header"><h2 id="mmTitle">Editar mod</h2><button type="button" class="modal-close" data-close-modal="modModal"><svg><use href="#i-x"/></svg></button></div>
       <div class="modal-body">
         <input type="hidden" id="mmId" />
         <div class="field"><label>Nome</label><input type="text" id="mmName" maxlength="60" required /></div>
         <div class="field"><label>Anotação</label><input type="text" id="mmDesc" maxlength="300" placeholder="O que ele faz, de onde veio" /></div>
-        <div class="field"><label>Repositório no GitHub</label><input type="text" id="mmRepo" maxlength="200" placeholder="https://github.com/dono/nome" spellcheck="false" /></div>
-        <label class="toggle-row plain"><div><b>Ligado em perfis novos</b><small>Perfis que ainda não escolheram usam isto</small></div><input type="checkbox" class="switch" id="mmDefaultOn" /></label>
+        <div class="field">
+          <label>Repositório no GitHub</label>
+          <div class="row gap-s"><input type="text" id="mmRepo" maxlength="200" placeholder="https://github.com/dono/nome" spellcheck="false" autocomplete="off" /><button type="button" class="btn ghost" id="mmPage">Abrir página</button></div>
+          <p class="hint" id="mmVersion"></p>
+        </div>
+        <div class="field"><label>Ligado nos perfis</label><div class="chips" id="mmProfiles"></div></div>
+        <div class="field"><label>Pode entrar nas builds</label><div class="chips" id="mmBuilds"></div></div>
+        <label class="toggle-row plain"><div><b>Ligado em perfis novos</b><small>Vale pros perfis que você criar depois</small></div><input type="checkbox" class="switch" id="mmDefaultOn" /></label>
         <div class="facts" id="mmFacts"></div>
       </div>
       <div class="modal-footer split">
