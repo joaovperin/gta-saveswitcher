@@ -39,6 +39,9 @@ pub struct ModMeta {
     pub default_on: bool,
     #[serde(default)]
     pub source: String,
+    /// "dono/nome" no GitHub. None: a pessoa não disse; vazio: disse que não tem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default)]
     pub added_at: String,
     #[serde(default)]
@@ -435,6 +438,7 @@ pub fn import(data_dir: &Path, cand: &Candidate, name: Option<&str>, source: &st
                 key: cand.key.clone(),
                 default_on: true,
                 source: String::new(),
+                repo: None,
                 added_at: now.clone(),
                 updated_at: now.clone(),
             }

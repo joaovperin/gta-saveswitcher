@@ -323,6 +323,11 @@ fn handle_api(
 
         ("GET", "/api/mod-updates") => Ok((200, json!({ "ok": true, "items": switcher.check_mod_updates() }))),
 
+        ("POST", "/api/mod-updates/open") => {
+            switcher.open_mod_page(&body)?;
+            Ok((200, json!({ "ok": true })))
+        }
+
         ("POST", "/api/mod-updates/install") => {
             let res = switcher.install_mod_update(&body)?;
             Ok((200, json!({ "ok": true, "updated": res, "state": switcher.get_state()? })))

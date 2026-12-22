@@ -1,6 +1,12 @@
-//! Atualizações dos mods do VISE que têm página no GitHub.
+//! Atualizações dos mods que têm página no GitHub.
 //!
-//! A versão instalada é lida do próprio .asi; a mais nova, da última release do GitHub.
+//! O repositório de cada mod vem do cadastro na biblioteca ou, se a pessoa não disse nada, de
+//! KNOWN_REPOS. A versão instalada é lida da própria DLL/ASI: a release mais nova cujo número
+//! aparece nela. Se nenhum aparece (versão modificada, por exemplo), só avisamos qual é a última.
+//!
+//! O Kerosene e o Mirror Styles (SOURCES) têm receita própria, porque o pacote deles traz
+//! arquivos fora da pasta do mod. Os outros usam install_any.
+//!
 //! Atualizar copia só os arquivos do mod pra pasta do VISE. O que vem junto no pacote e pisaria
 //! no VISE (ViceHook.dll, xinput1_4.dll, o atualizador do Kerosene) fica de fora, e o que é
 //! trocado vai antes para `.saveswitcher-mods-backup\<data>\` dentro da build.
@@ -54,8 +60,61 @@ pub const SOURCES: &[Source] = &[
     },
 ];
 
-pub fn source(id: &str) -> Option<&'static Source> {
+#[cfg(test)]
+fn source(id: &str) -> Option<&'static Source> {
     SOURCES.iter().find(|s| s.id == id)
+}
+
+/// A receita própria de um mod, se o repositório é o que ela conhece.
+pub fn recipe(key: &str, repo: &str) -> Option<&'static Source> {
+    SOURCES.iter().find(|s| {
+        let stem = s.binary.split('.').next().unwrap_or("").to_lowercase();
+        key == format!("plugins:{stem}") && s.repo.eq_ignore_ascii_case(repo)
+    })
+}
+
+const KNOWN_REPOS: &[(&str, &str)] = &[
+    ("plugins:kerosene", "ACDevkit/Kerosene"),
+    ("plugins:mirror", "Vausito/mirror-styles"),
+    ("plugins:vicegaragepics", "vicegarage/ViceGaragePics"),
+    ("plugins:gyro-aim", "caitlynfyre/GyroVI"),
+    ("mods:menyoodx12", "joeplenty/menyoo-dx12"),
+    ("mods:variableweather", "Adstar123/VarIable-Weather-Everywhere"),
+];
+
+/// O repositório de um mod: o que a pessoa cadastrou (vazio = nenhum) ou o que já conhecemos.
+pub fn repo_of(key: &str, chosen: Option<&str>) -> String {
+    chosen
+        .or_else(|| KNOWN_REPOS.iter().find(|(k, _)| *k == key).map(|(_, r)| *r))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// "https://github.com/dono/nome/releases" ou "dono/nome" -> "dono/nome". Vazio continua vazio.
+pub fn parse_repo(text: &str) -> Result<String, String> {
+    let bad = || "Use o endereço do GitHub, tipo https://github.com/dono/nome.".to_string();
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    let t = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t);
+    let t = t.strip_prefix("www.").unwrap_or(t);
+    let (path, is_url) = match t.strip_prefix("github.com/") {
+        Some(p) => (p, true),
+        None => (t, false),
+    };
+    let parts: Vec<&str> = path.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').split('/').collect();
+    if parts.len() < 2 || (!is_url && parts.len() != 2) {
+        return Err(bad());
+    }
+    let (owner, name) = (parts[0], parts[1].trim_end_matches(".git"));
+    let ok = |s: &str| {
+        !s.is_empty() && s.len() <= 100 && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !ok(owner) || !ok(name) {
+        return Err(bad());
+    }
+    Ok(format!("{owner}/{name}"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +130,10 @@ pub struct Release {
     pub tag_name: String,
     #[serde(default)]
     pub published_at: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
     #[serde(default)]
     pub assets: Vec<Asset>,
 }
@@ -105,6 +168,49 @@ fn version_in(bytes: &[u8], (before, after): (&str, &str)) -> Option<String> {
     None
 }
 
+/// O número está escrito no arquivo, sozinho? "0.4.2-meu", "0.4.21" e "lib-0.4.2\src" não contam.
+fn names_version(bytes: &[u8], v: &str) -> bool {
+    let mut at = 0;
+    while let Some(i) = find(bytes, v.as_bytes(), at) {
+        let end = i + v.len();
+        let before = match i.checked_sub(1).map(|p| bytes[p]) {
+            None | Some(b'v' | b'V') => true,
+            Some(b) => !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/' | b'\\')),
+        };
+        let after = match bytes.get(end) {
+            None => true,
+            Some(b'.') => !bytes.get(end + 1).is_some_and(|b| b.is_ascii_alphanumeric()),
+            Some(b) => !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'_' | b'/' | b'\\')),
+        };
+        if before && after {
+            return true;
+        }
+        at = i + 1;
+    }
+    false
+}
+
+/// A release mais nova cujo número aparece na DLL/ASI.
+pub fn version_among(bytes: &[u8], releases: &[Release]) -> Option<String> {
+    releases
+        .iter()
+        .map(|r| r.version())
+        .filter(|v| v.contains('.') && v.starts_with(|c: char| c.is_ascii_digit()) && names_version(bytes, v))
+        .max_by(|a, b| compare(a, b))
+        .map(str::to_string)
+}
+
+/// A última versão publicada; prévia só se não houver outra.
+pub fn newest(releases: &[Release]) -> Option<&Release> {
+    let best = |pre: bool| {
+        releases
+            .iter()
+            .filter(|r| !r.draft && r.prerelease == pre)
+            .max_by(|a, b| compare(a.version(), b.version()).then_with(|| a.published_at.cmp(&b.published_at)))
+    };
+    best(false).or_else(|| best(true))
+}
+
 fn binary_path(build: &Path, s: &Source) -> PathBuf {
     mods::slot_dir(build, "plugins").join(s.binary)
 }
@@ -116,6 +222,15 @@ pub fn installed(build: &Path, s: &Source) -> Option<Option<String>> {
         return None;
     }
     Some(fs::read(p).ok().and_then(|b| version_in(&b, s.marker)))
+}
+
+/// A versão que está na build, pela receita ou pelos números das releases.
+pub fn installed_version(build: &Path, c: &mods::Candidate, recipe: Option<&Source>, releases: &[Release]) -> Option<String> {
+    if let Some(s) = recipe {
+        return installed(build, s).flatten();
+    }
+    let bytes = fs::read(Path::new(&c.dir).join(c.binaries.first()?)).ok()?;
+    version_among(&bytes, releases)
 }
 
 fn parse(v: &str) -> (Vec<u64>, &str) {
@@ -161,13 +276,20 @@ fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     if msg.contains("403") || msg.contains("429") {
         return Err("O GitHub limitou as consultas por agora. Tente de novo mais tarde.".into());
     }
+    if msg.contains("404") {
+        return Err("Não achei esse repositório no GitHub (ou ele é privado).".into());
+    }
     Err(format!("O GitHub não respondeu: {msg}"))
 }
 
-pub fn latest(s: &Source) -> Result<Release, String> {
-    let url = format!("https://api.github.com/repos/{}/releases/latest", s.repo);
+pub fn releases(repo: &str) -> Result<Vec<Release>, String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=60");
     let body = curl(&["--max-time", "20", &url])?;
-    serde_json::from_slice(&body).map_err(|e| format!("Não entendi a resposta do GitHub: {e}"))
+    let list: Vec<Release> = serde_json::from_slice(&body).map_err(|e| format!("Não entendi a resposta do GitHub: {e}"))?;
+    if newest(&list).is_none() {
+        return Err("Esse repositório não publica versões (releases).".into());
+    }
+    Ok(list)
 }
 
 fn pick_asset<'a>(s: &Source, r: &'a Release) -> Result<(&'a Asset, String), String> {
@@ -176,7 +298,13 @@ fn pick_asset<'a>(s: &Source, r: &'a Release) -> Result<(&'a Asset, String), Str
         .iter()
         .find(|a| a.name.starts_with(s.asset.0) && a.name.ends_with(s.asset.1))
         .ok_or_else(|| format!("A versão {} não tem o arquivo .zip que eu conheço.", r.version()))?;
-    if !a.browser_download_url.starts_with(&format!("https://github.com/{}/releases/download/", s.repo)) {
+    checked(s.repo, a)
+}
+
+/// Só vale arquivo da página do próprio mod e com SHA-256 publicado.
+fn checked<'a>(repo: &str, a: &'a Asset) -> Result<(&'a Asset, String), String> {
+    let base = format!("https://github.com/{repo}/releases/download/").to_lowercase();
+    if !a.browser_download_url.to_lowercase().starts_with(&base) {
         return Err("O endereço do download não é o da página do mod.".into());
     }
     let sha = a
@@ -187,11 +315,36 @@ fn pick_asset<'a>(s: &Source, r: &'a Release) -> Result<(&'a Asset, String), Str
     Ok((a, sha.to_lowercase()))
 }
 
-/// Baixa o .zip da release e confere com o SHA-256 que o GitHub publica.
+/// O arquivo de um mod sem receita: o único .zip; se há vários (um por port, por exemplo), a
+/// DLL/ASI solta; sem ela, o único .zip que começa com o nome do mod.
+fn pick_any<'a>(repo: &str, binary: &str, r: &'a Release) -> Result<(&'a Asset, String), String> {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let stem = plain(binary.rsplit_once('.').map(|(s, _)| s).unwrap_or(binary));
+    let zips: Vec<&Asset> = r.assets.iter().filter(|a| a.name.to_lowercase().ends_with(".zip")).collect();
+    let named: Vec<&Asset> = zips.iter().copied().filter(|a| plain(&a.name).starts_with(&stem)).collect();
+    let one = |v: &[&'a Asset]| if v.len() == 1 { Some(v[0]) } else { None };
+    let loose = r.assets.iter().find(|a| a.name.eq_ignore_ascii_case(binary));
+    let a = one(&zips)
+        .or(loose)
+        .or_else(|| one(&named))
+        .ok_or_else(|| format!("A versão {} não tem um arquivo que eu saiba escolher sozinho. Baixe pela página do mod.", r.version()))?;
+    checked(repo, a)
+}
+
 pub fn download(s: &Source, r: &Release, dir: &Path) -> Result<PathBuf, String> {
     let (asset, want) = pick_asset(s, r)?;
+    fetch(asset, &want, dir)
+}
+
+pub fn download_any(repo: &str, binary: &str, r: &Release, dir: &Path) -> Result<PathBuf, String> {
+    let (asset, want) = pick_any(repo, binary, r)?;
+    fetch(asset, &want, dir)
+}
+
+/// Baixa o arquivo da release e confere com o SHA-256 que o GitHub publica.
+fn fetch(asset: &Asset, want: &str, dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let zip = dir.join("pacote.zip");
+    let zip = dir.join(if asset.name.to_lowercase().ends_with(".zip") { "pacote.zip" } else { "pacote.bin" });
     curl(&["--max-time", "300", "-o", &zip.to_string_lossy(), &asset.browser_download_url])?;
     let bytes = fs::read(&zip).map_err(|e| e.to_string())?;
     let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
@@ -279,41 +432,105 @@ pub fn install(s: &Source, unpacked: &Path, build: &Path) -> Result<(String, usi
         .ok_or_else(|| format!("O pacote não tem o {} onde eu esperava.", s.binary))?;
     let bytes = fs::read(&new_asi.0).map_err(|e| e.to_string())?;
     let version = version_in(&bytes, s.marker).ok_or_else(|| format!("Não consegui ler a versão do {} novo.", s.binary))?;
-    if let Ok(bridge) = fs::read(home.join("ViceHook.dll")) {
-        let missing = missing_functions(&bytes, &bridge);
-        if !missing.is_empty() {
-            return Err(format!(
-                "A versão {version} precisa de um VISE mais novo (falta {} no ViceHook.dll dele). Atualize o VISE primeiro.",
-                missing.join(", ")
-            ));
-        }
-    }
-
-    let aside = build
-        .join(mods::BACKUP_DIR)
-        .join(format!("{}-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"), s.id));
-    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    let result = (|| -> std::io::Result<()> {
-        for (src, rel) in &files {
+    fits_vise(&bytes, &home, &version)?;
+    let moves: Vec<_> = files
+        .into_iter()
+        .map(|(src, rel)| {
             let dst = match rel.strip_prefix("plugins/") {
                 Some(r) => plugins.join(r),
-                None => home.join(rel),
+                None => home.join(&rel),
             };
-            let old = fs::read(&dst).ok();
+            (src, dst, rel)
+        })
+        .collect();
+    let n = swap(build, s.id, &moves)?;
+    Ok((version, n))
+}
+
+fn fits_vise(plugin: &[u8], home: &Path, version: &str) -> Result<(), String> {
+    let Ok(bridge) = fs::read(home.join("ViceHook.dll")) else { return Ok(()) };
+    let missing = missing_functions(plugin, &bridge);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "A versão {version} precisa de um VISE mais novo (falta {} no ViceHook.dll dele). Atualize o VISE primeiro.",
+        missing.join(", ")
+    ))
+}
+
+/// Atualiza um mod sem receita: a DLL/ASI e o que mora com ela na mesma pasta do pacote.
+/// Config que já existe na build não é trocada. Devolve quantos arquivos mudaram.
+pub fn install_any(key: &str, binary: &str, version: &str, unpacked: &Path, build: &Path) -> Result<usize, String> {
+    let slot = key.split(':').next().unwrap_or("mods");
+    let new = all_files(unpacked)
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(binary)))
+        .min_by_key(|p| {
+            let in_slot = p.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case(slot));
+            (!in_slot, p.components().count())
+        })
+        .ok_or_else(|| format!("O pacote da versão {version} não tem o {binary}."))?;
+    let bytes = fs::read(&new).map_err(|e| e.to_string())?;
+    if !names_version(&bytes, version) {
+        return Err(format!("O {binary} do pacote não diz que é a versão {version}, então não instalei."));
+    }
+    let from = new.parent().unwrap_or(unpacked);
+    let beside = [Some(from), from.parent().filter(|p| p.starts_with(unpacked))];
+    if slot == "plugins" && beside.into_iter().flatten().any(|d| !all_files(&d.join("scripts")).is_empty()) {
+        return Err(format!("A versão {version} também traz scripts do VISE, que eu não sei instalar sozinho. Baixe pela página do mod."));
+    }
+    let to = mods::slot_dir(build, slot);
+    if slot == "plugins" {
+        fits_vise(&bytes, to.parent().unwrap_or(build), version)?;
+    }
+    let cand = mods::scan_slot(from, slot)
+        .into_iter()
+        .find(|c| c.key == key)
+        .ok_or_else(|| format!("O pacote da versão {version} não tem o {binary}."))?;
+    let mut moves = Vec::new();
+    for entry in &cand.entries {
+        let p = from.join(entry);
+        let files = if p.is_dir() { all_files(&p) } else { vec![p] };
+        for src in files {
+            let rel = rel_of(from, &src);
+            let dst = to.join(&rel);
+            let config = src
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .is_some_and(|e| matches!(e.as_str(), "ini" | "json" | "toml" | "cfg"));
+            if !(config && dst.exists()) {
+                moves.push((src, dst, format!("{slot}/{rel}")));
+            }
+        }
+    }
+    swap(build, &key.replace(':', "-"), &moves)
+}
+
+/// Copia (origem, destino, nome no backup). O que é trocado vai antes pro backup da build e, se
+/// algo falhar no meio, tudo volta. Devolve quantos arquivos mudaram.
+fn swap(build: &Path, label: &str, files: &[(PathBuf, PathBuf, String)]) -> Result<usize, String> {
+    let aside = build
+        .join(mods::BACKUP_DIR)
+        .join(format!("{}-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"), label));
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let result = (|| -> std::io::Result<()> {
+        for (src, dst, rel) in files {
+            let old = fs::read(dst).ok();
             if old.is_some() && old == fs::read(src).ok() {
                 continue;
             }
             let kept = if dst.exists() {
                 let k = aside.join(rel);
                 fs::create_dir_all(k.parent().unwrap_or(&aside))?;
-                fs::copy(&dst, &k)?;
+                fs::copy(dst, &k)?;
                 Some(k)
             } else {
-                fs::create_dir_all(dst.parent().unwrap_or(&home))?;
+                fs::create_dir_all(dst.parent().unwrap_or(build))?;
                 None
             };
             done.push((dst.clone(), kept));
-            fs::copy(src, &dst)?;
+            fs::copy(src, dst)?;
         }
         Ok(())
     })();
@@ -333,7 +550,7 @@ pub fn install(s: &Source, unpacked: &Path, build: &Path) -> Result<(String, usi
             format!("Não deu pra copiar os arquivos ({e}), e {stuck} não voltaram. Os originais estão em {}", aside.display())
         });
     }
-    Ok((version, done.len()))
+    Ok(done.len())
 }
 
 // ---------------------------------------------------------------- o .asi novo combina com o ViceHook.dll do VISE?
@@ -537,6 +754,8 @@ mod tests {
         let rel = |url: &str, digest: Option<&str>| Release {
             tag_name: "v0.14.5-alpha".into(),
             published_at: String::new(),
+            draft: false,
+            prerelease: false,
             assets: vec![
                 Asset { name: "Kerosene-0.14.5-alpha-victory-darner.zip".into(), browser_download_url: "x".into(), digest: None },
                 Asset { name: "Kerosene-0.14.5-alpha-larp.zip".into(), browser_download_url: url.into(), digest: digest.map(Into::into) },
@@ -546,5 +765,118 @@ mod tests {
         assert_eq!(pick_asset(k, &rel(good, Some("sha256:AB"))).unwrap().1, "ab");
         assert!(pick_asset(k, &rel(good, None)).is_err());
         assert!(pick_asset(k, &rel("https://example.com/a.zip", Some("sha256:ab"))).is_err());
+    }
+
+    // ---- qualquer mod com repositório
+
+    fn release(repo: &str, tag: &str, assets: &[&str]) -> Release {
+        Release {
+            tag_name: tag.into(),
+            published_at: String::new(),
+            draft: false,
+            prerelease: false,
+            assets: assets
+                .iter()
+                .map(|n| Asset {
+                    name: n.to_string(),
+                    browser_download_url: format!("https://github.com/{repo}/releases/download/{tag}/{n}"),
+                    digest: Some("sha256:AB".into()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_repository_can_be_pasted_in_any_usual_form() {
+        for t in ["Vausito/mirror-styles", "https://github.com/Vausito/mirror-styles", " github.com/Vausito/mirror-styles.git ", "https://www.github.com/Vausito/mirror-styles/releases/tag/v1?x=1#y"] {
+            assert_eq!(parse_repo(t).unwrap(), "Vausito/mirror-styles", "{t}");
+        }
+        assert_eq!(parse_repo("  ").unwrap(), "");
+        for t in ["mirror", "https://gitlab.com/a/b", "a/..", "a b/c", "https://github.com/a", "https://evil.com/github.com/a/b"] {
+            assert!(parse_repo(t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn what_the_user_typed_wins_over_the_known_repository() {
+        assert_eq!(repo_of("mods:menyoodx12", None), "joeplenty/menyoo-dx12");
+        assert_eq!(repo_of("mods:menyoodx12", Some("me/fork")), "me/fork");
+        assert_eq!(repo_of("mods:menyoodx12", Some("")), "");
+        assert_eq!(repo_of("mods:whatever", None), "");
+    }
+
+    #[test]
+    fn installed_version_is_the_newest_release_named_in_the_file() {
+        let r: Vec<_> = ["v0.4.10", "v0.4.2", "v0.4.1"].iter().map(|t| release("a/b", t, &[])).collect();
+        assert_eq!(version_among(b"x\0" as &[u8], &r), None);
+        assert_eq!(version_among(b"\0old 0.4.1\0GyroVI 0.4.2\0", &r).as_deref(), Some("0.4.2"));
+        assert_eq!(version_among(b"Attachv4.3.1 Universal", &[release("a/b", "v4.3.1", &[])]).as_deref(), Some("4.3.1"));
+        // A changed build, a longer number and a library's folder are not that release.
+        assert_eq!(version_among(b"GyroVI 0.4.2-phone.8, \x000.4.21\x001.0.4.2\0lib-0.4.1\\src\0", &r), None);
+    }
+
+    #[test]
+    fn newest_release_skips_drafts_and_previews() {
+        let mut a = release("a/b", "v2.0.0", &[]);
+        a.prerelease = true;
+        let mut b = release("a/b", "v3.0.0", &[]);
+        b.draft = true;
+        let list = vec![b, a.clone(), release("a/b", "v1.9.0", &[]), release("a/b", "v1.10.0", &[])];
+        assert_eq!(newest(&list).unwrap().version(), "1.10.0");
+        assert_eq!(newest(&[a]).unwrap().version(), "2.0.0");
+        assert!(newest(&[]).is_none());
+    }
+
+    #[test]
+    fn the_right_file_is_picked_among_many() {
+        let pick = |bin: &str, names: &[&str]| pick_any("a/b", bin, &release("a/b", "v1", names)).map(|(a, _)| a.name.clone());
+        assert_eq!(pick("ViceGaragePics.asi", &["ViceGaragePics-0.3.1.zip"]).unwrap(), "ViceGaragePics-0.3.1.zip");
+        assert_eq!(pick("MenyooDX12.dll", &["Menyoo-Online-v4.zip", "Menyoo-DX12-v4.zip", "server.tar.gz"]).unwrap(), "Menyoo-DX12-v4.zip");
+        // Two packages for different ports: the loose DLL is the one that is surely right.
+        assert_eq!(
+            pick("VarIableWeather.dll", &["VarIable-Weather-Everywhere-0.2.3.zip", "VarIableWeather-v0.2.3-pengvin.zip", "VarIableWeather.dll"]).unwrap(),
+            "VarIableWeather.dll"
+        );
+        assert!(pick("x.dll", &["a.zip", "b.zip"]).is_err());
+        assert!(pick("x.dll", &[]).is_err());
+        assert!(pick_any("other/repo", "x.dll", &release("a/b", "v1", &["x.zip"])).is_err());
+    }
+
+    #[test]
+    fn any_mod_updates_and_keeps_its_settings() {
+        let t = temp("any");
+        let b = t.0.join("vodka");
+        put(&b.join("mods/Rain.dll"), "Rain 1.0.0\0");
+        put(&b.join("mods/Rain.ini"), "mine");
+        let z = t.0.join("zip/Rain-1.1");
+        put(&z.join("README.md"), "read");
+        put(&z.join("mods/rain.dll"), "Rain 1.1.0\0");
+        put(&z.join("mods/Rain.ini"), "default");
+        put(&z.join("mods/RainStuff/a.txt"), "a");
+        put(&z.join("mods/Other.dll"), "not asked for");
+        assert_eq!(install_any("mods:rain", "Rain.dll", "1.1.0", &t.0.join("zip"), &b).unwrap(), 2);
+        assert_eq!(read(b.join("mods/Rain.dll")), "Rain 1.1.0\0");
+        assert_eq!(read(b.join("mods/Rain.ini")), "mine");
+        assert_eq!(read(b.join("mods/RainStuff/a.txt")), "a");
+        assert!(!b.join("mods/Other.dll").exists());
+        assert!(!b.join("mods/README.md").exists());
+        let kept = all_files(&b.join(mods::BACKUP_DIR));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), "Rain 1.0.0\0");
+    }
+
+    #[test]
+    fn a_package_that_needs_more_than_the_mods_folder_is_refused() {
+        let t = temp("refuse");
+        let b = lmb(&t);
+        put(&b.join("bin/plugins/gyro.asi"), "gyro 1.0.0\0");
+        let z = t.0.join("zip");
+        put(&z.join("bin/plugins/gyro.asi"), "gyro 1.1.0\0");
+        assert!(install_any("plugins:gyro", "gyro.asi", "1.2.0", &z, &b).unwrap_err().contains("1.2.0"));
+        assert!(install_any("plugins:nope", "nope.asi", "1.1.0", &z, &b).unwrap_err().contains("nope.asi"));
+        put(&z.join("bin/scripts/gyro/main.luau"), "s");
+        assert!(install_any("plugins:gyro", "gyro.asi", "1.1.0", &z, &b).unwrap_err().contains("scripts"));
+        assert_eq!(read(b.join("bin/plugins/gyro.asi")), "gyro 1.0.0\0");
+        assert!(!b.join(mods::BACKUP_DIR).exists());
     }
 }

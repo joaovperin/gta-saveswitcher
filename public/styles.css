@@ -523,6 +523,7 @@ input.deck-in, select.deck-in { width: 170px; flex: none; }
   border: 1px solid color-mix(in srgb, var(--g) 30%, transparent);
 }
 .mod-main { min-width: 0; }
+.scan-repo { grid-column: 3 / -1; width: 100%; font-size: 12px; }
 .mods-sub { margin: 26px 0 10px; font: 800 16px/1.2 var(--display); }
 .mod-main b { font: 700 15px/1.2 var(--display); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mod-main small { color: var(--muted); font-size: 12px; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
