@@ -691,6 +691,12 @@ input.deck-in, select.deck-in { width: 170px; flex: none; }
 .hints { display: flex; gap: 16px; margin-left: auto; white-space: nowrap; }
 .hints span { display: inline-flex; align-items: center; gap: 6px; }
 
+/* ---------- Janela parada (.calm vem do app.js) ----------
+   Uma animação sem fim já basta pra janela ser redesenhada na taxa do monitor. As que somem sozinhas saem de vez;
+   as que têm posição (céu e faixa) só congelam, pra não dar pulo na volta. */
+.calm .live i, .calm .play::after { animation: none; }
+.calm .stage-sky i, .calm .ticker-track { animation-play-state: paused; }
+
 /* ---------- Janelas ---------- */
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 50;

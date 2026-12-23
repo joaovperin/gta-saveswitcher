@@ -183,7 +183,8 @@ fn handle_api(
             "version": env!("CARGO_PKG_VERSION"),
             "native": true
         }))),
-        ("POST", "/api/heartbeat") | ("POST", "/api/window-closed") => Ok((200, json!({ "ok": true }))),
+        ("POST", "/api/heartbeat") => Ok((200, json!({ "ok": true, "active": windows_ops::window_in_use() }))),
+        ("POST", "/api/window-closed") => Ok((200, json!({ "ok": true }))),
 
         ("GET", "/api/state") => Ok((200, json!({ "ok": true, "state": switcher.get_state()? }))),
 
@@ -664,7 +665,7 @@ fn main() {
     let window = wb.build(&event_loop).expect("Falha ao criar janela nativa");
 
     let switcher_proto = Arc::clone(&switcher);
-    let _webview = WebViewBuilder::new()
+    let webview = WebViewBuilder::new()
         .with_asynchronous_custom_protocol("gtavi".into(), move |_webview_id, request, responder| {
             let method = request.method().as_str().to_uppercase();
             let path = request.uri().path().to_string();
@@ -732,8 +733,21 @@ fn main() {
     if start_fullscreen {
         switcher.logger.info("APP_FULLSCREEN", "Aberto em tela cheia (--fullscreen).", None);
     }
+    let mut webview_shown = true;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        // Ninguém avisa o WebView2 que a janela foi minimizada: sem isto ele segue desenhando no mesmo ritmo.
+        if let Event::WindowEvent { event: WindowEvent::Resized(_), .. } = event {
+            let shown = !window.is_minimized();
+            if shown != webview_shown {
+                webview_shown = shown;
+                let _ = webview.set_visible(shown);
+                if shown && windows_ops::window_in_use() {
+                    let _ = webview.focus();
+                }
+            }
+            return;
+        }
         if let Event::UserEvent(UiEvent::ToggleFullscreen) = event {
             let next = if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
             window.set_fullscreen(next);
@@ -776,4 +790,43 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::STYLES_CSS;
+
+    /// Uma animação sem fim faz o WebView2 redesenhar a janela na taxa do monitor (a 165 Hz, um núcleo inteiro),
+    /// mesmo atrás do jogo. Toda animação dessas precisa de uma regra `.calm` que a pare.
+    #[test]
+    fn endless_animations_stop_when_the_window_is_calm() {
+        // Só aparecem enquanto a pessoa espera uma ação terminar.
+        const WAITING: &[&str] = &[".launching-orb i", ".launching-orb i:nth-child(3)", ".spinner"];
+        let mut css = STYLES_CSS.to_string();
+        while let Some(a) = css.find("/*") {
+            let b = css[a..].find("*/").map(|i| a + i + 2).unwrap_or(css.len());
+            css.replace_range(a..b, "");
+        }
+        let rules: Vec<(&str, &str)> = css
+            .split('}')
+            .filter_map(|r| r.rsplit_once('{'))
+            .map(|(sel, body)| (sel.trim(), body))
+            .collect();
+        let calm: Vec<&str> = rules
+            .iter()
+            .filter(|(_, body)| body.contains("animation: none") || body.contains("animation-play-state: paused"))
+            .flat_map(|(sel, _)| sel.split(',').map(str::trim))
+            .filter_map(|s| s.strip_prefix(".calm "))
+            .collect();
+        let endless: Vec<&str> = rules
+            .iter()
+            .filter(|(_, body)| body.contains("infinite"))
+            .map(|(sel, _)| *sel)
+            .filter(|sel| !WAITING.contains(sel))
+            .collect();
+        assert!(!endless.is_empty(), "nenhuma animação encontrada: o teste não está lendo o CSS");
+        for sel in endless {
+            assert!(calm.contains(&sel), "\"{sel}\" anima sem parar e não tem regra .calm em styles.css");
+        }
+    }
 }
