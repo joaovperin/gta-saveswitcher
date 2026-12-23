@@ -290,6 +290,39 @@ const selectedProfile = () => profileById(selectedProfileId);
 const gameOpen = () => (S?.gameRunning || []).length > 0 || Boolean(S?.activePlaytime?.isPlaying);
 
 // ===========================================================================
+// Janela parada
+// Uma animação sem fim faz o WebView2 redesenhar a janela na taxa do monitor:
+// a 165 Hz isso dá um núcleo inteiro, mesmo atrás do jogo. Sem ninguém usando a
+// janela, ou com o jogo aberto, a classe .calm para as animações (styles.css).
+// ===========================================================================
+let windowActive = document.hasFocus();
+let activeChanges = 0;
+let calm = false;
+function updateCalm() {
+  calm = document.hidden || !windowActive || gameOpen();
+  document.documentElement.classList.toggle('calm', calm);
+}
+function setWindowActive(on) {
+  if (on === windowActive) return;
+  windowActive = on;
+  activeChanges++;
+  updateCalm();
+  window.dispatchEvent(new Event('windowactive'));
+}
+// A página pode achar que tem foco sem a janela estar na frente (aberta em segundo plano, por exemplo). Quem sabe é o app.
+async function checkWindow() {
+  const asked = activeChanges;
+  try {
+    const r = await (await fetch('/api/heartbeat', { method: 'POST' })).json();
+    // Mudou enquanto a resposta vinha: ela já é velha.
+    if (typeof r.active === 'boolean' && asked === activeChanges) setWindowActive(r.active);
+  } catch { /* o app pode estar ocupado */ }
+}
+window.addEventListener('blur', () => setWindowActive(false));
+for (const t of ['focus', 'pointerdown', 'keydown']) window.addEventListener(t, () => setWindowActive(true));
+document.addEventListener('visibilitychange', updateCalm);
+
+// ===========================================================================
 // Conversa com o app
 // ===========================================================================
 async function api(url, { method = 'GET', body = null, busy = null, quiet = false, onError = showError } = {}) {
@@ -318,6 +351,7 @@ async function api(url, { method = 'GET', body = null, busy = null, quiet = fals
 function setState(st) {
   S = st;
   stateStamp = performance.now();
+  updateCalm();
   renderAll();
 }
 
@@ -565,7 +599,7 @@ function renderPhotos() {
     photoIdx = (photoIdx + 1) % imgs.length;
   };
   requestAnimationFrame(show);
-  if (imgs.length > 1) photoTimer = setInterval(show, 12000);
+  if (imgs.length > 1) photoTimer = setInterval(() => { if (!calm) show(); }, 12000);
 }
 
 // Jogar / Só aplicar, com a tela de "preparando".
@@ -1853,15 +1887,18 @@ async function refresh() {
 }
 
 function startLoops() {
-  setInterval(() => fetch('/api/heartbeat', { method: 'POST' }).catch(() => {}), 3000);
+  checkWindow();
+  setInterval(checkWindow, 3000);
   let last = 0;
+  const every = () => (gameOpen() && windowActive ? 5000 : 15000);
   setInterval(() => {
     if (document.hidden || document.querySelector('.modal-backdrop:not(.hidden)') || !$('busy').classList.contains('hidden')) return;
-    const every = gameOpen() ? 5000 : 15000;
-    if (performance.now() - last < every) return;
+    if (performance.now() - last < every()) return;
     last = performance.now();
     refresh();
   }, 1000);
+  // Voltou pra janela: atualiza logo, mas não no meio do clique que a trouxe pra frente (redesenhar ali perde o clique).
+  window.addEventListener('windowactive', () => { if (windowActive) last = performance.now() - every() + 1000; });
   setInterval(renderLive, 1000);
   window.addEventListener('beforeunload', () => navigator.sendBeacon?.('/api/window-closed', ''));
 }
@@ -2037,8 +2074,20 @@ boot();
     if (Math.abs(ry) > 0.25) scroll(ry);
   }
 
-  window.addEventListener('gamepadconnected', () => document.body.classList.add('has-gamepad'));
-  window.addEventListener('gamepaddisconnected', () => { if (![...(navigator.getGamepads?.() || [])].some(Boolean)) document.body.classList.remove('has-gamepad'); });
+  // Enquanto a página escuta ou pergunta por controles, o WebView2 procura por eles sem parar (uns 5% de um núcleo).
+  // Então só com a janela em uso.
+  const onPad = () => document.body.classList.add('has-gamepad');
+  const offPad = () => { if (![...(navigator.getGamepads?.() || [])].some(Boolean)) document.body.classList.remove('has-gamepad'); };
+  let timer = null;
+  function listen() {
+    if (windowActive === Boolean(timer)) return;
+    const change = windowActive ? 'addEventListener' : 'removeEventListener';
+    window[change]('gamepadconnected', onPad);
+    window[change]('gamepaddisconnected', offPad);
+    if (windowActive) timer = setInterval(loop, 16);
+    else { clearInterval(timer); timer = null; }
+  }
+  window.addEventListener('windowactive', listen);
+  listen();
   window.addEventListener('mousedown', () => { clearShown(); current = null; });
-  setInterval(loop, 16);
 })();
