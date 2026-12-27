@@ -650,6 +650,7 @@ function profileMenu(id) {
       if (r) toast('Perfil clonado', `"${r.profile.name}" com ${r.copiedFiles} arquivo(s).`);
     } },
     { icon: 'out', label: 'Exportar .zip', hint: 'Save + conquistas num arquivo', go: () => exportProfile(id) },
+    { icon: 'edit', label: 'Renomear pasta no disco', hint: `Pasta atual: ${p.id}`, go: () => openRenameFolderModal('profile', id) },
     { icon: 'folder', label: 'Abrir a pasta do save', go: () => api('/api/open-explorer', { method: 'POST', body: { path: p.saveDir } }) },
     { icon: 'trash', label: 'Excluir', danger: true, go: () => deleteProfile(id) }
   ]);
@@ -1216,7 +1217,7 @@ function renderBuilds() {
   const grid = $('buildsGrid');
   const list = builds();
   if (!list.length) {
-    grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><h3>Nenhuma build</h3><p>Cadastre a pasta de cada port do jogo: o que abre e onde fica o save.</p><button class="btn primary" id="btnEmptyBuild">${icon('plus')}Nova build</button></div>`;
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><h3>Nenhuma build</h3><p>Cadastre a pasta de cada port do jogo: o que abre e onde fica o save.</p><div class="row gap-s" style="justify-content:center"><button class="btn primary" id="btnEmptyBuild">${icon('plus')}Nova build</button><button class="btn ghost" id="btnEmptyRestoreBuild">${icon('in')}Restaurar de .zip</button></div></div>`;
     return;
   }
   grid.innerHTML = list.map((b) => {
@@ -1244,6 +1245,7 @@ function renderBuilds() {
             : `<button class="btn small" data-build-act="use" data-id="${esc(b.id)}" data-k="bu-${esc(b.id)}">Usar esta</button>`}
           <button class="link" data-build-act="edit" data-id="${esc(b.id)}" data-k="be-${esc(b.id)}">Editar</button>
           <button class="link" data-build-act="clone" data-id="${esc(b.id)}" data-k="bc-${esc(b.id)}">Clonar</button>
+          <button class="link" data-build-act="rename-folder" data-id="${esc(b.id)}" data-k="br-${esc(b.id)}">Renomear pasta</button>
           <button class="link" data-build-act="open" data-id="${esc(b.id)}" data-k="bo-${esc(b.id)}">Pasta</button>
           <button class="link danger" data-build-act="delete" data-id="${esc(b.id)}" data-k="bd-${esc(b.id)}">Excluir</button>
         </div>
@@ -1291,8 +1293,331 @@ function openBuildModal(id = null) {
     ? `Copiei como o launcher abre esta build ${relDate(b.directLaunch.capturedAt)} (${b.directLaunch.vars} configurações). O modo direto repete essa cópia e ignora o que você mudar depois no launcher; o padrão é abrir o launcher, que usa a config da própria build.`
     : 'O padrão é abrir o launcher, que usa a config da própria build. O modo direto só funciona depois que você abrir o jogo uma vez pelo launcher.';
   swatches('bmColors', b?.color || COLORS[builds().length % COLORS.length]);
+  $('bmRenameFolderBtn').classList.toggle('hidden', !b);
   fillExeSelect(b?.launcherDir, b?.launcherExe);
   openModal('buildModal');
+}
+
+// ===========================================================================
+// CLONAR BUILD & RENOMEAR PASTA (com checagens)
+// ===========================================================================
+let cbCheckTimer = null, cbCheckSeq = 0;
+let rfCheckTimer = null, rfCheckSeq = 0;
+
+function renderPreflight(box, data, loading = false) {
+  if (loading) {
+    box.className = 'preflight-box';
+    box.innerHTML = '<div class="pf-head muted">Conferindo pasta, links e permissões…</div>';
+    return;
+  }
+  if (!data) {
+    box.className = 'preflight-box bad';
+    box.innerHTML = '<div class="pf-head bad">Não foi possível verificar agora.</div>';
+    return;
+  }
+  const ok = Boolean(data.canProceed);
+  box.className = `preflight-box ${ok ? 'ok' : 'bad'}`;
+  const head = ok ? 'Tudo certo para prosseguir' : 'Ajuste os pontos abaixo antes de continuar';
+  const items = [];
+  for (const b of (data.blockers || [])) items.push(`<li class="pf-item bad">⛔ ${esc(b)}</li>`);
+  for (const w of (data.warnings || [])) items.push(`<li class="pf-item warn">⚠️ ${esc(w)}</li>`);
+  for (const c of (data.changes || [])) items.push(`<li class="pf-item ok">✓ ${esc(c)}</li>`);
+  let meta = '';
+  if (data.destDir && $('cbDupFolder')?.checked && box.id === 'cbCheckBox') {
+    const avail = data.formattedAvailable ? ` · livre no disco: ${data.formattedAvailable}` : '';
+    meta = `<div class="pf-meta">Destino: ${esc(data.destDir)} (${data.fileCount || 0} arquivo(s), ${esc(data.formattedSize || '0 B')}${esc(avail)})</div>`;
+  } else if (data.newPath && box.id === 'rfCheckBox' && data.newPath !== data.currentPath) {
+    meta = `<div class="pf-meta">Novo caminho: ${esc(data.newPath)}</div>`;
+  }
+  box.innerHTML = `
+    <div class="pf-head ${ok ? 'ok' : 'bad'}">${esc(head)}</div>
+    ${meta}
+    ${items.length ? `<ul class="pf-list">${items.join('')}</ul>` : ''}`;
+}
+
+async function openCloneBuildModal(id) {
+  const b = builds().find((x) => x.id === id);
+  if (!b) return;
+  $('cbId').value = b.id;
+  $('cbTitle').textContent = `Clonar ${b.name}`;
+  $('cbName').value = '';
+  $('cbDupFolder').checked = false;
+  $('cbFolderOpts').classList.add('hidden');
+  $('cbFolderName').value = '';
+  $('cbIncMods').checked = true;
+  $('cbIncData').checked = true;
+  $('cbIncLogs').checked = false;
+  $('cbSubmit').textContent = 'Clonar entrada';
+  $('cbSubmit').disabled = true;
+  renderPreflight($('cbCheckBox'), null, true);
+  openModal('cloneBuildModal');
+  const first = await api(`/api/launchers/${encodeURIComponent(b.id)}/duplicate/check`, {
+    method: 'POST', body: { duplicateFolder: false }, quiet: true
+  });
+  if (first) {
+    $('cbName').value = first.suggestedName || `${b.name} (Cópia)`;
+    $('cbFolderName').value = first.suggestedFolderName || '';
+    renderPreflight($('cbCheckBox'), first);
+    $('cbSubmit').disabled = !first.canProceed;
+  }
+  setTimeout(() => $('cbName').focus(), 40);
+}
+
+function scheduleCloneBuildCheck(immediate = false) {
+  clearTimeout(cbCheckTimer);
+  const run = async () => {
+    const id = $('cbId').value;
+    if (!id) return;
+    const seq = ++cbCheckSeq;
+    const dup = $('cbDupFolder').checked;
+    $('cbFolderOpts').classList.toggle('hidden', !dup);
+    $('cbSubmit').textContent = dup ? 'Duplicar pasta e clonar' : 'Clonar entrada';
+    $('cbSubmit').disabled = true;
+    renderPreflight($('cbCheckBox'), null, true);
+    const r = await api(`/api/launchers/${encodeURIComponent(id)}/duplicate/check`, {
+      method: 'POST',
+      body: {
+        name: $('cbName').value.trim(),
+        duplicateFolder: dup,
+        folderName: $('cbFolderName').value.trim(),
+        includeMods: $('cbIncMods').checked,
+        includeData: $('cbIncData').checked,
+        includeLogs: $('cbIncLogs').checked
+      },
+      quiet: true
+    });
+    if (seq !== cbCheckSeq) return;
+    renderPreflight($('cbCheckBox'), r);
+    $('cbSubmit').disabled = !r?.canProceed;
+  };
+  if (immediate) run();
+  else cbCheckTimer = setTimeout(run, 260);
+}
+
+async function openRenameFolderModal(kind, id) {
+  $('rfKind').value = kind;
+  $('rfId').value = id;
+  $('rfSubmit').disabled = true;
+  $('rfSuggestBtn').classList.add('hidden');
+  renderPreflight($('rfCheckBox'), null, true);
+
+  let title = 'Renomear pasta';
+  let currentName = '';
+  let currentPath = '';
+  if (kind === 'profile') {
+    const p = profileById(id);
+    if (!p) return;
+    title = `Renomear pasta de "${p.name}"`;
+    currentName = p.id;
+    currentPath = p.saveDir ? p.saveDir.replace(/[\\/]save$/i, '') : p.id;
+    $('rfHint').textContent = 'Use apenas letras sem acento, números, hífen (-) ou underline (_). O YAGL reaponta automaticamente todos os links (saves, conquistas e Local-interactives) e backups.';
+  } else {
+    const b = builds().find((x) => x.id === id);
+    if (!b) return;
+    title = `Renomear pasta de "${b.name}"`;
+    currentPath = b.launcherDir || '';
+    currentName = currentPath.split(/[\\/]/).filter(Boolean).pop() || '';
+    $('rfHint').textContent = 'Renomeia a pasta real no disco e atualiza automaticamente o caminho (e pasta de saves interna) de todas as builds que apontam para ela.';
+  }
+
+  $('rfTitle').textContent = title;
+  $('rfCurrentFacts').innerHTML = [
+    ['Pasta atual', currentName || '—'],
+    ['Caminho', currentPath || '—']
+  ].map(([k, v]) => `<span>${esc(k)}</span><code>${esc(v)}</code>`).join('');
+  $('rfNewName').value = currentName;
+  openModal('renameFolderModal');
+
+  const url = kind === 'profile'
+    ? `/api/profiles/${encodeURIComponent(id)}/rename-folder/check`
+    : `/api/launchers/${encodeURIComponent(id)}/rename-folder/check`;
+  const probe = await api(url, { method: 'POST', body: { folderName: currentName }, quiet: true });
+  if (probe) {
+    const sug = probe.suggestedFolderName || '';
+    if (kind === 'profile' && sug && sug !== currentName) {
+      $('rfSuggestBtn').textContent = `Usar "${sug}"`;
+      $('rfSuggestBtn').dataset.val = sug;
+      $('rfSuggestBtn').classList.remove('hidden');
+      $('rfNewName').value = sug;
+      scheduleRenameFolderCheck(true);
+    } else {
+      renderPreflight($('rfCheckBox'), probe);
+      $('rfSubmit').disabled = !probe.canProceed;
+    }
+  }
+  setTimeout(() => { $('rfNewName').focus(); $('rfNewName').select(); }, 40);
+}
+
+function scheduleRenameFolderCheck(immediate = false) {
+  clearTimeout(rfCheckTimer);
+  const run = async () => {
+    const kind = $('rfKind').value;
+    const id = $('rfId').value;
+    if (!kind || !id) return;
+    const seq = ++rfCheckSeq;
+    $('rfSubmit').disabled = true;
+    renderPreflight($('rfCheckBox'), null, true);
+    const url = kind === 'profile'
+      ? `/api/profiles/${encodeURIComponent(id)}/rename-folder/check`
+      : `/api/launchers/${encodeURIComponent(id)}/rename-folder/check`;
+    const r = await api(url, {
+      method: 'POST',
+      body: { folderName: $('rfNewName').value.trim() },
+      quiet: true
+    });
+    if (seq !== rfCheckSeq) return;
+    renderPreflight($('rfCheckBox'), r);
+    $('rfSubmit').disabled = !r?.canProceed;
+  };
+  if (immediate) run();
+  else rfCheckTimer = setTimeout(run, 220);
+}
+
+// ===========================================================================
+// EXCLUIR BUILD (seletivo + backup .zip) & RESTAURAR DE .ZIP
+// ===========================================================================
+let dbCheckSeq = 0, rbCheckTimer = null, rbCheckSeq = 0;
+let lastDeletedBackupZip = '', lastDeletedBackupDir = '';
+
+async function openDeleteBuildModal(id) {
+  const b = builds().find((x) => x.id === id);
+  if (!b) return;
+  $('dbId').value = b.id;
+  $('dbTitle').textContent = `Excluir "${b.name}"`;
+  $('dbDelFolder').checked = false;
+  $('dbDelSaves').checked = false;
+  $('dbDelAch').checked = false;
+  $('dbBackup').checked = true;
+  $('dbDelAchRow').classList.add('hidden');
+  $('dbSubmit').disabled = true;
+  renderPreflight($('dbCheckBox'), null, true);
+  openModal('deleteBuildModal');
+  await runDeleteBuildCheck();
+}
+
+async function runDeleteBuildCheck() {
+  const id = $('dbId').value;
+  if (!id) return;
+  const seq = ++dbCheckSeq;
+  $('dbSubmit').disabled = true;
+  renderPreflight($('dbCheckBox'), null, true);
+  const r = await api(`/api/launchers/${encodeURIComponent(id)}/delete/check`, {
+    method: 'POST',
+    body: {
+      deleteFolder: $('dbDelFolder').checked,
+      deleteSaves: $('dbDelSaves').checked,
+      deleteAchievements: $('dbDelAch').checked,
+      createBackup: $('dbBackup').checked
+    },
+    quiet: true
+  });
+  if (seq !== dbCheckSeq) return;
+  if (r) {
+    $('dbDelFolder').disabled = !r.folderExists;
+    $('dbDelFolderHint').textContent = !r.folderExists
+      ? 'A pasta não existe no disco.'
+      : (r.sharedFolderWith || []).length
+        ? `Compartilhada com: ${r.sharedFolderWith.join(', ')} (${r.launcherDir})`
+        : `${r.launcherDir} (${r.folderFileCount} arquivo(s), ${r.formattedFolderSize})`;
+
+    $('dbDelSaves').disabled = !r.saveExists;
+    $('dbDelSavesHint').textContent = !r.saveExists
+      ? 'Nenhuma pasta ou link de saves encontrado nesta build.'
+      : r.saveKind === 'junction'
+        ? `Link (Junction) em ${r.gameSaveDir} — só desfaz o link; o save do perfil no AppData continua intacto.`
+        : `Pasta real em ${r.gameSaveDir} (${r.formattedSaveSize}).`;
+
+    $('dbDelAchRow').classList.toggle('hidden', !r.achExists);
+    if (r.achExists) {
+      $('dbDelAchHint').textContent = r.achKind === 'junction'
+        ? `Link (Junction) em ${r.achDir} — só desfaz o link; o perfil no AppData continua intacto.`
+        : `Pasta real em ${r.achDir} (${r.formattedAchSize}).`;
+    }
+
+    $('dbBackupHint').textContent = `Salva um .zip em ${r.backupDir} com a configuração e tudo o que for excluído.`;
+    const delDisk = $('dbDelFolder').checked || $('dbDelSaves').checked || $('dbDelAch').checked;
+    $('dbSubmit').textContent = $('dbBackup').checked
+      ? (delDisk ? 'Fazer backup e excluir' : 'Salvar backup e tirar da lista')
+      : (delDisk ? 'Excluir sem backup' : 'Tirar da lista');
+  }
+  renderPreflight($('dbCheckBox'), r);
+  $('dbSubmit').disabled = !r?.canProceed;
+}
+
+async function openRestoreBuildModal(autoPick = true) {
+  $('rbZipPath').value = '';
+  $('rbName').value = '';
+  $('rbDir').value = '';
+  $('rbDetails').classList.add('hidden');
+  $('rbCheckBox').classList.add('hidden');
+  $('rbSubmit').disabled = true;
+  openModal('restoreBuildModal');
+  if (autoPick) {
+    const picked = await api('/api/launchers/restore-zip/pick', { method: 'POST', body: {}, quiet: true });
+    if (picked && !picked.cancelled && picked.zipPath) {
+      $('rbZipPath').value = picked.zipPath;
+      await checkRestoreBuildZip(true);
+    }
+  }
+}
+
+function scheduleRestoreBuildCheck(immediate = false) {
+  clearTimeout(rbCheckTimer);
+  if (immediate) checkRestoreBuildZip(false);
+  else rbCheckTimer = setTimeout(() => checkRestoreBuildZip(false), 260);
+}
+
+async function checkRestoreBuildZip(fillDefaults = false) {
+  const zipPath = $('rbZipPath').value.trim();
+  if (!zipPath) {
+    $('rbDetails').classList.add('hidden');
+    $('rbCheckBox').classList.add('hidden');
+    $('rbSubmit').disabled = true;
+    return;
+  }
+  const seq = ++rbCheckSeq;
+  $('rbSubmit').disabled = true;
+  $('rbCheckBox').classList.remove('hidden');
+  renderPreflight($('rbCheckBox'), null, true);
+  const body = fillDefaults
+    ? { zipPath }
+    : {
+      zipPath,
+      name: $('rbName').value.trim(),
+      destDir: $('rbDir').value.trim(),
+      restoreFolder: $('rbRestoreFolder').checked,
+      restoreSaves: $('rbRestoreSaves').checked
+    };
+  const r = await api('/api/launchers/restore-zip/check', { method: 'POST', body, quiet: true });
+  if (seq !== rbCheckSeq) return;
+  if (!r) {
+    $('rbDetails').classList.add('hidden');
+    $('rbCheckBox').className = 'preflight-box bad';
+    $('rbCheckBox').innerHTML = '<div class="pf-head bad">Arquivo .zip inválido ou não é um backup de build do YAGL.</div>';
+    return;
+  }
+  $('rbDetails').classList.remove('hidden');
+  if (fillDefaults) {
+    $('rbName').value = r.suggestedName || r.originalName || '';
+    $('rbDir').value = r.destDir || r.originalDir || '';
+    $('rbRestoreFolder').checked = Boolean(r.includesFolder);
+    $('rbRestoreSaves').checked = Boolean(r.includesSaves);
+  }
+  $('rbFolderOpt').classList.toggle('hidden', !r.includesFolder);
+  $('rbSavesOpt').classList.toggle('hidden', !r.includesSaves);
+  $('rbDirField').classList.toggle('hidden', !r.includesFolder && !r.originalDir);
+  const contents = ['build.json'];
+  if (r.includesFolder) contents.push('pasta da build');
+  if (r.includesSaves) contents.push('saves reais');
+  if (r.includesAchievements) contents.push('conquistas reais');
+  $('rbFacts').innerHTML = [
+    ['Build original', r.originalName || '—'],
+    ['Backup em', r.backedUpAt ? relDate(r.backedUpAt) : '—'],
+    ['Conteúdo', `${contents.join(' + ')} (${r.formattedZipSize})`],
+    ['Pasta original', r.originalDir || '—']
+  ].map(([k, v]) => `<span>${esc(k)}</span><code>${esc(v)}</code>`).join('');
+  renderPreflight($('rbCheckBox'), r);
+  $('rbSubmit').disabled = !r.canProceed;
 }
 
 // ===========================================================================
@@ -1310,6 +1635,8 @@ function openProfileModal(id = null) {
   $('pmHours').dataset.init = $('pmHours').value;
   $('pmMins').dataset.init = $('pmMins').value;
   swatches('pmColors', p?.color || COLORS[profiles().length % COLORS.length]);
+  $('pmFolderRow').classList.toggle('hidden', !p);
+  if (p) $('pmFolderName').textContent = p.id;
   $('pmSource').classList.toggle('hidden', Boolean(p));
   $('pmDir').value = '';
   $('pmPreview').classList.add('hidden');
@@ -1601,6 +1928,12 @@ function wire() {
     if (r?.path) { $('pmDir').value = r.path; previewDir(r.path); }
   });
   $('pmDir').addEventListener('change', () => previewDir($('pmDir').value.trim()));
+  $('pmRenameFolderBtn').addEventListener('click', () => {
+    const id = $('pmId').value;
+    if (!id) return;
+    closeModal('profileModal');
+    openRenameFolderModal('profile', id);
+  });
   $('profileForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const id = $('pmId').value;
@@ -1698,8 +2031,10 @@ function wire() {
   // Builds
   $('btnNewBuild').addEventListener('click', () => openBuildModal());
   $('btnBuildUpdates').addEventListener('click', () => checkBuildUpdates(true));
+  $('btnRestoreBuildZip').addEventListener('click', () => openRestoreBuildModal(true));
   $('buildsGrid').addEventListener('click', async (e) => {
     if (e.target.closest('#btnEmptyBuild')) { openBuildModal(); return; }
+    if (e.target.closest('#btnEmptyRestoreBuild')) { openRestoreBuildModal(true); return; }
     const a = e.target.closest('[data-build-act]');
     if (!a) return;
     const b = builds().find((x) => x.id === a.dataset.id);
@@ -1709,10 +2044,9 @@ function wire() {
     if (act === 'page') openRepoPage((buildUpdates || []).find((u) => u.launcherId === b.id)?.repo || b.repo);
     if (act === 'edit') openBuildModal(b.id);
     if (act === 'open') api('/api/open-explorer', { method: 'POST', body: { path: b.launcherDir } });
-    if (act === 'clone') { const r = await api(`/api/launchers/${encodeURIComponent(b.id)}/duplicate`, { method: 'POST', body: {} }); if (r) toast('Build clonada', r.launcher.name); }
-    if (act === 'delete') openConfirm({ title: `Tirar "${b.name}" da lista?`, text: 'Só sai do YAGL. A pasta do jogo e os saves continuam no PC.', okLabel: 'Tirar', danger: true }, async () => {
-      if (await api(`/api/launchers/${encodeURIComponent(b.id)}`, { method: 'DELETE' })) toast('Build tirada da lista');
-    });
+    if (act === 'clone') openCloneBuildModal(b.id);
+    if (act === 'rename-folder') openRenameFolderModal('launcher', b.id);
+    if (act === 'delete') openDeleteBuildModal(b.id);
   });
   $('bmColors').addEventListener('click', (e) => { const s = e.target.closest('.swatch'); if (!s) return; $('bmColors').querySelectorAll('.swatch').forEach((x) => x.classList.toggle('active', x === s)); });
   $('bmPickDir').addEventListener('click', async () => {
@@ -1731,6 +2065,169 @@ function wire() {
   $('bmPickSave').addEventListener('click', async () => {
     const r = await api('/api/pick-folder', { method: 'POST', body: { title: 'Pasta de saves desta build', initialDir: $('bmSaveDir').value || $('bmDir').value } });
     if (r?.path) $('bmSaveDir').value = r.path;
+  });
+  $('bmRenameFolderBtn').addEventListener('click', () => {
+    const id = $('bmId').value;
+    if (!id) return;
+    closeModal('buildModal');
+    openRenameFolderModal('launcher', id);
+  });
+
+  // Clonar Build (modal)
+  $('cbName').addEventListener('input', () => scheduleCloneBuildCheck(false));
+  $('cbFolderName').addEventListener('input', () => scheduleCloneBuildCheck(false));
+  ['cbDupFolder', 'cbIncMods', 'cbIncData', 'cbIncLogs'].forEach((id) =>
+    $(id).addEventListener('change', () => scheduleCloneBuildCheck(true))
+  );
+  $('cloneBuildForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = $('cbId').value;
+    const dup = $('cbDupFolder').checked;
+    const r = await api(`/api/launchers/${encodeURIComponent(id)}/duplicate`, {
+      method: 'POST',
+      body: {
+        name: $('cbName').value.trim(),
+        duplicateFolder: dup,
+        folderName: $('cbFolderName').value.trim(),
+        includeMods: $('cbIncMods').checked,
+        includeData: $('cbIncData').checked,
+        includeLogs: $('cbIncLogs').checked
+      },
+      busy: dup ? 'Duplicando pasta da build (pode levar alguns segundos)…' : 'Clonando build…'
+    });
+    if (r) {
+      closeModal('cloneBuildModal');
+      const detail = r.duplicatedFolder
+        ? `"${r.launcher.name}" em ${r.destDir} (${r.copiedFiles} arquivo(s), ${r.formattedSize}).`
+        : `"${r.launcher.name}" (mesma pasta).`;
+      toast('Build clonada', detail);
+    }
+  });
+
+  // Renomear Pasta (modal)
+  $('rfNewName').addEventListener('input', () => scheduleRenameFolderCheck(false));
+  $('rfSuggestBtn').addEventListener('click', () => {
+    const v = $('rfSuggestBtn').dataset.val;
+    if (!v) return;
+    $('rfNewName').value = v;
+    scheduleRenameFolderCheck(true);
+  });
+  $('renameFolderForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kind = $('rfKind').value;
+    const id = $('rfId').value;
+    const folderName = $('rfNewName').value.trim();
+    const url = kind === 'profile'
+      ? `/api/profiles/${encodeURIComponent(id)}/rename-folder`
+      : `/api/launchers/${encodeURIComponent(id)}/rename-folder`;
+    const r = await api(url, {
+      method: 'POST',
+      body: { folderName },
+      busy: 'Renomeando pasta e atualizando vínculos…'
+    });
+    if (r) {
+      closeModal('renameFolderModal');
+      if (kind === 'profile') {
+        if (selectedProfileId === id) selectedProfileId = r.newId;
+        if (modsProfileId === id) modsProfileId = r.newId;
+        if (achProfileId === id) achProfileId = r.newId;
+        renderAll();
+        const extra = [];
+        if ((r.relinkedJunctions || []).length) extra.push(`${r.relinkedJunctions.length} link(s) reapontado(s)`);
+        if (r.updatedBackups) extra.push(`${r.updatedBackups} backup(s) atualizado(s)`);
+        toast('Pasta do perfil renomeada', `Agora é "${r.newId}"${extra.length ? ' · ' + extra.join(', ') : ''}.`);
+      } else {
+        const n = (r.updatedLaunchers || []).length;
+        toast('Pasta da build renomeada', `${r.newPath}${n > 1 ? ` (${n} builds atualizadas)` : ''}.`);
+      }
+    }
+  });
+
+  // Excluir Build (modal)
+  ['dbDelFolder', 'dbDelSaves', 'dbDelAch', 'dbBackup'].forEach((id) =>
+    $(id).addEventListener('change', () => runDeleteBuildCheck())
+  );
+  $('deleteBuildForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = $('dbId').value;
+    const backup = $('dbBackup').checked;
+    const delDisk = $('dbDelFolder').checked || $('dbDelSaves').checked || $('dbDelAch').checked;
+    const r = await api(`/api/launchers/${encodeURIComponent(id)}/delete`, {
+      method: 'POST',
+      body: {
+        deleteFolder: $('dbDelFolder').checked,
+        deleteSaves: $('dbDelSaves').checked,
+        deleteAchievements: $('dbDelAch').checked,
+        createBackup: backup
+      },
+      busy: backup ? 'Compactando backup .zip e excluindo…' : (delDisk ? 'Excluindo build e arquivos…' : 'Removendo build…')
+    });
+    if (r) {
+      closeModal('deleteBuildModal');
+      if (r.backupZipPath) {
+        lastDeletedBackupZip = r.backupZipPath;
+        lastDeletedBackupDir = r.backupZipDir || r.backupZipPath.replace(/[\\/][^\\/]+$/, '');
+        const removedParts = ['entrada do YAGL'];
+        if (r.deletedFolder) removedParts.push('pasta no disco');
+        if (r.deletedSaves) removedParts.push('saves/link');
+        if (r.deletedAchievements) removedParts.push('conquistas/link');
+        $('dbdSummary').textContent = `"${r.deletedLauncher.name}" foi removida (${removedParts.join(', ')}). O backup .zip foi salvo com segurança:`;
+        $('dbdFacts').innerHTML = [
+          ['Arquivo .zip', r.backupZipPath],
+          ['Tamanho', r.formattedBackupSize || '—']
+        ].map(([k, v]) => `<span>${esc(k)}</span><code>${esc(v)}</code>`).join('');
+        openModal('deleteBuildDoneModal');
+      } else {
+        toast('Build excluída', r.deletedFolder ? `"${r.deletedLauncher.name}" e pasta removidas.` : `"${r.deletedLauncher.name}" tirada da lista.`);
+      }
+    }
+  });
+  $('dbdOpenDir').addEventListener('click', () => {
+    if (lastDeletedBackupDir) api('/api/open-explorer', { method: 'POST', body: { path: lastDeletedBackupDir } });
+  });
+  $('dbdCopyPath').addEventListener('click', () => {
+    if (lastDeletedBackupZip) {
+      navigator.clipboard?.writeText(lastDeletedBackupZip);
+      toast('Caminho copiado', lastDeletedBackupZip);
+    }
+  });
+
+  // Restaurar Build de .zip (modal)
+  $('rbPickZip').addEventListener('click', async () => {
+    const r = await api('/api/launchers/restore-zip/pick', { method: 'POST', body: {}, quiet: true });
+    if (r && !r.cancelled && r.zipPath) {
+      $('rbZipPath').value = r.zipPath;
+      await checkRestoreBuildZip(true);
+    }
+  });
+  $('rbZipPath').addEventListener('change', () => checkRestoreBuildZip(true));
+  $('rbName').addEventListener('input', () => scheduleRestoreBuildCheck(false));
+  $('rbDir').addEventListener('input', () => scheduleRestoreBuildCheck(false));
+  $('rbPickDir').addEventListener('click', async () => {
+    const r = await api('/api/pick-folder', { method: 'POST', body: { title: 'Pasta pai ou destino da restauração', initialDir: $('rbDir').value } });
+    if (r?.path) { $('rbDir').value = r.path; scheduleRestoreBuildCheck(true); }
+  });
+  ['rbRestoreFolder', 'rbRestoreSaves'].forEach((id) =>
+    $(id).addEventListener('change', () => scheduleRestoreBuildCheck(true))
+  );
+  $('restoreBuildForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const r = await api('/api/launchers/restore-zip', {
+      method: 'POST',
+      body: {
+        zipPath: $('rbZipPath').value.trim(),
+        name: $('rbName').value.trim(),
+        destDir: $('rbDir').value.trim(),
+        restoreFolder: $('rbRestoreFolder').checked,
+        restoreSaves: $('rbRestoreSaves').checked,
+        selectAfterRestore: true
+      },
+      busy: 'Extraindo .zip e restaurando build…'
+    });
+    if (r) {
+      closeModal('restoreBuildModal');
+      toast('Build restaurada', `"${r.launcher.name}" pronta${r.restoredFolder ? ` em ${r.destDir}` : ''}.`);
+    }
   });
   $('buildForm').addEventListener('submit', async (e) => {
     e.preventDefault();

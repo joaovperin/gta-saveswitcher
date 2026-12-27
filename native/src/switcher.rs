@@ -1450,11 +1450,138 @@ impl SaveSwitcher {
         Ok(next)
     }
 
-    pub fn duplicate_launcher(
+    fn detect_any_running_game(&self, cfg: &AppConfig) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let top_exe = self.resolve_launcher_exe(cfg);
+        for p in detect_running_game_processes(&top_exe) {
+            seen.insert(p);
+        }
+        for l in &cfg.launchers {
+            let exe = Self::resolve_launcher_exe_from_parts(&l.launcher_dir, &l.launcher_exe);
+            for p in detect_running_game_processes(&exe) {
+                seen.insert(p);
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    fn suggest_unique_launcher_name(cfg: &AppConfig, base_name: &str, custom: Option<&str>) -> String {
+        let mut candidate = custom
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} (Cópia)", base_name));
+        let mut suffix = 2usize;
+        while cfg
+            .launchers
+            .iter()
+            .any(|l| l.name.to_lowercase() == candidate.to_lowercase())
+        {
+            candidate = format!("{} (Cópia {})", base_name, suffix);
+            suffix += 1;
+        }
+        candidate
+    }
+
+    fn suggest_unique_sibling_folder(src_dir: &Path) -> String {
+        let base = src_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "build".into());
+        let Some(parent) = src_dir.parent() else {
+            return format!("{}-copia", base);
+        };
+        let first = format!("{}-copia", base);
+        if !parent.join(&first).exists() {
+            return first;
+        }
+        for i in 2..=99 {
+            let cand = format!("{}-copia-{}", base, i);
+            if !parent.join(&cand).exists() {
+                return cand;
+            }
+        }
+        format!("{}-{}", base, random_hex(4))
+    }
+
+    fn parse_build_clone_options(input: &Value) -> BuildCloneOptions {
+        BuildCloneOptions {
+            include_mods: input.get("includeMods").and_then(|v| v.as_bool()).unwrap_or(true),
+            include_data: input.get("includeData").and_then(|v| v.as_bool()).unwrap_or(true),
+            include_logs: input.get("includeLogs").and_then(|v| v.as_bool()).unwrap_or(false),
+        }
+    }
+
+    fn collect_profile_junctions(&self, cfg: &AppConfig, profile_id: &str) -> Vec<(PathBuf, PathBuf)> {
+        let old_root = self.store.get_profile_root(profile_id);
+        let norm_old_root = normalize_win_path(&old_root.to_string_lossy());
+        let old_prefix = format!("{}\\", norm_old_root);
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            let norm = normalize_win_path(&p.to_string_lossy());
+            if !norm.is_empty()
+                && !candidates
+                    .iter()
+                    .any(|c| normalize_win_path(&c.to_string_lossy()) == norm)
+            {
+                candidates.push(p);
+            }
+        };
+
+        let mut inspect_launcher_dirs = |launcher_dir: &str, game_save_dir: &str| {
+            if !game_save_dir.trim().is_empty() {
+                push_unique(PathBuf::from(game_save_dir.trim()));
+            }
+            if let Some(ach) = resolve_game_achievements_dir(game_save_dir) {
+                push_unique(ach);
+            }
+            if let Some(mdir) = resolve_achievements_mods_dir(launcher_dir) {
+                push_unique(mdir.join(local_achievements::HOME));
+            }
+        };
+
+        inspect_launcher_dirs(&cfg.launcher_dir, &cfg.game_save_dir);
+        for l in &cfg.launchers {
+            inspect_launcher_dirs(&l.launcher_dir, &l.game_save_dir);
+        }
+        if let Some(merit) = resolve_meritline_achievements_dir() {
+            push_unique(merit);
+        }
+
+        let mut out = Vec::new();
+        for cand in candidates {
+            let Ok(info) = inspect_path(&cand) else {
+                continue;
+            };
+            if info.kind != "junction" {
+                continue;
+            }
+            let Some(target) = info.target else {
+                continue;
+            };
+            let norm_t = normalize_win_path(&target);
+            if norm_t == norm_old_root {
+                out.push((cand, PathBuf::new()));
+            } else if norm_t.starts_with(&old_prefix) {
+                let abs_t = resolve_path(&target);
+                let old_comps = resolve_path(&old_root.to_string_lossy()).components().count();
+                let mut rel = PathBuf::new();
+                for c in abs_t.components().skip(old_comps) {
+                    rel.push(c.as_os_str());
+                }
+                out.push((cand, rel));
+            }
+        }
+        out
+    }
+
+    pub fn check_duplicate_launcher(
         &self,
         launcher_id: &str,
-        new_name: Option<&str>,
-    ) -> Result<LauncherProfile, AppError> {
+        input: &Value,
+    ) -> Result<Value, AppError> {
         let cfg = self.store.get_config();
         let src = cfg
             .launchers
@@ -1470,33 +1597,959 @@ impl SaveSwitcher {
                 .with_status(404)
             })?;
 
-        let mut candidate = new_name
+        let requested_name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let suggested_name = Self::suggest_unique_launcher_name(&cfg, &src.name, None);
+        let final_name = if requested_name.is_empty() {
+            suggested_name.clone()
+        } else {
+            requested_name.to_string()
+        };
+
+        let duplicate_folder = input
+            .get("duplicateFolder")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let opts = Self::parse_build_clone_options(input);
+
+        let src_dir = resolve_path(&src.launcher_dir);
+        let suggested_folder_name = Self::suggest_unique_sibling_folder(&src_dir);
+        let folder_name_input = input
+            .get("folderName")
+            .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .unwrap_or_else(|| format!("{} (Cópia)", src.name));
+            .unwrap_or_else(|| suggested_folder_name.clone());
 
-        let mut suffix = 2usize;
-        while cfg
+        let mut blockers: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut changes: Vec<String> = Vec::new();
+
+        if final_name.len() > 60 {
+            blockers.push("O nome da nova build pode ter no máximo 60 caracteres.".into());
+        } else if cfg
             .launchers
             .iter()
-            .any(|l| l.name.to_lowercase() == candidate.to_lowercase())
+            .any(|l| l.name.to_lowercase() == final_name.to_lowercase())
         {
-            candidate = format!("{} (Cópia {})", src.name, suffix);
-            suffix += 1;
+            blockers.push(format!("Já existe uma build chamada \"{}\".", final_name));
         }
 
-        self.create_launcher(&json!({
-            "name": candidate,
-            "description": src.description,
-            "gameSaveDir": src.game_save_dir,
-            "launcherDir": src.launcher_dir,
-            "launcherExe": src.launcher_exe,
-            "launcherArgs": src.launcher_args,
-            "repo": src.repo,
-            "disableTrueKeys": src.disable_true_keys,
-            "disableAchievements": src.disable_achievements,
-            "selectAfterCreate": false
+        let mut dest_dir_str = src.launcher_dir.clone();
+        let mut new_save_dir = src.game_save_dir.clone();
+        let save_inside_build = !src.game_save_dir.trim().is_empty()
+            && !src.launcher_dir.trim().is_empty()
+            && is_same_or_subpath(&src.game_save_dir, &src.launcher_dir);
+
+        let mut file_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut available_bytes: Option<u64> = None;
+        let mut skipped_junctions: Vec<String> = Vec::new();
+
+        if !duplicate_folder {
+            changes.push(format!(
+                "Criar nova entrada \"{}\" apontando para a mesma pasta atual.",
+                final_name
+            ));
+            warnings.push(
+                "Como as duas entradas apontam para a mesma pasta, se o launcher tiver auto-updater (ex.: LMB) ele atualizará ambas."
+                    .into(),
+            );
+        } else {
+            let running = self.detect_any_running_game(&cfg);
+            if !running.is_empty() {
+                blockers.push(format!(
+                    "Feche o jogo/launcher antes de duplicar a pasta (em execução: {}).",
+                    running.join(", ")
+                ));
+            }
+            let src_info = inspect_path(&src_dir)?;
+            if !src_info.exists || src_info.kind != "directory" {
+                blockers.push(format!(
+                    "A pasta original \"{}\" não existe ou não é uma pasta real.",
+                    src_dir.to_string_lossy()
+                ));
+            }
+            let parent = src_dir.parent();
+            if parent.is_none() {
+                blockers.push("A pasta da build está na raiz do disco e não pode ser duplicada ao lado.".into());
+            }
+
+            let validated_folder = match validate_folder_name(&folder_name_input, false) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    blockers.push(e.payload.message);
+                    None
+                }
+            };
+
+            if let (Some(p), Some(fname)) = (parent, validated_folder) {
+                let dest_dir = p.join(&fname);
+                dest_dir_str = dest_dir.to_string_lossy().to_string();
+                if dest_dir.exists() {
+                    blockers.push(format!(
+                        "Já existe uma pasta ou arquivo chamado \"{}\" em \"{}\".",
+                        fname,
+                        p.to_string_lossy()
+                    ));
+                }
+                if save_inside_build {
+                    if let Some(updated) =
+                        replace_path_prefix(&src.game_save_dir, &src.launcher_dir, &dest_dir_str)
+                    {
+                        new_save_dir = updated;
+                    }
+                }
+                if src_info.exists && src_info.kind == "directory" {
+                    match estimate_build_clone(&src_dir, p, opts) {
+                        Ok(est) => {
+                            file_count = est.file_count;
+                            total_bytes = est.total_bytes;
+                            available_bytes = est.available_bytes;
+                            skipped_junctions = est.skipped_junctions;
+                            if !est.enough_space {
+                                blockers.push(format!(
+                                    "Espaço insuficiente no disco (precisa de ~{}, disponível {}).",
+                                    format_bytes(est.total_bytes),
+                                    format_bytes(est.available_bytes.unwrap_or(0))
+                                ));
+                            }
+                        }
+                        Err(e) => blockers.push(e.payload.message),
+                    }
+                }
+            }
+
+            changes.push(format!(
+                "Duplicar a pasta para \"{}\" ({} arquivo(s), {}).",
+                dest_dir_str,
+                file_count,
+                format_bytes(total_bytes)
+            ));
+            changes.push(format!(
+                "Criar build \"{}\" já apontando para a nova pasta.",
+                final_name
+            ));
+            if save_inside_build {
+                changes.push(format!("Ajustar a pasta de saves para \"{}\".", new_save_dir));
+            } else if !src.game_save_dir.trim().is_empty() {
+                warnings.push(format!(
+                    "A pasta de saves fica fora da build (\"{}\") e continuará a mesma.",
+                    src.game_save_dir
+                ));
+            }
+            if !skipped_junctions.is_empty() {
+                changes.push(format!(
+                    "Pular {} link(s) Junction (ex.: {}) — o YAGL vincula novamente ao jogar.",
+                    skipped_junctions.len(),
+                    skipped_junctions.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "canProceed": blockers.is_empty(),
+            "blockers": blockers,
+            "warnings": warnings,
+            "changes": changes,
+            "suggestedName": suggested_name,
+            "suggestedFolderName": suggested_folder_name,
+            "srcDir": src.launcher_dir,
+            "destDir": dest_dir_str,
+            "newGameSaveDir": new_save_dir,
+            "saveInsideBuild": save_inside_build,
+            "fileCount": file_count,
+            "totalBytes": total_bytes,
+            "formattedSize": format_bytes(total_bytes),
+            "availableBytes": available_bytes,
+            "formattedAvailable": available_bytes.map(format_bytes),
+            "skippedJunctions": skipped_junctions
+        }))
+    }
+
+    pub fn duplicate_launcher_with_options(
+        &self,
+        launcher_id: &str,
+        input: &Value,
+    ) -> Result<Value, AppError> {
+        let duplicate_folder = input
+            .get("duplicateFolder")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let select_after = input
+            .get("selectAfterCreate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if !duplicate_folder {
+            let cfg = self.store.get_config();
+            let src = cfg
+                .launchers
+                .iter()
+                .find(|l| l.id == launcher_id)
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::new(
+                        "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                        "Launcher não encontrado",
+                        format!("O perfil de launcher \"{}\" não foi encontrado.", launcher_id),
+                    )
+                    .with_status(404)
+                })?;
+            let candidate = Self::suggest_unique_launcher_name(
+                &cfg,
+                &src.name,
+                input.get("name").and_then(|v| v.as_str()),
+            );
+            let created = self.create_launcher(&json!({
+                "name": candidate,
+                "description": src.description,
+                "gameSaveDir": src.game_save_dir,
+                "launcherDir": src.launcher_dir,
+                "launcherExe": src.launcher_exe,
+                "launcherArgs": src.launcher_args,
+                "repo": src.repo,
+                "disableTrueKeys": src.disable_true_keys,
+                "disableAchievements": src.disable_achievements,
+                "selectAfterCreate": select_after
+            }))?;
+            return Ok(json!({
+                "launcher": created,
+                "duplicatedFolder": false,
+                "copiedFiles": 0,
+                "formattedSize": "0 B",
+                "skippedJunctions": []
+            }));
+        }
+
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.store.get_config();
+        let src = cfg
+            .launchers
+            .iter()
+            .find(|l| l.id == launcher_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                    "Launcher não encontrado",
+                    format!("O perfil de launcher \"{}\" não foi encontrado.", launcher_id),
+                )
+                .with_status(404)
+            })?;
+
+        let running = self.detect_any_running_game(&cfg);
+        if !running.is_empty() {
+            return Err(AppError::new(
+                "ERR_GAME_RUNNING",
+                "Feche o jogo antes de duplicar a pasta da build",
+                format!("Processo(s) em execução: {}.", running.join(", ")),
+            )
+            .with_status(409)
+            .with_suggestion("Feche o jogo e o launcher antes de clonar a pasta."));
+        }
+
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| Self::suggest_unique_launcher_name(&cfg, &src.name, None));
+        if name.len() > 60 {
+            return Err(AppError::new(
+                "ERR_INVALID_LAUNCHER_NAME",
+                "Nome da build inválido",
+                "Informe um nome com até 60 caracteres.",
+            ));
+        }
+        if cfg
+            .launchers
+            .iter()
+            .any(|l| l.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err(AppError::new(
+                "ERR_DUPLICATE_LAUNCHER",
+                "Já existe uma build com este nome",
+                format!("Já existe uma build chamada \"{}\".", name),
+            ));
+        }
+
+        let src_dir = resolve_path(&src.launcher_dir);
+        let src_info = inspect_path(&src_dir)?;
+        if !src_info.exists || src_info.kind != "directory" {
+            return Err(AppError::new(
+                "ERR_INVALID_LAUNCHER_DIR",
+                "Pasta original da build inválida",
+                format!(
+                    "A pasta \"{}\" não existe ou não é uma pasta real.",
+                    src_dir.to_string_lossy()
+                ),
+            ));
+        }
+        let parent = src_dir.parent().ok_or_else(|| {
+            AppError::new(
+                "ERR_INVALID_LAUNCHER_DIR",
+                "Pasta sem diretório pai",
+                "Não é possível duplicar uma pasta na raiz do disco.",
+            )
+        })?;
+
+        let raw_folder = input
+            .get("folderName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| Self::suggest_unique_sibling_folder(&src_dir));
+        let folder_name = validate_folder_name(&raw_folder, false)?;
+        let dest_dir = parent.join(&folder_name);
+        if dest_dir.exists() {
+            return Err(AppError::new(
+                "ERR_FOLDER_EXISTS",
+                "A pasta de destino já existe",
+                format!("Já existe \"{}\". Escolha outro nome de pasta.", dest_dir.to_string_lossy()),
+            )
+            .with_status(409));
+        }
+
+        let opts = Self::parse_build_clone_options(input);
+        let (copied_files, copied_bytes, skipped_junctions) =
+            copy_build_directory(&src_dir, &dest_dir, opts)?;
+
+        let dest_dir_str = dest_dir.to_string_lossy().to_string();
+        let new_game_save_dir =
+            replace_path_prefix(&src.game_save_dir, &src.launcher_dir, &dest_dir_str)
+                .unwrap_or_else(|| src.game_save_dir.clone());
+        let new_launcher_exe =
+            replace_path_prefix(&src.launcher_exe, &src.launcher_dir, &dest_dir_str)
+                .unwrap_or_else(|| src.launcher_exe.clone());
+
+        let now = Utc::now().to_rfc3339();
+        let id = format!("{}-{}", slugify(&name), random_hex(6));
+        let color = PROFILE_COLORS[cfg.launchers.len() % PROFILE_COLORS.len()].to_string();
+        let launcher = LauncherProfile {
+            id: id.clone(),
+            name,
+            description: src.description.clone(),
+            color,
+            game_save_dir: new_game_save_dir,
+            launcher_dir: dest_dir_str.clone(),
+            launcher_exe: new_launcher_exe,
+            launcher_args: src.launcher_args.clone(),
+            disable_true_keys: src.disable_true_keys,
+            disable_achievements: src.disable_achievements,
+            active_profile_id: None,
+            active_session: None,
+            created_at: now.clone(),
+            updated_at: now,
+            last_used_at: None,
+            direct_launch: None,
+            launch_mode: src.launch_mode.clone(),
+            repo: src.repo.clone(),
+        };
+
+        cfg.launchers.push(launcher.clone());
+        if select_after {
+            cfg.selected_launcher_id = Some(id.clone());
+            Self::sync_selected_launcher_to_top_level(&mut cfg);
+        }
+        self.store.save_config(&cfg)?;
+
+        self.logger.info(
+            "LAUNCHER_DUPLICATED",
+            &format!(
+                "Build \"{}\" clonada com pasta duplicada em \"{}\" ({} arquivos, {}).",
+                launcher.name,
+                dest_dir_str,
+                copied_files,
+                format_bytes(copied_bytes)
+            ),
+            Some(json!({
+                "sourceLauncherId": launcher_id,
+                "newLauncherId": launcher.id,
+                "destDir": dest_dir_str,
+                "copiedFiles": copied_files,
+                "copiedBytes": copied_bytes,
+                "skippedJunctions": skipped_junctions
+            })),
+        );
+
+        Ok(json!({
+            "launcher": launcher,
+            "duplicatedFolder": true,
+            "destDir": dest_dir_str,
+            "copiedFiles": copied_files,
+            "totalBytes": copied_bytes,
+            "formattedSize": format_bytes(copied_bytes),
+            "skippedJunctions": skipped_junctions
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub fn duplicate_launcher(
+        &self,
+        launcher_id: &str,
+        new_name: Option<&str>,
+    ) -> Result<LauncherProfile, AppError> {
+        let mut payload = json!({ "duplicateFolder": false });
+        if let Some(n) = new_name {
+            payload["name"] = json!(n);
+        }
+        let res = self.duplicate_launcher_with_options(launcher_id, &payload)?;
+        serde_json::from_value(res["launcher"].clone()).map_err(|e| {
+            AppError::new("ERR_INTERNAL", "Erro interno ao clonar build", e.to_string())
+        })
+    }
+
+    pub fn check_rename_launcher_folder(
+        &self,
+        launcher_id: &str,
+        new_folder_name: &str,
+    ) -> Result<Value, AppError> {
+        let cfg = self.store.get_config();
+        let target = cfg
+            .launchers
+            .iter()
+            .find(|l| l.id == launcher_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                    "Build não encontrada",
+                    format!("A build \"{}\" não foi encontrada.", launcher_id),
+                )
+                .with_status(404)
+            })?;
+
+        let old_dir = resolve_path(&target.launcher_dir);
+        let current_folder_name = old_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parent = old_dir.parent().map(Path::to_path_buf);
+
+        let mut blockers: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut changes: Vec<String> = Vec::new();
+
+        let running = self.detect_any_running_game(&cfg);
+        if !running.is_empty() {
+            blockers.push(format!(
+                "Feche o jogo/launcher antes de renomear a pasta (em execução: {}).",
+                running.join(", ")
+            ));
+        }
+
+        let old_info = inspect_path(&old_dir)?;
+        if target.launcher_dir.trim().is_empty() || !old_info.exists || old_info.kind != "directory" {
+            blockers.push(format!(
+                "A pasta \"{}\" não existe ou não é uma pasta real.",
+                target.launcher_dir
+            ));
+        }
+        if parent.is_none() || current_folder_name.is_empty() {
+            blockers.push("Não é possível renomear uma pasta na raiz do disco.".into());
+        }
+
+        let trimmed = new_folder_name.trim();
+        let validated = match validate_folder_name(trimmed, false) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                blockers.push(e.payload.message);
+                None
+            }
+        };
+
+        let mut new_path_str = target.launcher_dir.clone();
+        if let (Some(p), Some(valid)) = (&parent, &validated) {
+            if valid == &current_folder_name {
+                blockers.push("O novo nome é igual ao nome atual da pasta.".into());
+            } else {
+                let new_dir = p.join(valid);
+                new_path_str = new_dir.to_string_lossy().to_string();
+                let case_only = normalize_win_path(&new_path_str)
+                    == normalize_win_path(&old_dir.to_string_lossy());
+                if !case_only && new_dir.exists() {
+                    blockers.push(format!(
+                        "Já existe outra pasta ou arquivo chamado \"{}\" em \"{}\".",
+                        valid,
+                        p.to_string_lossy()
+                    ));
+                }
+            }
+        }
+
+        // Sonda rápida de bloqueio no executável principal da build
+        let resolved_exe = Self::resolve_launcher_exe_from_parts(&target.launcher_dir, &target.launcher_exe);
+        if !resolved_exe.is_empty() && Path::new(&resolved_exe).is_file() {
+            if let Err(e) = fs::OpenOptions::new().read(true).write(true).open(&resolved_exe) {
+                if matches!(e.raw_os_error(), Some(32) | Some(33)) {
+                    blockers.push(format!(
+                        "O arquivo \"{}\" está em uso no momento. Feche o launcher antes de renomear.",
+                        resolved_exe
+                    ));
+                }
+            }
+        }
+
+        let norm_old = normalize_win_path(&target.launcher_dir);
+        let affected: Vec<String> = cfg
+            .launchers
+            .iter()
+            .filter(|l| {
+                !norm_old.is_empty()
+                    && (is_same_or_subpath(&l.launcher_dir, &target.launcher_dir)
+                        || is_same_or_subpath(&l.game_save_dir, &target.launcher_dir))
+            })
+            .map(|l| l.name.clone())
+            .collect();
+
+        if affected.len() > 1 {
+            warnings.push(format!(
+                "Outras builds também usam esta pasta ({}) — todas serão atualizadas automaticamente.",
+                affected.join(", ")
+            ));
+        }
+        if blockers.is_empty() {
+            changes.push(format!("Renomear pasta no disco para \"{}\".", new_path_str));
+            changes.push(format!(
+                "Atualizar caminho em {} build(s) no config.json.",
+                affected.len().max(1)
+            ));
+            let saves_inside = cfg
+                .launchers
+                .iter()
+                .filter(|l| is_same_or_subpath(&l.game_save_dir, &target.launcher_dir))
+                .count();
+            if saves_inside > 0 {
+                changes.push(format!(
+                    "Atualizar pasta de saves interna em {} build(s).",
+                    saves_inside
+                ));
+            }
+            let direct_inside = cfg
+                .launchers
+                .iter()
+                .filter(|l| {
+                    l.direct_launch
+                        .as_ref()
+                        .is_some_and(|d| is_same_or_subpath(&d.exe, &target.launcher_dir))
+                })
+                .count();
+            if direct_inside > 0 {
+                changes.push(format!(
+                    "Atualizar receita de abertura direta em {} build(s).",
+                    direct_inside
+                ));
+            }
+            changes.push(
+                "Links (Junction) de saves e conquistas dentro da build continuam apontando para o AppData sem perder nada."
+                    .into(),
+            );
+        }
+
+        Ok(json!({
+            "ok": true,
+            "canProceed": blockers.is_empty(),
+            "blockers": blockers,
+            "warnings": warnings,
+            "changes": changes,
+            "currentFolderName": current_folder_name,
+            "suggestedFolderName": current_folder_name,
+            "currentPath": old_dir.to_string_lossy(),
+            "newPath": new_path_str,
+            "affectedLaunchers": affected
+        }))
+    }
+
+    pub fn rename_launcher_folder(
+        &self,
+        launcher_id: &str,
+        new_folder_name: &str,
+    ) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let check = self.check_rename_launcher_folder(launcher_id, new_folder_name)?;
+        if check["canProceed"] != true {
+            let first = check["blockers"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("As verificações de segurança bloquearam a renomeação.");
+            return Err(AppError::new(
+                "ERR_RENAME_PREFLIGHT_FAILED",
+                "Não foi possível renomear a pasta da build",
+                first,
+            )
+            .with_status(409)
+            .with_details(check));
+        }
+
+        let mut cfg = self.store.get_config();
+        let target = cfg
+            .launchers
+            .iter()
+            .find(|l| l.id == launcher_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new("ERR_LAUNCHER_PROFILE_NOT_FOUND", "Build não encontrada", launcher_id)
+                    .with_status(404)
+            })?;
+
+        let old_dir = resolve_path(&target.launcher_dir);
+        let old_dir_str = old_dir.to_string_lossy().to_string();
+        let new_name = validate_folder_name(new_folder_name, false)?;
+        let new_dir = old_dir
+            .parent()
+            .ok_or_else(|| {
+                AppError::new("ERR_INVALID_LAUNCHER_DIR", "Pasta inválida", &old_dir_str)
+            })?
+            .join(&new_name);
+        let new_dir_str = new_dir.to_string_lossy().to_string();
+
+        // 1) Renomeia a pasta no disco primeiro (operação atômica no NTFS: se algum arquivo
+        // estiver travado pelo Explorer/antivírus/jogo, falha antes de mexer no config.json).
+        rename_directory_safe(&old_dir, &new_dir, "renomear a pasta da build").map_err(|e| {
+            e.with_suggestion(
+                "Feche janelas do Explorer, terminais ou processos que estejam com essa pasta aberta e tente novamente.",
+            )
+        })?;
+
+        // 2) Atualiza todas as builds no config.json que apontavam para essa pasta.
+        let now = Utc::now().to_rfc3339();
+        let mut updated_names = Vec::new();
+        for l in &mut cfg.launchers {
+            let mut touched = false;
+            if let Some(updated) = replace_path_prefix(&l.launcher_dir, &old_dir_str, &new_dir_str) {
+                l.launcher_dir = updated;
+                touched = true;
+            }
+            if let Some(updated) = replace_path_prefix(&l.game_save_dir, &old_dir_str, &new_dir_str) {
+                l.game_save_dir = updated;
+                touched = true;
+            }
+            if let Some(updated) = replace_path_prefix(&l.launcher_exe, &old_dir_str, &new_dir_str) {
+                l.launcher_exe = updated;
+                touched = true;
+            }
+            if let Some(ref mut dl) = l.direct_launch {
+                if let Some(updated) = replace_path_prefix(&dl.exe, &old_dir_str, &new_dir_str) {
+                    dl.exe = updated;
+                    touched = true;
+                }
+            }
+            if touched {
+                l.updated_at = now.clone();
+                updated_names.push(l.name.clone());
+            }
+        }
+        Self::sync_selected_launcher_to_top_level(&mut cfg);
+        self.store.save_config(&cfg)?;
+
+        let updated_launcher = cfg
+            .launchers
+            .iter()
+            .find(|l| l.id == launcher_id)
+            .cloned();
+
+        self.logger.info(
+            "LAUNCHER_FOLDER_RENAMED",
+            &format!(
+                "Pasta da build renomeada: \"{}\" -> \"{}\" ({} build(s) atualizada(s)).",
+                old_dir_str,
+                new_dir_str,
+                updated_names.len()
+            ),
+            Some(json!({
+                "launcherId": launcher_id,
+                "oldPath": old_dir_str,
+                "newPath": new_dir_str,
+                "updatedLaunchers": updated_names
+            })),
+        );
+
+        Ok(json!({
+            "launcher": updated_launcher,
+            "oldPath": old_dir_str,
+            "newPath": new_dir_str,
+            "updatedLaunchers": updated_names
+        }))
+    }
+
+    pub fn check_rename_profile_folder(
+        &self,
+        profile_id: &str,
+        new_folder_name: &str,
+    ) -> Result<Value, AppError> {
+        let cfg = self.store.get_config();
+        let profile = self.store.require_profile(profile_id)?;
+        let old_root = self.store.get_profile_root(profile_id);
+
+        let base_slug = slugify(&profile.name);
+        let mut suggested = base_slug.clone();
+        if suggested != profile_id && self.store.get_profile_root(&suggested).exists() {
+            for i in 2..=99 {
+                let cand = format!("{}-{}", base_slug, i);
+                if cand == profile_id || !self.store.get_profile_root(&cand).exists() {
+                    suggested = cand;
+                    break;
+                }
+            }
+        }
+
+        let mut blockers: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut changes: Vec<String> = Vec::new();
+
+        let running = self.detect_any_running_game(&cfg);
+        if !running.is_empty() {
+            blockers.push(format!(
+                "Feche o jogo/launcher antes de renomear a pasta do perfil (em execução: {}).",
+                running.join(", ")
+            ));
+        }
+
+        let old_info = inspect_path(&old_root)?;
+        if !old_info.exists || old_info.kind != "directory" {
+            blockers.push(format!(
+                "A pasta do perfil \"{}\" não existe ou não é uma pasta real.",
+                old_root.to_string_lossy()
+            ));
+        }
+
+        let trimmed = new_folder_name.trim();
+        let validated = match validate_folder_name(trimmed, true) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                blockers.push(e.payload.message);
+                None
+            }
+        };
+
+        let mut new_root = old_root.clone();
+        if let Some(ref valid) = validated {
+            if valid == profile_id {
+                blockers.push("O novo nome é igual ao nome atual da pasta.".into());
+            } else {
+                new_root = self.store.get_profile_root(valid);
+                let case_only = normalize_win_path(&new_root.to_string_lossy())
+                    == normalize_win_path(&old_root.to_string_lossy());
+                if !case_only && new_root.exists() {
+                    blockers.push(format!(
+                        "Já existe outro perfil usando a pasta \"{}\".",
+                        valid
+                    ));
+                }
+            }
+        }
+
+        if old_info.exists && old_info.kind == "directory" {
+            if let Err(e) = check_directory_unlocked(&old_root) {
+                blockers.push(e.payload.message);
+            }
+        }
+
+        let junctions = self.collect_profile_junctions(&cfg, profile_id);
+        let backups_to_update = self
+            .store
+            .list_backups_raw()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.profile_id.as_deref() == Some(profile_id))
+            .count();
+
+        if blockers.is_empty() {
+            changes.push(format!(
+                "Renomear pasta no AppData: \"{}\" → \"{}\".",
+                profile_id,
+                validated.as_deref().unwrap_or("")
+            ));
+            changes.push("Atualizar ID do perfil em meta.json e config.json.".into());
+            if !junctions.is_empty() {
+                changes.push(format!(
+                    "Reapontar {} link(s) Junction ativos (saves / conquistas / Local-interactives) automaticamente.",
+                    junctions.len()
+                ));
+            }
+            if backups_to_update > 0 {
+                changes.push(format!(
+                    "Atualizar o vínculo de {} backup(s) existente(s) para o novo ID.",
+                    backups_to_update
+                ));
+            }
+        }
+
+        if !junctions.is_empty() {
+            warnings.push(format!(
+                "Links que serão reapontados: {}",
+                junctions
+                    .iter()
+                    .map(|(j, _)| j.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+        }
+
+        Ok(json!({
+            "ok": true,
+            "canProceed": blockers.is_empty(),
+            "blockers": blockers,
+            "warnings": warnings,
+            "changes": changes,
+            "currentFolderName": profile_id,
+            "suggestedFolderName": suggested,
+            "currentPath": old_root.to_string_lossy(),
+            "newPath": new_root.to_string_lossy(),
+            "junctionsToRelink": junctions.iter().map(|(j, _)| j.to_string_lossy().to_string()).collect::<Vec<_>>(),
+            "backupsToUpdate": backups_to_update
+        }))
+    }
+
+    pub fn rename_profile_folder(
+        &self,
+        profile_id: &str,
+        new_folder_name: &str,
+    ) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let check = self.check_rename_profile_folder(profile_id, new_folder_name)?;
+        if check["canProceed"] != true {
+            let first = check["blockers"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("As verificações de segurança bloquearam a renomeação.");
+            return Err(AppError::new(
+                "ERR_RENAME_PREFLIGHT_FAILED",
+                "Não foi possível renomear a pasta do perfil",
+                first,
+            )
+            .with_status(409)
+            .with_details(check));
+        }
+
+        let mut cfg = self.store.get_config();
+        let mut profile = self.store.require_profile(profile_id)?;
+        let new_id = validate_folder_name(new_folder_name, true)?;
+        let old_root = self.store.get_profile_root(profile_id);
+        let new_root = self.store.get_profile_root(&new_id);
+
+        // Coleta todas as junctions que apontam para old_root ANTES de renomear
+        let junctions = self.collect_profile_junctions(&cfg, profile_id);
+
+        // 1) Renomeia a pasta no AppData primeiro (atômico no NTFS: falha sem efeitos colaterais se bloqueado)
+        rename_directory_safe(&old_root, &new_root, "renomear a pasta do perfil").map_err(|e| {
+            e.with_suggestion(
+                "Feche o jogo, janelas do Explorer ou programas de backup que estejam usando a pasta do perfil.",
+            )
+        })?;
+
+        // 2) Atualiza meta.json dentro da nova pasta
+        let now = Utc::now().to_rfc3339();
+        profile.id = new_id.clone();
+        profile.updated_at = now;
+        self.store.save_profile_meta(&profile)?;
+
+        // 3) Reaponta todas as junctions (saves, achievements, Local-interactives, Meritline)
+        let mut relinked: Vec<String> = Vec::new();
+        for (j_path, rel_subpath) in &junctions {
+            let new_target = if rel_subpath.as_os_str().is_empty() {
+                new_root.clone()
+            } else {
+                new_root.join(rel_subpath)
+            };
+            remove_junction_only(j_path)?;
+            create_junction(&new_target, j_path)?;
+            relinked.push(j_path.to_string_lossy().to_string());
+        }
+
+        // 4) Atualiza referências no config.json (topo + todos os launchers)
+        if cfg.active_profile_id.as_deref() == Some(profile_id) {
+            cfg.active_profile_id = Some(new_id.clone());
+        }
+        if cfg.selected_profile_id.as_deref() == Some(profile_id) {
+            cfg.selected_profile_id = Some(new_id.clone());
+        }
+        if let Some(ref mut sess) = cfg.active_session {
+            if sess.profile_id == profile_id {
+                sess.profile_id = new_id.clone();
+            }
+        }
+        for l in &mut cfg.launchers {
+            if l.active_profile_id.as_deref() == Some(profile_id) {
+                l.active_profile_id = Some(new_id.clone());
+            }
+            if let Some(ref mut sess) = l.active_session {
+                if sess.profile_id == profile_id {
+                    sess.profile_id = new_id.clone();
+                }
+            }
+        }
+        self.store.save_config(&cfg)?;
+
+        // 5) Atualiza metadados de backups vinculados ao perfil antigo
+        let mut updated_backups = 0usize;
+        if let Ok(backups) = self.store.list_backups_raw() {
+            for mut b in backups {
+                if b.profile_id.as_deref() == Some(profile_id) {
+                    b.profile_id = Some(new_id.clone());
+                    if let Some(updated_src) = replace_path_prefix(
+                        &b.source_dir,
+                        &old_root.to_string_lossy(),
+                        &new_root.to_string_lossy(),
+                    ) {
+                        b.source_dir = updated_src;
+                    }
+                    let meta_path = self.store.get_backup_meta_path(&b.id);
+                    if write_json_atomic(&meta_path, &b).is_ok() {
+                        updated_backups += 1;
+                    }
+                }
+            }
+        }
+
+        // 6) Atualiza playtime_tracker em memória se estiver referenciando o ID antigo
+        if let Ok(mut pt) = self.playtime_tracker.lock() {
+            if pt.pending_profile_id.as_deref() == Some(profile_id) {
+                pt.pending_profile_id = Some(new_id.clone());
+            }
+            if pt.tracking_profile_id.as_deref() == Some(profile_id) {
+                pt.tracking_profile_id = Some(new_id.clone());
+            }
+        }
+
+        self.logger.info(
+            "PROFILE_FOLDER_RENAMED",
+            &format!(
+                "Pasta do perfil \"{}\" renomeada: \"{}\" -> \"{}\" ({} link(s) reapontado(s), {} backup(s) atualizado(s)).",
+                profile.name,
+                profile_id,
+                new_id,
+                relinked.len(),
+                updated_backups
+            ),
+            Some(json!({
+                "oldId": profile_id,
+                "newId": new_id,
+                "oldPath": old_root.to_string_lossy(),
+                "newPath": new_root.to_string_lossy(),
+                "relinkedJunctions": relinked,
+                "updatedBackups": updated_backups
+            })),
+        );
+
+        Ok(json!({
+            "profile": profile,
+            "oldId": profile_id,
+            "newId": new_id,
+            "oldPath": old_root.to_string_lossy(),
+            "newPath": new_root.to_string_lossy(),
+            "relinkedJunctions": relinked,
+            "updatedBackups": updated_backups
         }))
     }
 
@@ -1564,6 +2617,966 @@ impl SaveSwitcher {
             None,
         );
         Ok(removed)
+    }
+
+    pub fn build_backups_dir(&self) -> PathBuf {
+        self.store.data_dir.join("build-backups")
+    }
+
+    pub fn check_delete_launcher(
+        &self,
+        launcher_id: &str,
+        input: &Value,
+    ) -> Result<Value, AppError> {
+        let cfg = self.store.get_config();
+        let target = cfg
+            .launchers
+            .iter()
+            .find(|l| l.id == launcher_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new(
+                    "ERR_LAUNCHER_PROFILE_NOT_FOUND",
+                    "Build não encontrada",
+                    format!("A build \"{}\" não foi encontrada.", launcher_id),
+                )
+                .with_status(404)
+            })?;
+
+        let delete_folder = input
+            .get("deleteFolder")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let delete_saves = input
+            .get("deleteSaves")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let delete_achievements = input
+            .get("deleteAchievements")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let create_backup = input
+            .get("createBackup")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let mut blockers: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut changes: Vec<String> = Vec::new();
+
+        let dir_path = resolve_path(&target.launcher_dir);
+        let dir_info = if target.launcher_dir.trim().is_empty() {
+            PathInspection {
+                exists: false,
+                kind: "missing".into(),
+                target: None,
+                target_exists: false,
+            }
+        } else {
+            inspect_path(&dir_path)?
+        };
+        let folder_exists = dir_info.exists && dir_info.kind == "directory";
+
+        let norm_dir = normalize_win_path(&target.launcher_dir);
+        let shared_folder_with: Vec<String> = cfg
+            .launchers
+            .iter()
+            .filter(|l| {
+                l.id != target.id
+                    && !norm_dir.is_empty()
+                    && (is_same_or_subpath(&l.launcher_dir, &target.launcher_dir)
+                        || is_same_or_subpath(&target.launcher_dir, &l.launcher_dir))
+            })
+            .map(|l| l.name.clone())
+            .collect();
+
+        let mut folder_files = 0usize;
+        let mut folder_bytes = 0u64;
+        let mut skipped_junctions: Vec<String> = Vec::new();
+        if folder_exists {
+            if let Ok(est) = estimate_build_clone(
+                &dir_path,
+                &self.build_backups_dir(),
+                BuildCloneOptions {
+                    include_mods: true,
+                    include_data: true,
+                    include_logs: true,
+                },
+            ) {
+                folder_files = est.file_count;
+                folder_bytes = est.total_bytes;
+                skipped_junctions = est.skipped_junctions;
+            }
+        }
+
+        let save_path = resolve_path(&target.game_save_dir);
+        let save_info = if target.game_save_dir.trim().is_empty() {
+            PathInspection {
+                exists: false,
+                kind: "missing".into(),
+                target: None,
+                target_exists: false,
+            }
+        } else {
+            inspect_path(&save_path)?
+        };
+        let save_inside_build = !target.game_save_dir.trim().is_empty()
+            && !target.launcher_dir.trim().is_empty()
+            && is_same_or_subpath(&target.game_save_dir, &target.launcher_dir);
+        let norm_save = normalize_win_path(&target.game_save_dir);
+        let shared_save_with: Vec<String> = cfg
+            .launchers
+            .iter()
+            .filter(|l| {
+                l.id != target.id
+                    && !norm_save.is_empty()
+                    && normalize_win_path(&l.game_save_dir) == norm_save
+            })
+            .map(|l| l.name.clone())
+            .collect();
+        let save_bytes = if save_info.kind == "directory" {
+            scan_directory(&save_path, false).map(|s| s.total_bytes).unwrap_or(0)
+        } else {
+            0
+        };
+
+        let ach_path = resolve_game_achievements_dir(&target.game_save_dir);
+        let ach_info = match &ach_path {
+            Some(p) => inspect_path(p)?,
+            None => PathInspection {
+                exists: false,
+                kind: "missing".into(),
+                target: None,
+                target_exists: false,
+            },
+        };
+        let ach_inside_build = ach_path.as_ref().is_some_and(|p| {
+            !target.launcher_dir.trim().is_empty()
+                && is_same_or_subpath(&p.to_string_lossy(), &target.launcher_dir)
+        });
+        let ach_bytes = if ach_info.kind == "directory" {
+            ach_path
+                .as_ref()
+                .and_then(|p| scan_directory(p, false).ok())
+                .map(|s| s.total_bytes)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        if delete_folder || delete_saves || delete_achievements {
+            let running = self.detect_any_running_game(&cfg);
+            if !running.is_empty() {
+                blockers.push(format!(
+                    "Feche o jogo/launcher antes de excluir arquivos do disco (em execução: {}).",
+                    running.join(", ")
+                ));
+            }
+        }
+
+        if delete_folder {
+            if !folder_exists {
+                warnings.push("A pasta da build não existe mais no disco (nada para apagar lá).".into());
+            } else {
+                if dir_path.parent().is_none() {
+                    blockers.push("A pasta da build é a raiz de um disco e foi bloqueada por segurança.".into());
+                }
+                if !shared_folder_with.is_empty() {
+                    blockers.push(format!(
+                        "Não é seguro apagar a pasta porque outra(s) build(s) usam a mesma pasta: {}. Exclua só a entrada ou remova as outras builds primeiro.",
+                        shared_folder_with.join(", ")
+                    ));
+                }
+                if !delete_saves && save_info.kind == "directory" && save_inside_build {
+                    warnings.push(format!(
+                        "A pasta de saves (\"{}\") é uma pasta real dentro da build e também será removida ao excluir a pasta da build.",
+                        target.game_save_dir
+                    ));
+                }
+            }
+        }
+
+        if delete_saves && save_info.exists {
+            if save_info.kind == "directory" && !shared_save_with.is_empty() && !save_inside_build {
+                blockers.push(format!(
+                    "A pasta de saves é compartilhada com outra(s) build(s): {}. Desmarque \"Excluir saves\" para não afetá-las.",
+                    shared_save_with.join(", ")
+                ));
+            }
+        }
+
+        let mut backup_needed_bytes = 0u64;
+        if create_backup {
+            if delete_folder && folder_exists {
+                backup_needed_bytes += folder_bytes;
+            }
+            if delete_saves && save_info.kind == "directory" && !(delete_folder && save_inside_build) {
+                backup_needed_bytes += save_bytes;
+            }
+            if delete_achievements
+                && ach_info.kind == "directory"
+                && !(delete_folder && ach_inside_build)
+            {
+                backup_needed_bytes += ach_bytes;
+            }
+            let bak_dir = self.build_backups_dir();
+            let probe = if bak_dir.exists() {
+                bak_dir.clone()
+            } else {
+                self.store.data_dir.clone()
+            };
+            if let Ok(avail) = fs2::available_space(&probe) {
+                // Staging + ZIP precisam de ~1.8x dos bytes (conservador)
+                let est_need = backup_needed_bytes.saturating_mul(2) + 32 * 1024 * 1024;
+                if avail < est_need {
+                    blockers.push(format!(
+                        "Espaço insuficiente no disco do AppData para gerar o backup .zip (precisa ~{}, disponível {}).",
+                        format_bytes(est_need),
+                        format_bytes(avail)
+                    ));
+                }
+            }
+        }
+
+        if create_backup {
+            let mut parts = vec!["configuração da build (build.json)".to_string()];
+            if delete_folder && folder_exists {
+                parts.push(format!(
+                    "pasta da build ({} arquivo(s), {})",
+                    folder_files,
+                    format_bytes(folder_bytes)
+                ));
+            }
+            if delete_saves && save_info.kind == "directory" && !(delete_folder && save_inside_build) {
+                parts.push(format!("saves reais ({})", format_bytes(save_bytes)));
+            }
+            if delete_achievements
+                && ach_info.kind == "directory"
+                && !(delete_folder && ach_inside_build)
+            {
+                parts.push(format!("conquistas reais ({})", format_bytes(ach_bytes)));
+            }
+            changes.push(format!(
+                "Gerar backup .zip em \"{}\" contendo: {}.",
+                self.build_backups_dir().to_string_lossy(),
+                parts.join(" + ")
+            ));
+        } else if delete_folder || (delete_saves && save_info.kind == "directory") {
+            warnings.push("Backup .zip desmarcado: os arquivos excluídos do disco não poderão ser restaurados pelo YAGL.".into());
+        }
+
+        changes.push(format!("Remover \"{}\" da lista de builds do YAGL.", target.name));
+        if delete_folder && folder_exists {
+            changes.push(format!(
+                "Excluir a pasta \"{}\" do disco ({}).",
+                target.launcher_dir,
+                format_bytes(folder_bytes)
+            ));
+            if !skipped_junctions.is_empty() {
+                changes.push(format!(
+                    "Desvincular {} link(s) Junction sem apagar os perfis no AppData.",
+                    skipped_junctions.len()
+                ));
+            }
+        }
+        if delete_saves && save_info.exists {
+            if save_info.kind == "junction" {
+                changes.push("Desvincular o link (Junction) de saves — o save do perfil no AppData continua intacto.".into());
+            } else if save_info.kind == "directory" {
+                changes.push(format!(
+                    "Excluir a pasta real de saves \"{}\" ({}).",
+                    target.game_save_dir,
+                    format_bytes(save_bytes)
+                ));
+            }
+        }
+        if delete_achievements && ach_info.exists {
+            if ach_info.kind == "junction" {
+                changes.push("Desvincular o link (Junction) de conquistas — os dados no AppData continuam intactos.".into());
+            } else if ach_info.kind == "directory" {
+                changes.push(format!(
+                    "Excluir a pasta real de conquistas \"{}\" ({}).",
+                    ach_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                    format_bytes(ach_bytes)
+                ));
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "canProceed": blockers.is_empty(),
+            "blockers": blockers,
+            "warnings": warnings,
+            "changes": changes,
+            "launcherDir": target.launcher_dir,
+            "folderExists": folder_exists,
+            "folderFileCount": folder_files,
+            "folderSizeBytes": folder_bytes,
+            "formattedFolderSize": format_bytes(folder_bytes),
+            "sharedFolderWith": shared_folder_with,
+            "gameSaveDir": target.game_save_dir,
+            "saveExists": save_info.exists,
+            "saveKind": save_info.kind,
+            "saveInsideBuild": save_inside_build,
+            "formattedSaveSize": format_bytes(save_bytes),
+            "achDir": ach_path.map(|p| p.to_string_lossy().to_string()),
+            "achExists": ach_info.exists,
+            "achKind": ach_info.kind,
+            "achInsideBuild": ach_inside_build,
+            "formattedAchSize": format_bytes(ach_bytes),
+            "backupDir": self.build_backups_dir().to_string_lossy()
+        }))
+    }
+
+    pub fn delete_launcher_with_options(
+        &self,
+        launcher_id: &str,
+        input: &Value,
+    ) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let check = self.check_delete_launcher(launcher_id, input)?;
+        if check["canProceed"] != true {
+            let first = check["blockers"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("As verificações de segurança bloquearam a exclusão.");
+            return Err(AppError::new(
+                "ERR_DELETE_PREFLIGHT_FAILED",
+                "Não foi possível excluir a build",
+                first,
+            )
+            .with_status(409)
+            .with_details(check));
+        }
+
+        let delete_folder = input
+            .get("deleteFolder")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let delete_saves = input
+            .get("deleteSaves")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let delete_achievements = input
+            .get("deleteAchievements")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let create_backup = input
+            .get("createBackup")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let mut cfg = self.store.get_config();
+        let idx = cfg
+            .launchers
+            .iter()
+            .position(|l| l.id == launcher_id)
+            .ok_or_else(|| {
+                AppError::new("ERR_LAUNCHER_PROFILE_NOT_FOUND", "Build não encontrada", launcher_id)
+                    .with_status(404)
+            })?;
+        let target = cfg.launchers[idx].clone();
+
+        let dir_path = resolve_path(&target.launcher_dir);
+        let folder_exists = !target.launcher_dir.trim().is_empty()
+            && inspect_path(&dir_path).map(|i| i.kind == "directory").unwrap_or(false);
+        let save_path = resolve_path(&target.game_save_dir);
+        let save_info = if target.game_save_dir.trim().is_empty() {
+            PathInspection { exists: false, kind: "missing".into(), target: None, target_exists: false }
+        } else {
+            inspect_path(&save_path)?
+        };
+        let save_inside_build = !target.game_save_dir.trim().is_empty()
+            && !target.launcher_dir.trim().is_empty()
+            && is_same_or_subpath(&target.game_save_dir, &target.launcher_dir);
+        let ach_path = resolve_game_achievements_dir(&target.game_save_dir);
+        let ach_info = match &ach_path {
+            Some(p) => inspect_path(p)?,
+            None => PathInspection { exists: false, kind: "missing".into(), target: None, target_exists: false },
+        };
+        let ach_inside_build = ach_path.as_ref().is_some_and(|p| {
+            !target.launcher_dir.trim().is_empty()
+                && is_same_or_subpath(&p.to_string_lossy(), &target.launcher_dir)
+        });
+
+        // 1) Se solicitado, cria backup .zip completo ANTES de apagar qualquer coisa
+        let mut backup_zip_path: Option<String> = None;
+        let mut backup_zip_bytes: u64 = 0;
+        if create_backup {
+            let bak_dir = self.build_backups_dir();
+            fs::create_dir_all(&bak_dir).map_err(|e| {
+                AppError::from_io(e, "criar pasta de backups de builds", Some(&bak_dir.to_string_lossy()))
+            })?;
+            let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+            let zip_name = format!("{}-{}.zip", slugify(&target.name), stamp);
+            let dst_zip = bak_dir.join(&zip_name);
+            let staging = self
+                .store
+                .data_dir
+                .join(format!(".tmp-build-bak-{}", random_hex(8)));
+
+            let bak_res: Result<PathBuf, AppError> = (|| {
+                fs::create_dir_all(&staging).map_err(|e| {
+                    AppError::from_io(e, "criar pasta temporária de backup", Some(&staging.to_string_lossy()))
+                })?;
+
+                let mut includes_folder = false;
+                let mut includes_saves = false;
+                let mut includes_achievements = false;
+
+                if delete_folder && folder_exists {
+                    let folder_dst = staging.join("folder");
+                    copy_build_directory(
+                        &dir_path,
+                        &folder_dst,
+                        BuildCloneOptions {
+                            include_mods: true,
+                            include_data: true,
+                            include_logs: true,
+                        },
+                    )?;
+                    includes_folder = true;
+                }
+                if delete_saves && save_info.kind == "directory" && !(includes_folder && save_inside_build) {
+                    copy_directory_verified(
+                        &save_path,
+                        &staging.join("saves"),
+                        false,
+                        "copiar saves para backup da build",
+                    )?;
+                    includes_saves = true;
+                }
+                if delete_achievements
+                    && ach_info.kind == "directory"
+                    && !(includes_folder && ach_inside_build)
+                {
+                    if let Some(ref ap) = ach_path {
+                        copy_directory_verified(
+                            ap,
+                            &staging.join("achievements"),
+                            false,
+                            "copiar conquistas para backup da build",
+                        )?;
+                        includes_achievements = true;
+                    }
+                }
+
+                let manifest = json!({
+                    "format": "yagl-build-backup",
+                    "version": 1,
+                    "appVersion": env!("CARGO_PKG_VERSION"),
+                    "backedUpAt": Utc::now().to_rfc3339(),
+                    "includesFolder": includes_folder,
+                    "includesSaves": includes_saves,
+                    "includesAchievements": includes_achievements,
+                    "launcher": target
+                });
+                write_json_atomic(&staging.join("build.json"), &manifest)?;
+                create_zip_from_dir(&staging, &dst_zip)
+            })();
+
+            let _ = fs::remove_dir_all(&staging);
+            let created_zip = bak_res?;
+            backup_zip_bytes = fs::metadata(&created_zip).map(|m| m.len()).unwrap_or(0);
+            if backup_zip_bytes == 0 {
+                return Err(AppError::new(
+                    "ERR_ZIP_EMPTY",
+                    "Backup .zip gerado vazio",
+                    "O arquivo de backup não foi gravado corretamente; nada foi excluído.",
+                ));
+            }
+            backup_zip_path = Some(created_zip.to_string_lossy().to_string());
+        }
+
+        // 2) Exclui os itens escolhidos no disco (sempre preservando alvos de Junctions!)
+        let mut unlinked_junctions = 0usize;
+        let mut deleted_saves_done = false;
+        let mut deleted_ach_done = false;
+        let mut deleted_folder_done = false;
+
+        if delete_saves && save_info.exists {
+            if save_info.kind == "junction" {
+                remove_junction_only(&save_path)?;
+                unlinked_junctions += 1;
+                deleted_saves_done = true;
+            } else if save_info.kind == "directory" {
+                unlinked_junctions += remove_directory_safely_unlinking_junctions(&save_path)?;
+                deleted_saves_done = true;
+            }
+        }
+        if delete_achievements && ach_info.exists {
+            if let Some(ref ap) = ach_path {
+                if ach_info.kind == "junction" {
+                    remove_junction_only(ap)?;
+                    unlinked_junctions += 1;
+                    deleted_ach_done = true;
+                } else if ach_info.kind == "directory" {
+                    unlinked_junctions += remove_directory_safely_unlinking_junctions(ap)?;
+                    deleted_ach_done = true;
+                }
+            }
+        }
+        if delete_folder && folder_exists {
+            unlinked_junctions += remove_directory_safely_unlinking_junctions(&dir_path)?;
+            deleted_folder_done = true;
+        }
+
+        // 3) Remove a entrada do config.json
+        let removed = cfg.launchers.remove(idx);
+        if cfg.selected_launcher_id.as_deref() == Some(launcher_id) {
+            if let Some(first) = cfg.launchers.first() {
+                cfg.selected_launcher_id = Some(first.id.clone());
+                Self::sync_selected_launcher_to_top_level(&mut cfg);
+            } else {
+                cfg.selected_launcher_id = None;
+            }
+        }
+        self.store.save_config(&cfg)?;
+
+        self.logger.info(
+            "LAUNCHER_DELETED",
+            &format!(
+                "Build \"{}\" excluída (pasta: {}, saves: {}, backup: {}).",
+                removed.name,
+                if deleted_folder_done { "sim" } else { "não" },
+                if deleted_saves_done { "sim" } else { "não" },
+                backup_zip_path.as_deref().unwrap_or("não")
+            ),
+            Some(json!({
+                "launcherId": removed.id,
+                "deletedFolder": deleted_folder_done,
+                "deletedSaves": deleted_saves_done,
+                "deletedAchievements": deleted_ach_done,
+                "unlinkedJunctions": unlinked_junctions,
+                "backupZipPath": backup_zip_path
+            })),
+        );
+
+        Ok(json!({
+            "deletedLauncher": removed,
+            "deletedFolder": deleted_folder_done,
+            "deletedSaves": deleted_saves_done,
+            "deletedAchievements": deleted_ach_done,
+            "unlinkedJunctions": unlinked_junctions,
+            "backupZipPath": backup_zip_path,
+            "backupZipDir": self.build_backups_dir().to_string_lossy(),
+            "formattedBackupSize": format_bytes(backup_zip_bytes)
+        }))
+    }
+
+    pub fn check_restore_build_zip(
+        &self,
+        zip_path_raw: &str,
+        input: &Value,
+    ) -> Result<Value, AppError> {
+        let trimmed = zip_path_raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new(
+                "ERR_ZIP_NOT_FOUND",
+                "Arquivo .zip não informado",
+                "Selecione o arquivo .zip de backup da build.",
+            ));
+        }
+        let zip_path = resolve_path(trimmed);
+        if !zip_path.is_file() {
+            return Err(AppError::new(
+                "ERR_ZIP_NOT_FOUND",
+                "Arquivo .zip não encontrado",
+                format!("O arquivo \"{}\" não existe.", zip_path.to_string_lossy()),
+            )
+            .with_status(404));
+        }
+        let zip_bytes = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+
+        let raw_manifest = read_zip_entry_text(&zip_path, "build.json")?.ok_or_else(|| {
+            AppError::new(
+                "ERR_INVALID_BUILD_ZIP",
+                "Este .zip não é um backup de build do YAGL",
+                "Não encontrei o arquivo build.json dentro do .zip selecionado.",
+            )
+            .with_suggestion("Selecione um .zip gerado pelo YAGL na pasta build-backups.")
+        })?;
+        let manifest: Value = serde_json::from_str(raw_manifest.trim_start_matches('\u{feff}'))
+            .map_err(|e| {
+                AppError::new(
+                    "ERR_INVALID_BUILD_ZIP",
+                    "Arquivo build.json inválido",
+                    format!("Não consegui ler os dados da build no .zip: {}", e),
+                )
+            })?;
+        if manifest.get("format").and_then(|v| v.as_str()) != Some("yagl-build-backup") {
+            return Err(AppError::new(
+                "ERR_INVALID_BUILD_ZIP",
+                "Formato de backup não reconhecido",
+                "Este .zip não tem o cabeçalho de backup de build do YAGL.",
+            ));
+        }
+        let orig_launcher: LauncherProfile =
+            serde_json::from_value(manifest["launcher"].clone()).map_err(|e| {
+                AppError::new(
+                    "ERR_INVALID_BUILD_ZIP",
+                    "Metadados da build incompletos",
+                    format!("Falha ao interpretar os dados da build: {}", e),
+                )
+            })?;
+
+        let includes_folder = manifest
+            .get("includesFolder")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let includes_saves = manifest
+            .get("includesSaves")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let includes_achievements = manifest
+            .get("includesAchievements")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let backed_up_at = manifest
+            .get("backedUpAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let cfg = self.store.get_config();
+        let suggested_name = if cfg
+            .launchers
+            .iter()
+            .any(|l| l.name.to_lowercase() == orig_launcher.name.to_lowercase())
+        {
+            Self::suggest_unique_launcher_name(&cfg, &orig_launcher.name, Some(&format!("{} (Restaurada)", orig_launcher.name)))
+        } else {
+            orig_launcher.name.clone()
+        };
+
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| suggested_name.clone());
+        let dest_dir_str = input
+            .get("destDir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| resolve_path(s).to_string_lossy().to_string())
+            .unwrap_or_else(|| orig_launcher.launcher_dir.clone());
+        let restore_folder = input
+            .get("restoreFolder")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(includes_folder);
+        let restore_saves = input
+            .get("restoreSaves")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(includes_saves);
+
+        let new_save_dir =
+            replace_path_prefix(&orig_launcher.game_save_dir, &orig_launcher.launcher_dir, &dest_dir_str)
+                .unwrap_or_else(|| orig_launcher.game_save_dir.clone());
+
+        let mut blockers: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut changes: Vec<String> = Vec::new();
+
+        let running = self.detect_any_running_game(&cfg);
+        if !running.is_empty() {
+            blockers.push(format!(
+                "Feche o jogo/launcher antes de restaurar a build (em execução: {}).",
+                running.join(", ")
+            ));
+        }
+        if name.len() > 60 {
+            blockers.push("O nome da build pode ter no máximo 60 caracteres.".into());
+        } else if cfg
+            .launchers
+            .iter()
+            .any(|l| l.name.to_lowercase() == name.to_lowercase())
+        {
+            blockers.push(format!("Já existe uma build chamada \"{}\".", name));
+        }
+
+        if restore_folder && includes_folder {
+            if dest_dir_str.trim().is_empty() {
+                blockers.push("Informe a pasta de destino onde os arquivos da build serão restaurados.".into());
+            } else {
+                let dp = PathBuf::from(&dest_dir_str);
+                if dp.exists() {
+                    blockers.push(format!(
+                        "A pasta de destino \"{}\" já existe no disco. Escolha outra pasta para não sobrescrever arquivos existentes.",
+                        dest_dir_str
+                    ));
+                }
+                if dp.parent().is_none() {
+                    blockers.push("A pasta de destino não pode ser a raiz de um disco.".into());
+                } else if let Some(parent) = dp.parent() {
+                    let mut probe = parent.to_path_buf();
+                    while !probe.exists() {
+                        if let Some(up) = probe.parent() {
+                            if up == probe { break; }
+                            probe = up.to_path_buf();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Ok(avail) = fs2::available_space(&probe) {
+                        let need = zip_bytes.saturating_mul(2) + 32 * 1024 * 1024;
+                        if avail < need {
+                            blockers.push(format!(
+                                "Espaço insuficiente no disco de destino (precisa ~{}, disponível {}).",
+                                format_bytes(need),
+                                format_bytes(avail)
+                            ));
+                        }
+                    }
+                }
+            }
+            changes.push(format!("Extrair pasta da build para \"{}\".", dest_dir_str));
+        } else if !dest_dir_str.trim().is_empty() && !Path::new(&dest_dir_str).is_dir() {
+            warnings.push(format!(
+                "Este .zip contém apenas a entrada (ou a extração da pasta foi desmarcada), e a pasta \"{}\" não existe no disco atualmente.",
+                dest_dir_str
+            ));
+        }
+
+        if restore_saves && includes_saves {
+            let sp = PathBuf::from(&new_save_dir);
+            if sp.exists() {
+                blockers.push(format!(
+                    "A pasta de saves \"{}\" já existe no disco. Desmarque \"Restaurar saves\" ou mova a pasta existente antes.",
+                    new_save_dir
+                ));
+            } else {
+                changes.push(format!("Restaurar saves reais para \"{}\".", new_save_dir));
+            }
+        }
+
+        changes.push(format!("Recriar a build \"{}\" na lista do YAGL.", name));
+
+        Ok(json!({
+            "ok": true,
+            "canProceed": blockers.is_empty(),
+            "blockers": blockers,
+            "warnings": warnings,
+            "changes": changes,
+            "zipPath": zip_path.to_string_lossy(),
+            "formattedZipSize": format_bytes(zip_bytes),
+            "backedUpAt": backed_up_at,
+            "originalName": orig_launcher.name,
+            "suggestedName": suggested_name,
+            "originalDir": orig_launcher.launcher_dir,
+            "destDir": dest_dir_str,
+            "originalSaveDir": orig_launcher.game_save_dir,
+            "newSaveDir": new_save_dir,
+            "includesFolder": includes_folder,
+            "includesSaves": includes_saves,
+            "includesAchievements": includes_achievements
+        }))
+    }
+
+    pub fn restore_build_zip(
+        &self,
+        zip_path_raw: &str,
+        input: &Value,
+    ) -> Result<Value, AppError> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let check = self.check_restore_build_zip(zip_path_raw, input)?;
+        if check["canProceed"] != true {
+            let first = check["blockers"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("As verificações de segurança bloquearam a restauração.");
+            return Err(AppError::new(
+                "ERR_RESTORE_PREFLIGHT_FAILED",
+                "Não foi possível restaurar a build",
+                first,
+            )
+            .with_status(409)
+            .with_details(check));
+        }
+
+        let zip_path = resolve_path(zip_path_raw.trim());
+        let staging = self
+            .store
+            .data_dir
+            .join(format!(".tmp-build-restore-{}", random_hex(8)));
+
+        let restore_res: Result<Value, AppError> = (|| {
+            extract_zip_safe(&zip_path, &staging)?;
+            let raw_manifest = fs::read_to_string(staging.join("build.json")).map_err(|e| {
+                AppError::from_io(e, "ler build.json extraído", Some(&staging.to_string_lossy()))
+            })?;
+            let manifest: Value =
+                serde_json::from_str(raw_manifest.trim_start_matches('\u{feff}')).map_err(|e| {
+                    AppError::new("ERR_INVALID_BUILD_ZIP", "build.json inválido", e.to_string())
+                })?;
+            let orig: LauncherProfile =
+                serde_json::from_value(manifest["launcher"].clone()).map_err(|e| {
+                    AppError::new("ERR_INVALID_BUILD_ZIP", "Dados da build inválidos", e.to_string())
+                })?;
+
+            let includes_folder = manifest
+                .get("includesFolder")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let includes_saves = manifest
+                .get("includesSaves")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let includes_achievements = manifest
+                .get("includesAchievements")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let restore_folder = input
+                .get("restoreFolder")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(includes_folder);
+            let restore_saves = input
+                .get("restoreSaves")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(includes_saves);
+            let select_after = input
+                .get("selectAfterRestore")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let mut cfg = self.store.get_config();
+            let name = input
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    if cfg.launchers.iter().any(|l| l.name.to_lowercase() == orig.name.to_lowercase()) {
+                        Self::suggest_unique_launcher_name(&cfg, &orig.name, Some(&format!("{} (Restaurada)", orig.name)))
+                    } else {
+                        orig.name.clone()
+                    }
+                });
+            let dest_dir_str = input
+                .get("destDir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| resolve_path(s).to_string_lossy().to_string())
+                .unwrap_or_else(|| orig.launcher_dir.clone());
+            let new_save_dir =
+                replace_path_prefix(&orig.game_save_dir, &orig.launcher_dir, &dest_dir_str)
+                    .unwrap_or_else(|| orig.game_save_dir.clone());
+            let new_exe = replace_path_prefix(&orig.launcher_exe, &orig.launcher_dir, &dest_dir_str)
+                .unwrap_or_else(|| orig.launcher_exe.clone());
+
+            let move_or_copy = |src: &Path, dst: &Path, ctx: &str| -> Result<(), AppError> {
+                if let Some(p) = dst.parent() {
+                    fs::create_dir_all(p)
+                        .map_err(|e| AppError::from_io(e, ctx, Some(&p.to_string_lossy())))?;
+                }
+                if fs::rename(src, dst).is_err() {
+                    copy_directory_verified(src, dst, false, ctx)?;
+                }
+                Ok(())
+            };
+
+            let mut restored_folder_done = false;
+            if restore_folder && includes_folder && staging.join("folder").is_dir() {
+                move_or_copy(
+                    &staging.join("folder"),
+                    Path::new(&dest_dir_str),
+                    "restaurar pasta da build",
+                )?;
+                restored_folder_done = true;
+            }
+
+            let mut restored_saves_done = false;
+            if restore_saves && includes_saves && staging.join("saves").is_dir() {
+                move_or_copy(
+                    &staging.join("saves"),
+                    Path::new(&new_save_dir),
+                    "restaurar saves da build",
+                )?;
+                restored_saves_done = true;
+            }
+
+            if includes_achievements && staging.join("achievements").is_dir() {
+                if let Some(ach_dst) = resolve_game_achievements_dir(&new_save_dir) {
+                    if !ach_dst.exists() {
+                        let _ = move_or_copy(
+                            &staging.join("achievements"),
+                            &ach_dst,
+                            "restaurar conquistas da build",
+                        );
+                    }
+                }
+            }
+
+            let mut new_direct = orig.direct_launch.clone();
+            if let Some(ref mut dl) = new_direct {
+                if let Some(updated) = replace_path_prefix(&dl.exe, &orig.launcher_dir, &dest_dir_str) {
+                    dl.exe = updated;
+                }
+            }
+
+            let now = Utc::now().to_rfc3339();
+            let id = format!("{}-{}", slugify(&name), random_hex(6));
+            let launcher = LauncherProfile {
+                id: id.clone(),
+                name,
+                description: orig.description,
+                color: orig.color,
+                game_save_dir: new_save_dir,
+                launcher_dir: dest_dir_str.clone(),
+                launcher_exe: new_exe,
+                launcher_args: orig.launcher_args,
+                disable_true_keys: orig.disable_true_keys,
+                disable_achievements: orig.disable_achievements,
+                active_profile_id: None,
+                active_session: None,
+                created_at: now.clone(),
+                updated_at: now,
+                last_used_at: None,
+                direct_launch: new_direct,
+                launch_mode: orig.launch_mode,
+                repo: orig.repo,
+            };
+
+            cfg.launchers.push(launcher.clone());
+            if select_after || cfg.launchers.len() == 1 {
+                cfg.selected_launcher_id = Some(id.clone());
+                Self::sync_selected_launcher_to_top_level(&mut cfg);
+            }
+            self.store.save_config(&cfg)?;
+
+            self.logger.info(
+                "LAUNCHER_RESTORED_FROM_ZIP",
+                &format!(
+                    "Build \"{}\" restaurada de \"{}\" (pasta: {}, saves: {}).",
+                    launcher.name,
+                    zip_path.to_string_lossy(),
+                    if restored_folder_done { "sim" } else { "não" },
+                    if restored_saves_done { "sim" } else { "não" }
+                ),
+                Some(json!({
+                    "launcherId": launcher.id,
+                    "destDir": dest_dir_str,
+                    "zipPath": zip_path.to_string_lossy()
+                })),
+            );
+
+            Ok(json!({
+                "launcher": launcher,
+                "restoredFolder": restored_folder_done,
+                "restoredSaves": restored_saves_done,
+                "destDir": dest_dir_str
+            }))
+        })();
+
+        let _ = fs::remove_dir_all(&staging);
+        restore_res
     }
 
     pub fn get_state(&self) -> Result<Value, AppError> {
@@ -6002,5 +8015,235 @@ mod mod_tests {
         assert!(e.payload.message.contains("modificada"), "{}", e.payload.message);
         assert_eq!(read(t.0.join("a/mods/Rain.dll")), "Rain 1.0.0-meu\0");
         assert_eq!(read(t.0.join("b/mods/Rain.dll")), "Rain 1.0.0\0");
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod clone_and_rename_tests {
+    use super::*;
+
+    struct Temp(PathBuf, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ok<T>(r: Result<T, AppError>) -> T {
+        r.unwrap_or_else(|e| panic!("{}", e.to_response_json()))
+    }
+
+    fn setup(name: &str) -> (Temp, SaveSwitcher, PathBuf, String, String) {
+        let one = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("yagl-cr-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        std::env::set_var("GTAVI_SWITCHER_MERITLINE_ACH_DIR", root.join("meritline"));
+
+        let build_dir = root.join("LmbBuild-0.8.1");
+        let saves = build_dir.join(r"data\7952987A\saves");
+        let mods = build_dir.join("mods");
+        let logs = build_dir.join("logs");
+        fs::create_dir_all(saves.join("0009000000000001")).unwrap();
+        fs::write(saves.join(r"0009000000000001\slot.bin"), "save-data").unwrap();
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("local_achievements.dll"), "dll").unwrap();
+        fs::write(mods.join("local_achievements.pak"), "pak").unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("old.log"), "log-line").unwrap();
+        fs::write(build_dir.join("launch-test.cmd"), "exe").unwrap();
+        fs::write(build_dir.join("lmb.toml"), "ok = true\n").unwrap();
+
+        let sw = ok(SaveSwitcher::new(Some(root.join("app"))));
+        let launcher = ok(sw.create_launcher(&json!({
+            "name": "LMB 0.8.1",
+            "launcherDir": build_dir,
+            "launcherExe": "launch-test.cmd",
+            "gameSaveDir": saves
+        })));
+        let prof = ok(sw.create_profile(&json!({
+            "name": "Perin",
+            "sourceMode": "current_game"
+        })));
+        let pid = prof["profile"]["id"].as_str().unwrap().to_string();
+        let mut sw_res = ok(sw.switch_profile(&pid, &json!({})));
+        if sw_res["requiresConfirmation"] == true {
+            sw_res = ok(sw.switch_profile(&pid, &json!({ "resolution": "backup_and_replace" })));
+        }
+        assert_eq!(sw_res["requiresConfirmation"], false);
+        (Temp(root, one), sw, build_dir, launcher.id, pid)
+    }
+
+    #[test]
+    fn cloning_build_with_folder_duplicates_and_skips_junctions_and_logs() {
+        let (_t, sw, build_dir, lid, _) = setup("clone-folder");
+        let chk = ok(sw.check_duplicate_launcher(
+            &lid,
+            &json!({
+                "name": "LMB 0.8.1 Isolada",
+                "duplicateFolder": true,
+                "folderName": "LmbBuild-0.8.1-isolada",
+                "includeMods": true,
+                "includeData": true,
+                "includeLogs": false
+            }),
+        ));
+        assert_eq!(chk["ok"], true);
+        assert_eq!(chk["canProceed"], true);
+        assert!(chk["skippedJunctions"].as_array().unwrap().len() >= 2);
+
+        let res = ok(sw.duplicate_launcher_with_options(
+            &lid,
+            &json!({
+                "name": "LMB 0.8.1 Isolada",
+                "duplicateFolder": true,
+                "folderName": "LmbBuild-0.8.1-isolada",
+                "includeMods": true,
+                "includeData": true,
+                "includeLogs": false
+            }),
+        ));
+        assert_eq!(res["duplicatedFolder"], true);
+        let new_dir = build_dir.parent().unwrap().join("LmbBuild-0.8.1-isolada");
+        assert!(new_dir.join("launch-test.cmd").is_file());
+        assert!(new_dir.join("lmb.toml").is_file());
+        assert!(new_dir.join("mods/local_achievements.dll").is_file());
+        // Logs skipped when includeLogs = false
+        assert!(!new_dir.join("logs").exists());
+        // Junctions were skipped, NOT copied or dereferenced
+        assert!(!new_dir.join(r"data\7952987A\saves").exists());
+        assert!(!new_dir.join(r"mods\Local-interactives").exists());
+        // New launcher points to new dir and adjusted gameSaveDir
+        assert_eq!(
+            normalize_win_path(res["launcher"]["launcherDir"].as_str().unwrap()),
+            normalize_win_path(&new_dir.to_string_lossy())
+        );
+        assert_eq!(
+            normalize_win_path(res["launcher"]["gameSaveDir"].as_str().unwrap()),
+            normalize_win_path(&new_dir.join(r"data\7952987A\saves").to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn renaming_build_folder_updates_all_sharing_builds() {
+        let (_t, sw, build_dir, lid, _) = setup("rename-build");
+        // Clone entry-only so two builds share the same folder
+        let entry_clone = ok(sw.duplicate_launcher(&lid, Some("LMB 0.8.1 Alt")));
+
+        let bad = ok(sw.check_rename_launcher_folder(&lid, "bad:name"));
+        assert_eq!(bad["canProceed"], false);
+
+        let chk = ok(sw.check_rename_launcher_folder(&lid, "LmbBuild-Clean"));
+        assert_eq!(chk["canProceed"], true);
+        assert_eq!(chk["affectedLaunchers"].as_array().unwrap().len(), 2);
+
+        let res = ok(sw.rename_launcher_folder(&lid, "LmbBuild-Clean"));
+        let new_dir = build_dir.parent().unwrap().join("LmbBuild-Clean");
+        assert!(!build_dir.exists());
+        assert!(new_dir.join("launch-test.cmd").is_file());
+        assert_eq!(res["updatedLaunchers"].as_array().unwrap().len(), 2);
+
+        let cfg = sw.store.get_config();
+        for id in [&lid, &entry_clone.id] {
+            let l = cfg.launchers.iter().find(|x| &x.id == id).unwrap();
+            assert_eq!(
+                normalize_win_path(&l.launcher_dir),
+                normalize_win_path(&new_dir.to_string_lossy())
+            );
+            assert_eq!(
+                normalize_win_path(&l.game_save_dir),
+                normalize_win_path(&new_dir.join(r"data\7952987A\saves").to_string_lossy())
+            );
+        }
+    }
+
+    #[test]
+    fn renaming_profile_folder_relinks_junctions_and_updates_config_and_backups() {
+        let (_t, sw, build_dir, _lid, old_pid) = setup("rename-profile");
+        let _bak = ok(sw.create_manual_backup(&json!({ "target": "profile", "profileId": old_pid })));
+
+        // Rejects invalid characters
+        let bad = ok(sw.check_rename_profile_folder(&old_pid, "perin com espaco"));
+        assert_eq!(bad["canProceed"], false);
+
+        let chk = ok(sw.check_rename_profile_folder(&old_pid, "perin-limpo"));
+        assert_eq!(chk["canProceed"], true);
+        assert!(chk["junctionsToRelink"].as_array().unwrap().len() >= 3);
+        assert!(chk["backupsToUpdate"].as_u64().unwrap() >= 1);
+
+        let res = ok(sw.rename_profile_folder(&old_pid, "perin-limpo"));
+        assert_eq!(res["newId"], "perin-limpo");
+        assert!(!sw.store.get_profile_root(&old_pid).exists());
+        assert!(sw.store.get_profile_root("perin-limpo").join("meta.json").is_file());
+
+        // All active junctions now point to perin-limpo
+        let new_root = sw.store.get_profile_root("perin-limpo");
+        let save_j = ok(inspect_path(&build_dir.join(r"data\7952987A\saves")));
+        assert_eq!(save_j.kind, "junction");
+        assert_eq!(
+            normalize_win_path(save_j.target.as_deref().unwrap()),
+            normalize_win_path(&new_root.join("save").to_string_lossy())
+        );
+        let local_j = ok(inspect_path(&build_dir.join(r"mods\Local-interactives")));
+        assert_eq!(local_j.kind, "junction");
+        assert_eq!(
+            normalize_win_path(local_j.target.as_deref().unwrap()),
+            normalize_win_path(&new_root.join(r"achievements\Local-interactives").to_string_lossy())
+        );
+
+        // Config and backups updated
+        let cfg = sw.store.get_config();
+        assert_eq!(cfg.active_profile_id.as_deref(), Some("perin-limpo"));
+        assert_eq!(cfg.selected_profile_id.as_deref(), Some("perin-limpo"));
+        let baks = ok(sw.store.list_backups_raw());
+        assert!(baks.iter().any(|b| b.profile_id.as_deref() == Some("perin-limpo")));
+    }
+
+    #[test]
+    fn deleting_build_with_backup_zip_preserves_profile_and_restores_cleanly() {
+        let (_t, sw, build_dir, lid, pid) = setup("delete-restore-zip");
+        // Excluir build + pasta no disco + desvincular saves + backup .zip
+        let chk = ok(sw.check_delete_launcher(
+            &lid,
+            &json!({
+                "deleteFolder": true,
+                "deleteSaves": true,
+                "deleteAchievements": true,
+                "createBackup": true
+            }),
+        ));
+        assert_eq!(chk["canProceed"], true);
+
+        let del = ok(sw.delete_launcher_with_options(
+            &lid,
+            &json!({
+                "deleteFolder": true,
+                "deleteSaves": true,
+                "deleteAchievements": true,
+                "createBackup": true
+            }),
+        ));
+        assert_eq!(del["deletedFolder"], true);
+        let zip_path = del["backupZipPath"].as_str().unwrap().to_string();
+        assert!(Path::new(&zip_path).is_file());
+        assert!(!build_dir.exists());
+
+        // CRÍTICO: os arquivos reais do perfil no AppData sobreviveram intactos (junction foi só desvinculada)!
+        assert!(sw.store.get_profile_save_dir(&pid).join(r"0009000000000001\slot.bin").is_file());
+        assert!(sw.store.get_config().launchers.is_empty());
+
+        // Agora restaura a partir do .zip
+        let rchk = ok(sw.check_restore_build_zip(&zip_path, &json!({})));
+        assert_eq!(rchk["canProceed"], true);
+        assert_eq!(rchk["includesFolder"], true);
+
+        let restored = ok(sw.restore_build_zip(&zip_path, &json!({})));
+        assert_eq!(restored["restoredFolder"], true);
+        assert!(build_dir.join("launch-test.cmd").is_file());
+        assert!(build_dir.join("lmb.toml").is_file());
+        assert!(build_dir.join("mods/local_achievements.dll").is_file());
+        assert_eq!(sw.store.get_config().launchers.len(), 1);
     }
 }

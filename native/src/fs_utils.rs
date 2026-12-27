@@ -774,3 +774,415 @@ pub fn random_hex(len: usize) -> String {
     s.truncate(len);
     s
 }
+
+const WIN_RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Valida um nome de pasta (somente o nome, sem caminho).
+/// Quando `profile_id_mode == true`, exige apenas caracteres seguros para ID de perfil (`a-z`, `A-Z`, `0-9`, `-`, `_`).
+pub fn validate_folder_name(raw: &str, profile_id_mode: bool) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    let max_len = if profile_id_mode { 60 } else { 80 };
+    if trimmed.is_empty() {
+        return Err(AppError::new(
+            "ERR_INVALID_FOLDER_NAME",
+            "Informe o novo nome da pasta",
+            "O nome da pasta não pode ficar em branco.",
+        ));
+    }
+    if trimmed.len() > max_len {
+        return Err(AppError::new(
+            "ERR_INVALID_FOLDER_NAME",
+            "Nome de pasta muito longo",
+            format!("Use no máximo {} caracteres.", max_len),
+        ));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err(AppError::new(
+            "ERR_INVALID_FOLDER_NAME",
+            "Nome de pasta inválido no Windows",
+            "O nome não pode ser \".\", \"..\" nem terminar com ponto ou espaço.",
+        ));
+    }
+    if profile_id_mode {
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(AppError::new(
+                "ERR_INVALID_FOLDER_NAME",
+                "Use apenas letras sem acento, números, hífen (-) ou underline (_)",
+                format!(
+                    "O nome de pasta de perfil \"{}\" tem espaços ou caracteres especiais.",
+                    trimmed
+                ),
+            )
+            .with_suggestion(format!("Sugestão segura: \"{}\".", slugify(trimmed))));
+        }
+    } else if trimmed
+        .chars()
+        .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 0x20)
+    {
+        return Err(AppError::new(
+            "ERR_INVALID_FOLDER_NAME",
+            "Caracteres inválidos no nome da pasta",
+            "O Windows não permite \\ / : * ? \" < > | no nome de uma pasta.",
+        ));
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+    if WIN_RESERVED_NAMES.contains(&stem.as_str()) {
+        return Err(AppError::new(
+            "ERR_INVALID_FOLDER_NAME",
+            "Nome reservado pelo Windows",
+            format!("\"{}\" é um nome reservado do sistema e não pode ser usado.", trimmed),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Se `path` for igual a `old_root` ou estiver dentro dele, troca o prefixo para `new_root`.
+pub fn replace_path_prefix(path: &str, old_root: &str, new_root: &str) -> Option<String> {
+    let norm_p = normalize_win_path(path);
+    let norm_old = normalize_win_path(old_root);
+    if norm_p.is_empty() || norm_old.is_empty() {
+        return None;
+    }
+    if norm_p == norm_old {
+        return Some(new_root.to_string());
+    }
+    let prefix = format!("{}\\", norm_old);
+    if !norm_p.starts_with(&prefix) {
+        return None;
+    }
+    let abs_p = resolve_path(path);
+    let abs_old = resolve_path(old_root);
+    let old_count = abs_old.components().count();
+    let mut out = PathBuf::from(new_root);
+    for comp in abs_p.components().skip(old_count) {
+        out.push(comp.as_os_str());
+    }
+    Some(out.to_string_lossy().to_string())
+}
+
+/// Renomeia uma pasta no mesmo volume, suportando troca só de maiúsculas/minúsculas no Windows.
+pub fn rename_directory_safe(old_dir: &Path, new_dir: &Path, context: &str) -> Result<(), AppError> {
+    let same_case_insensitive =
+        normalize_win_path(&old_dir.to_string_lossy()) == normalize_win_path(&new_dir.to_string_lossy());
+    if same_case_insensitive {
+        let Some(parent) = old_dir.parent() else {
+            return Err(AppError::new(
+                "ERR_RENAME_FAILED",
+                "Não foi possível renomear a pasta",
+                "A pasta não tem diretório pai válido.",
+            ));
+        };
+        let base_name = old_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "dir".into());
+        let tmp = parent.join(format!(".{}.yagl-case-{}", base_name, random_hex(6)));
+        fs::rename(old_dir, &tmp)
+            .map_err(|e| AppError::from_io(e, context, Some(&old_dir.to_string_lossy())))?;
+        if let Err(e) = fs::rename(&tmp, new_dir) {
+            let _ = fs::rename(&tmp, old_dir);
+            return Err(AppError::from_io(e, context, Some(&new_dir.to_string_lossy())));
+        }
+        return Ok(());
+    }
+    fs::rename(old_dir, new_dir)
+        .map_err(|e| AppError::from_io(e, context, Some(&old_dir.to_string_lossy())))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BuildCloneOptions {
+    pub include_mods: bool,
+    pub include_data: bool,
+    pub include_logs: bool,
+}
+
+impl Default for BuildCloneOptions {
+    fn default() -> Self {
+        Self {
+            include_mods: true,
+            include_data: true,
+            include_logs: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildCloneEstimate {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub available_bytes: Option<u64>,
+    pub enough_space: bool,
+    pub skipped_junctions: Vec<String>,
+}
+
+fn should_skip_build_top_dir(name: &str, opts: BuildCloneOptions) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with(".yagl-clone-") {
+        return true;
+    }
+    if !opts.include_mods && lower == "mods" {
+        return true;
+    }
+    if !opts.include_data && lower == "data" {
+        return true;
+    }
+    if !opts.include_logs && (lower == "logs" || lower == "reports") {
+        return true;
+    }
+    false
+}
+
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    if junction::exists(path).unwrap_or(false) {
+        return true;
+    }
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Estima tamanho, quantidade de arquivos, espaço livre e junctions puladas ao clonar uma pasta de build.
+pub fn estimate_build_clone(
+    src_dir: &Path,
+    dest_parent: &Path,
+    opts: BuildCloneOptions,
+) -> Result<BuildCloneEstimate, AppError> {
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut skipped_junctions = Vec::new();
+
+    fn walk(
+        dir: &Path,
+        rel_base: &str,
+        top_level: bool,
+        opts: BuildCloneOptions,
+        file_count: &mut usize,
+        total_bytes: &mut u64,
+        skipped_junctions: &mut Vec<String>,
+    ) -> Result<(), AppError> {
+        let entries = fs::read_dir(dir).map_err(|e| {
+            AppError::from_io(e, "analisar pasta da build", Some(&dir.to_string_lossy()))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                AppError::from_io(e, "ler entrada da pasta da build", Some(&dir.to_string_lossy()))
+            })?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let full = entry.path();
+            let rel = if rel_base.is_empty() {
+                name.clone()
+            } else {
+                format!("{}\\{}", rel_base, name)
+            };
+
+            if is_reparse_or_symlink(&full) {
+                skipped_junctions.push(rel);
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                if top_level && should_skip_build_top_dir(&name, opts) {
+                    continue;
+                }
+                walk(
+                    &full,
+                    &rel,
+                    false,
+                    opts,
+                    file_count,
+                    total_bytes,
+                    skipped_junctions,
+                )?;
+            } else if ft.is_file() {
+                *file_count += 1;
+                *total_bytes += meta.len();
+            }
+        }
+        Ok(())
+    }
+
+    walk(
+        src_dir,
+        "",
+        true,
+        opts,
+        &mut file_count,
+        &mut total_bytes,
+        &mut skipped_junctions,
+    )?;
+    skipped_junctions.sort();
+
+    let available_bytes = fs2::available_space(dest_parent).ok();
+    let needed = (total_bytes as f64 * 1.05) as u64 + 16 * 1024 * 1024;
+    let enough_space = available_bytes.map(|a| a >= needed).unwrap_or(true);
+
+    Ok(BuildCloneEstimate {
+        file_count,
+        total_bytes,
+        available_bytes,
+        enough_space,
+        skipped_junctions,
+    })
+}
+
+/// Copia uma pasta de build para `dst_dir` usando pasta temporária ao lado, sem seguir junctions/symlinks.
+pub fn copy_build_directory(
+    src_dir: &Path,
+    dst_dir: &Path,
+    opts: BuildCloneOptions,
+) -> Result<(usize, u64, Vec<String>), AppError> {
+    let Some(parent) = dst_dir.parent() else {
+        return Err(AppError::new(
+            "ERR_INVALID_CONFIG",
+            "Pasta de destino inválida",
+            "Não foi possível determinar a pasta pai do destino.",
+        ));
+    };
+    let est = estimate_build_clone(src_dir, parent, opts)?;
+    if !est.enough_space {
+        let avail = est.available_bytes.unwrap_or(0);
+        return Err(AppError::new(
+            "ERR_DISK_FULL",
+            "Espaço insuficiente em disco",
+            format!(
+                "Falta espaço para duplicar a build. Necessário ~{}, disponível {}.",
+                format_bytes(est.total_bytes),
+                format_bytes(avail)
+            ),
+        )
+        .with_status(507)
+        .with_suggestion("Libere espaço no disco ou desmarque pastas opcionais antes de duplicar."));
+    }
+
+    let staging = parent.join(format!(".yagl-clone-{}", random_hex(8)));
+    fs::create_dir_all(&staging).map_err(|e| {
+        AppError::from_io(e, "criar pasta temporária da cópia", Some(&staging.to_string_lossy()))
+    })?;
+
+    fn copy_rec(
+        src: &Path,
+        dst: &Path,
+        top_level: bool,
+        opts: BuildCloneOptions,
+        copied_files: &mut usize,
+        copied_bytes: &mut u64,
+    ) -> Result<(), AppError> {
+        let entries = fs::read_dir(src).map_err(|e| {
+            AppError::from_io(e, "ler pasta da build original", Some(&src.to_string_lossy()))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                AppError::from_io(e, "ler arquivo da build original", Some(&src.to_string_lossy()))
+            })?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let from = entry.path();
+            if is_reparse_or_symlink(&from) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&from).map_err(|e| {
+                AppError::from_io(e, "inspecionar arquivo da build", Some(&from.to_string_lossy()))
+            })?;
+            let ft = meta.file_type();
+            let to = dst.join(&name);
+            if ft.is_dir() {
+                if top_level && should_skip_build_top_dir(&name, opts) {
+                    continue;
+                }
+                fs::create_dir_all(&to).map_err(|e| {
+                    AppError::from_io(e, "criar subpasta na build clonada", Some(&to.to_string_lossy()))
+                })?;
+                copy_rec(&from, &to, false, opts, copied_files, copied_bytes)?;
+            } else if ft.is_file() {
+                fs::copy(&from, &to).map_err(|e| {
+                    AppError::from_io(e, "copiar arquivo da build", Some(&from.to_string_lossy()))
+                })?;
+                if let Ok(mtime) = meta.modified() {
+                    if let Ok(f) = OpenOptions::new().write(true).open(&to) {
+                        let _ = f.set_modified(mtime);
+                    }
+                }
+                *copied_files += 1;
+                *copied_bytes += meta.len();
+            }
+        }
+        Ok(())
+    }
+
+    let mut copied_files = 0usize;
+    let mut copied_bytes = 0u64;
+    if let Err(err) = copy_rec(src_dir, &staging, true, opts, &mut copied_files, &mut copied_bytes) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    if let Err(e) = fs::rename(&staging, dst_dir) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(AppError::from_io(
+            e,
+            "finalizar pasta da build clonada",
+            Some(&dst_dir.to_string_lossy()),
+        ));
+    }
+
+    Ok((copied_files, copied_bytes, est.skipped_junctions))
+}
+
+/// Remove uma pasta real no disco desvinculando antes qualquer Junction/symlink interno
+/// (para NUNCA apagar o destino externo de um Junction, como saves/conquistas no AppData).
+pub fn remove_directory_safely_unlinking_junctions(dir: &Path) -> Result<usize, AppError> {
+    let info = inspect_path(dir)?;
+    if !info.exists {
+        return Ok(0);
+    }
+    if info.kind == "junction" {
+        remove_junction_only(dir)?;
+        return Ok(1);
+    }
+    if info.kind != "directory" {
+        return Err(AppError::new(
+            "ERR_INVALID_PATH",
+            "Caminho não é uma pasta",
+            format!("\"{}\" não é uma pasta válida.", dir.to_string_lossy()),
+        ));
+    }
+
+    fn unlink_rec(cur: &Path, unlinked: &mut usize) -> Result<(), AppError> {
+        let entries = fs::read_dir(cur).map_err(|e| {
+            AppError::from_io(e, "ler pasta antes de excluir", Some(&cur.to_string_lossy()))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                AppError::from_io(e, "ler entrada antes de excluir", Some(&cur.to_string_lossy()))
+            })?;
+            let p = entry.path();
+            if is_reparse_or_symlink(&p) {
+                remove_junction_only(&p)?;
+                *unlinked += 1;
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_dir() {
+                    unlink_rec(&p, unlinked)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut unlinked = 0usize;
+    unlink_rec(dir, &mut unlinked)?;
+    fs::remove_dir_all(dir).map_err(|e| {
+        AppError::from_io(e, "excluir pasta do disco", Some(&dir.to_string_lossy()))
+    })?;
+    Ok(unlinked)
+}

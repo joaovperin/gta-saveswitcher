@@ -187,6 +187,7 @@
           </div>
           <div class="row gap-s">
           <button class="btn ghost" id="btnBuildUpdates"><svg><use href="#i-refresh"/></svg>Conferir atualizações</button>
+          <button class="btn ghost" id="btnRestoreBuildZip"><svg><use href="#i-in"/></svg>Restaurar de .zip</button>
           <button class="btn" id="btnNewBuild"><svg><use href="#i-plus"/></svg>Nova build</button>
           </div>
         </div>
@@ -379,6 +380,13 @@
           <div><label>Horas jogadas</label><input type="number" id="pmHours" min="0" class="num" /></div>
           <div><label>Minutos</label><input type="number" id="pmMins" min="0" max="59" class="num" /></div>
         </div>
+        <div class="field hidden" id="pmFolderRow">
+          <label>Pasta do perfil no disco</label>
+          <div class="folder-pill-row">
+            <code id="pmFolderName"></code>
+            <button type="button" class="btn ghost small" id="pmRenameFolderBtn">Renomear pasta…</button>
+          </div>
+        </div>
         <div id="pmSource">
           <div class="field"><label>De onde vem o save</label>
             <div class="choice">
@@ -408,7 +416,7 @@
         </div>
         <div class="field"><label>Descrição</label><input type="text" id="bmDesc" maxlength="200" placeholder="Opcional" /></div>
         <div class="field"><label>Pasta da build</label>
-          <div class="row gap-s"><input type="text" id="bmDir" placeholder="C:\Jogos\..." /><button type="button" class="btn ghost" id="bmPickDir"><svg><use href="#i-folder"/></svg>Procurar</button></div>
+          <div class="row gap-s"><input type="text" id="bmDir" placeholder="C:\Jogos\..." /><button type="button" class="btn ghost" id="bmPickDir"><svg><use href="#i-folder"/></svg>Procurar</button><button type="button" class="btn ghost hidden" id="bmRenameFolderBtn">Renomear pasta…</button></div>
         </div>
         <div class="field"><label for="bmRepo">Repositório</label>
           <input type="text" id="bmRepo" maxlength="200" placeholder="https://github.com/dono/nome" spellcheck="false" autocomplete="off" />
@@ -444,6 +452,133 @@
         <div class="menu-list" id="addList"></div>
       </div>
     </div>
+  </div>
+
+  <!-- Clonar Build -->
+  <div class="modal-backdrop hidden" id="cloneBuildModal">
+    <form class="modal wide" id="cloneBuildForm">
+      <div class="modal-header"><h2 id="cbTitle">Clonar build</h2><button type="button" class="modal-close" data-close-modal="cloneBuildModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <input type="hidden" id="cbId" />
+        <div class="field"><label>Nome da nova build</label><input type="text" id="cbName" maxlength="60" required placeholder="Ex.: LARP More Better v0.8.1 (Cópia)" /></div>
+        <div class="choice">
+          <label class="choice-item">
+            <input type="checkbox" id="cbDupFolder" />
+            <div>
+              <b>Duplicar a pasta da build no disco</b>
+              <span>Cria uma pasta independente ao lado e já aponta a nova build (e os saves dela) para lá. Evita que auto-updaters (como o LMB) atualizem as duas juntas. Desmarcado = clona só a entrada.</span>
+            </div>
+          </label>
+        </div>
+        <div class="sub-panel hidden" id="cbFolderOpts">
+          <div class="field"><label>Nome da nova pasta (criada ao lado da original)</label><input type="text" id="cbFolderName" maxlength="80" placeholder="Ex.: LarpMoreBetter-0.8.1-copia" /></div>
+          <div class="check-opts">
+            <label class="check-opt"><input type="checkbox" id="cbIncMods" checked /><div><b>Copiar pasta <code>mods\</code></b><small>Links de conquistas (<code>Local-interactives</code>) são pulados; o YAGL vincula ao jogar.</small></div></label>
+            <label class="check-opt"><input type="checkbox" id="cbIncData" checked /><div><b>Copiar pasta <code>data\</code></b><small>Links (Junction) de saves e conquistas nunca são copiados — continuam isolados por perfil.</small></div></label>
+            <label class="check-opt"><input type="checkbox" id="cbIncLogs" /><div><b>Copiar logs antigos (<code>logs\</code> e <code>reports\</code>)</b><small>Desmarcado deixa a nova pasta mais limpa.</small></div></label>
+          </div>
+        </div>
+        <div class="preflight-box" id="cbCheckBox"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn ghost" data-close-modal="cloneBuildModal">Cancelar</button>
+        <button type="submit" class="btn primary" id="cbSubmit">Clonar build</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Renomear Pasta (Build ou Perfil) -->
+  <div class="modal-backdrop hidden" id="renameFolderModal">
+    <form class="modal wide" id="renameFolderForm">
+      <div class="modal-header"><h2 id="rfTitle">Renomear pasta</h2><button type="button" class="modal-close" data-close-modal="renameFolderModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <input type="hidden" id="rfKind" />
+        <input type="hidden" id="rfId" />
+        <div class="facts" id="rfCurrentFacts"></div>
+        <div class="field">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <label for="rfNewName" style="font-size:12px;font-weight:700;color:var(--muted);letter-spacing:.03em">Novo nome da pasta</label>
+            <button type="button" class="link hidden" id="rfSuggestBtn"></button>
+          </div>
+          <input type="text" id="rfNewName" maxlength="80" required autocomplete="off" spellcheck="false" />
+          <small class="hint" id="rfHint"></small>
+        </div>
+        <div class="preflight-box" id="rfCheckBox"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn ghost" data-close-modal="renameFolderModal">Cancelar</button>
+        <button type="submit" class="btn primary" id="rfSubmit" disabled>Renomear pasta</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Excluir Build (seletivo + backup .zip) -->
+  <div class="modal-backdrop hidden" id="deleteBuildModal">
+    <form class="modal wide" id="deleteBuildForm">
+      <div class="modal-header err"><h2 id="dbTitle">Excluir build</h2><button type="button" class="modal-close" data-close-modal="deleteBuildModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <input type="hidden" id="dbId" />
+        <p class="hint">A entrada da build sempre sai da lista do YAGL. Escolha abaixo se quer apagar algo no disco e se deseja salvar um backup em .zip antes:</p>
+        <div class="check-opts">
+          <label class="choice-item"><input type="checkbox" id="dbDelFolder" /><div><b>Excluir a pasta da build no disco</b><span id="dbDelFolderHint">Carregando informações da pasta…</span></div></label>
+          <label class="choice-item"><input type="checkbox" id="dbDelSaves" /><div><b>Excluir a pasta de saves desta build</b><span id="dbDelSavesHint">Carregando informações dos saves…</span></div></label>
+          <label class="choice-item hidden" id="dbDelAchRow"><input type="checkbox" id="dbDelAch" /><div><b>Excluir pasta de conquistas da build (<code>data\achievements</code>)</b><span id="dbDelAchHint"></span></div></label>
+          <label class="choice-item"><input type="checkbox" id="dbBackup" checked /><div><b>Fazer backup em .zip antes de excluir</b><span id="dbBackupHint">Salva a configuração + tudo o que será excluído em um .zip para restaurar facilmente depois.</span></div></label>
+        </div>
+        <div class="preflight-box" id="dbCheckBox"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn ghost" data-close-modal="deleteBuildModal">Cancelar</button>
+        <button type="submit" class="btn primary danger-fill" id="dbSubmit" disabled>Excluir build</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Resultado da exclusão com backup .zip -->
+  <div class="modal-backdrop hidden" id="deleteBuildDoneModal">
+    <div class="modal">
+      <div class="modal-header"><h2>Build excluída com backup</h2><button type="button" class="modal-close" data-close-modal="deleteBuildDoneModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <p id="dbdSummary"></p>
+        <div class="facts" id="dbdFacts"></div>
+        <p class="hint">Para reverter no futuro, clique em <b>Restaurar de .zip</b> na aba Builds e selecione esse arquivo.</p>
+      </div>
+      <div class="modal-footer split">
+        <div class="row gap-s">
+          <button type="button" class="btn ghost" id="dbdOpenDir"><svg><use href="#i-folder"/></svg>Abrir pasta do .zip</button>
+          <button type="button" class="btn ghost" id="dbdCopyPath"><svg><use href="#i-copy"/></svg>Copiar caminho</button>
+        </div>
+        <button type="button" class="btn primary" data-close-modal="deleteBuildDoneModal">Fechar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Restaurar Build de .zip -->
+  <div class="modal-backdrop hidden" id="restoreBuildModal">
+    <form class="modal wide" id="restoreBuildForm">
+      <div class="modal-header"><h2>Restaurar build de .zip</h2><button type="button" class="modal-close" data-close-modal="restoreBuildModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <div class="field"><label>Arquivo .zip de backup</label>
+          <div class="row gap-s"><input type="text" id="rbZipPath" required placeholder="C:\...\build-backups\build.zip" /><button type="button" class="btn ghost" id="rbPickZip"><svg><use href="#i-folder"/></svg>Procurar .zip</button></div>
+        </div>
+        <div id="rbDetails" class="hidden" style="display:flex;flex-direction:column;gap:12px">
+          <div class="facts" id="rbFacts"></div>
+          <div class="field"><label>Nome da build restaurada</label><input type="text" id="rbName" maxlength="60" required /></div>
+          <div class="field" id="rbDirField"><label>Pasta de destino no disco</label>
+            <div class="row gap-s"><input type="text" id="rbDir" placeholder="C:\..." /><button type="button" class="btn ghost" id="rbPickDir"><svg><use href="#i-folder"/></svg>Procurar</button></div>
+          </div>
+          <div class="check-opts">
+            <label class="check-opt hidden" id="rbFolderOpt"><input type="checkbox" id="rbRestoreFolder" checked /><div><b>Restaurar arquivos da pasta da build</b><small>Extrai a pasta da build para o caminho de destino escolhido acima.</small></div></label>
+            <label class="check-opt hidden" id="rbSavesOpt"><input type="checkbox" id="rbRestoreSaves" checked /><div><b>Restaurar saves reais do backup</b><small>Restaura a pasta real de saves guardada no .zip.</small></div></label>
+          </div>
+        </div>
+        <div class="preflight-box hidden" id="rbCheckBox"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn ghost" data-close-modal="restoreBuildModal">Cancelar</button>
+        <button type="submit" class="btn primary" id="rbSubmit" disabled>Restaurar build</button>
+      </div>
+    </form>
   </div>
 
   <!-- Editar mod -->

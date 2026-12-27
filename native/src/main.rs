@@ -284,6 +284,35 @@ fn handle_api(
             Ok((201, json!({ "ok": true, "launcher": launcher, "state": switcher.get_state()? })))
         }
 
+        ("POST", "/api/launchers/restore-zip/pick") => {
+            let initial = switcher.build_backups_dir();
+            let init_str = if initial.is_dir() {
+                initial.to_string_lossy().to_string()
+            } else {
+                String::new()
+            };
+            match windows_ops::pick_zip_file("Escolher backup de Build (.zip)", &init_str) {
+                Some(p) => Ok((200, json!({ "ok": true, "cancelled": false, "zipPath": p }))),
+                None => Ok((200, json!({ "ok": true, "cancelled": true }))),
+            }
+        }
+
+        ("POST", "/api/launchers/restore-zip/check") => {
+            let zip_path = body.get("zipPath").and_then(|v| v.as_str()).unwrap_or("");
+            let res = switcher.check_restore_build_zip(zip_path, &body)?;
+            Ok((200, res))
+        }
+
+        ("POST", "/api/launchers/restore-zip") => {
+            let zip_path = body.get("zipPath").and_then(|v| v.as_str()).unwrap_or("");
+            let mut res = switcher.restore_build_zip(zip_path, &body)?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("state".into(), switcher.get_state()?);
+            }
+            Ok((201, res))
+        }
+
         ("POST", "/api/sync-session") => {
             let mut res = switcher.sync_current_session(&body)?;
             if let Some(obj) = res.as_object_mut() {
@@ -479,6 +508,19 @@ fn handle_api(
                 return Ok((200, res));
             }
 
+            if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "profiles"
+                && segs[3] == "rename-folder"
+                && segs[4] == "check"
+                && method == "POST"
+            {
+                let id = url_decode(segs[2]);
+                let new_name = body.get("folderName").and_then(|v| v.as_str()).unwrap_or("");
+                let res = switcher.check_rename_profile_folder(&id, new_name)?;
+                return Ok((200, res));
+            }
+
             if segs.len() == 4 && segs[0] == "api" && segs[1] == "profiles" && method == "POST" {
                 let id = url_decode(segs[2]);
                 let action = segs[3];
@@ -486,6 +528,10 @@ fn handle_api(
                     "duplicate" => switcher.duplicate_profile(&id, body.get("name").and_then(|v| v.as_str()))?,
                     "switch" => switcher.switch_profile(&id, &body)?,
                     "play" => switcher.play_profile(&id, &body)?,
+                    "rename-folder" => {
+                        let new_name = body.get("folderName").and_then(|v| v.as_str()).unwrap_or("");
+                        switcher.rename_profile_folder(&id, new_name)?
+                    }
                     _ => {
                         return Err(AppError::new("ERR_NOT_FOUND", "Rota não encontrada", path).with_status(404));
                     }
@@ -509,6 +555,31 @@ fn handle_api(
                 }
             }
 
+            if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "launchers"
+                && segs[4] == "check"
+                && method == "POST"
+            {
+                let id = url_decode(segs[2]);
+                return match segs[3] {
+                    "duplicate" => {
+                        let res = switcher.check_duplicate_launcher(&id, &body)?;
+                        Ok((200, res))
+                    }
+                    "rename-folder" => {
+                        let new_name = body.get("folderName").and_then(|v| v.as_str()).unwrap_or("");
+                        let res = switcher.check_rename_launcher_folder(&id, new_name)?;
+                        Ok((200, res))
+                    }
+                    "delete" => {
+                        let res = switcher.check_delete_launcher(&id, &body)?;
+                        Ok((200, res))
+                    }
+                    _ => Err(AppError::new("ERR_NOT_FOUND", "Rota não encontrada", path).with_status(404)),
+                };
+            }
+
             if segs.len() == 4 && segs[0] == "api" && segs[1] == "launchers" && method == "POST" {
                 let id = url_decode(segs[2]);
                 let action = segs[3];
@@ -518,8 +589,29 @@ fn handle_api(
                         Ok((200, json!({ "ok": true, "launcher": launcher, "state": switcher.get_state()? })))
                     }
                     "duplicate" => {
-                        let launcher = switcher.duplicate_launcher(&id, body.get("name").and_then(|v| v.as_str()))?;
-                        Ok((201, json!({ "ok": true, "launcher": launcher, "state": switcher.get_state()? })))
+                        let mut res = switcher.duplicate_launcher_with_options(&id, &body)?;
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("state".into(), switcher.get_state()?);
+                        }
+                        Ok((201, res))
+                    }
+                    "rename-folder" => {
+                        let new_name = body.get("folderName").and_then(|v| v.as_str()).unwrap_or("");
+                        let mut res = switcher.rename_launcher_folder(&id, new_name)?;
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("state".into(), switcher.get_state()?);
+                        }
+                        Ok((200, res))
+                    }
+                    "delete" => {
+                        let mut res = switcher.delete_launcher_with_options(&id, &body)?;
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("state".into(), switcher.get_state()?);
+                        }
+                        Ok((200, res))
                     }
                     _ => Err(AppError::new("ERR_NOT_FOUND", "Rota não encontrada", path).with_status(404)),
                 };
