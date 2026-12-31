@@ -57,7 +57,7 @@ pub fn pick_executable_file(title: &str, initial_dir: &str) -> Option<String> {
 pub fn pick_zip_file(title: &str, initial_dir: &str) -> Option<String> {
     let mut dialog = rfd::FileDialog::new()
         .set_title(title)
-        .add_filter("Pacote de Perfil GTA VI (.zip)", &["zip"])
+        .add_filter("Arquivo .zip", &["zip"])
         .add_filter("Todos os arquivos", &["*"]);
     if !initial_dir.trim().is_empty() && Path::new(initial_dir).exists() {
         dialog = dialog.set_directory(initial_dir);
@@ -65,6 +65,52 @@ pub fn pick_zip_file(title: &str, initial_dir: &str) -> Option<String> {
     dialog
         .pick_file()
         .map(|p| p.to_string_lossy().to_string())
+}
+
+pub fn read_zip_entry_text(zip_path: &Path, entry_name: &str) -> Result<Option<String>, AppError> {
+    if !zip_path.is_file() {
+        return Err(AppError::new(
+            "ERR_ZIP_NOT_FOUND",
+            "Arquivo .zip não encontrado",
+            format!("O arquivo \"{}\" não existe.", zip_path.to_string_lossy()),
+        )
+        .with_status(404));
+    }
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$arch = [System.IO.Compression.ZipFile]::OpenRead($env:GTAVI_ZIP_SRC)
+try {
+  $want = $env:GTAVI_ZIP_ENTRY.Replace('\','/')
+  $e = $arch.Entries | Where-Object { $_.FullName.Replace('\','/') -ieq $want } | Select-Object -First 1
+  if (-not $e) { exit 0 }
+  $sr = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8)
+  try { [Console]::Out.Write($sr.ReadToEnd()) } finally { $sr.Close() }
+} finally { $arch.Dispose() }
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .env("GTAVI_ZIP_SRC", zip_path)
+        .env("GTAVI_ZIP_ENTRY", entry_name)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| AppError::from_io(e, "ler arquivo dentro do .zip", Some(&zip_path.to_string_lossy())))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(AppError::new(
+            "ERR_ZIP_READ_FAILED",
+            "Não foi possível ler o arquivo .zip",
+            format!("Falha ao abrir \"{}\": {}", zip_path.to_string_lossy(), stderr),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
 }
 
 pub fn save_zip_file(title: &str, default_file_name: &str, initial_dir: &str) -> Option<String> {

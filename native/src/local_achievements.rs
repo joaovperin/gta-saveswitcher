@@ -200,9 +200,7 @@ mod tests {
 
     const A: &str = "; about\n\n[[achievements.ini]]\n; The key\nkey = F12\nlanguage = pt\n\n[[achievements.txt]]\n# progress\n1\t100\t1797367463\n34\t78\t0\n\n[[achievements.backup-20261215-175645.txt]]\n2\t100\t5\n\n[[checklist.txt]]\nwaink\t3\n";
 
-    // A pasta do Meritline vem de uma variável de ambiente, que é do processo todo: um teste por vez.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    // Usa o lock compartilhado para evitar colisão de GTAVI_SWITCHER_MERITLINE_ACH_DIR entre módulos.
     struct Temp(PathBuf, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -217,7 +215,7 @@ mod tests {
         v["profile"]["id"].as_str().unwrap().into()
     }
     fn setup(name: &str, mode: &str) -> (Temp, SaveSwitcher, PathBuf, String, String) {
-        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let one = crate::switcher::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("ss-local-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&root);
         // Nunca tocar na pasta real do Meritline deste PC.
