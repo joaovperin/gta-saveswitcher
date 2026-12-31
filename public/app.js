@@ -290,6 +290,39 @@ const selectedProfile = () => profileById(selectedProfileId);
 const gameOpen = () => (S?.gameRunning || []).length > 0 || Boolean(S?.activePlaytime?.isPlaying);
 
 // ===========================================================================
+// Janela parada
+// Uma animação sem fim faz o WebView2 redesenhar a janela na taxa do monitor:
+// a 165 Hz isso dá um núcleo inteiro, mesmo atrás do jogo. Sem ninguém usando a
+// janela, ou com o jogo aberto, a classe .calm para as animações (styles.css).
+// ===========================================================================
+let windowActive = document.hasFocus();
+let activeChanges = 0;
+let calm = false;
+function updateCalm() {
+  calm = document.hidden || !windowActive || gameOpen();
+  document.documentElement.classList.toggle('calm', calm);
+}
+function setWindowActive(on) {
+  if (on === windowActive) return;
+  windowActive = on;
+  activeChanges++;
+  updateCalm();
+  window.dispatchEvent(new Event('windowactive'));
+}
+// A página pode achar que tem foco sem a janela estar na frente (aberta em segundo plano, por exemplo). Quem sabe é o app.
+async function checkWindow() {
+  const asked = activeChanges;
+  try {
+    const r = await (await fetch('/api/heartbeat', { method: 'POST' })).json();
+    // Mudou enquanto a resposta vinha: ela já é velha.
+    if (typeof r.active === 'boolean' && asked === activeChanges) setWindowActive(r.active);
+  } catch { /* o app pode estar ocupado */ }
+}
+window.addEventListener('blur', () => setWindowActive(false));
+for (const t of ['focus', 'pointerdown', 'keydown']) window.addEventListener(t, () => setWindowActive(true));
+document.addEventListener('visibilitychange', updateCalm);
+
+// ===========================================================================
 // Conversa com o app
 // ===========================================================================
 async function api(url, { method = 'GET', body = null, busy = null, quiet = false, onError = showError } = {}) {
@@ -318,6 +351,7 @@ async function api(url, { method = 'GET', body = null, busy = null, quiet = fals
 function setState(st) {
   S = st;
   stateStamp = performance.now();
+  updateCalm();
   renderAll();
 }
 
@@ -460,21 +494,37 @@ const DLSS_MODES = { native: 'DLAA', 'ultra quality': 'Ultra qualidade', quality
 function deckLabel() {
   const c = S.config || {};
   const mode = c.steamDeckUpscalerMode ?? 'balanced';
-  return (c.steamDeckResolution || '1280x800') + (mode ? ` · DLSS ${DLSS_MODES[mode] || mode}` : '');
+  // A resolução que esta build aceita de verdade; sem ela, o YAGL não sabe mudar esta build.
+  const res = builds().find((b) => b.id === S.selectedLauncherId)?.deckResolution;
+  return res ? res + (mode ? ` · DLSS ${DLSS_MODES[mode] || mode}` : '') : '';
+}
+
+const buildMenuOpen = () => !$('buildPickMenu').classList.contains('hidden');
+function openBuildMenu(on) {
+  const show = Boolean(on) && builds().length > 0;
+  $('buildPickMenu').classList.toggle('hidden', !show);
+  $('buildPick').classList.toggle('open', show);
+  $('buildPickBtn').setAttribute('aria-expanded', String(show));
 }
 
 function renderLaunch() {
   const p = selectedProfile();
   if (!p) return;
   const sel = S.selectedLauncherId;
-  $('buildChips').innerHTML = builds().map((b) => `
-    <button class="chip ${b.id === sel ? 'active' : ''} ${b.exeExists ? '' : 'warn'}" data-build-pick="${esc(b.id)}" data-k="bp-${esc(b.id)}" style="--c:${esc(b.color || COLORS[1])}" title="${esc(b.description || b.launcherDir)}">
-      <i></i><span>${esc(b.name)}</span>
-    </button>`).join('') || '<span class="hint">Nenhuma build ainda</span>';
+  const cur = builds().find((b) => b.id === sel);
+  const buildHint = (b) => (b.exeExists ? b.description || b.launcherDir : 'Não achei o programa desta build');
+  $('buildPickName').textContent = cur?.name || (builds().length ? 'Escolha a build' : 'Nenhuma build ainda');
+  $('buildPickHint').textContent = cur ? buildHint(cur) : 'Cadastre na aba Builds';
+  $('buildPickBtn').style.setProperty('--c', cur?.color || COLORS[1]);
+  $('buildPickBtn').classList.toggle('warn', Boolean(cur && !cur.exeExists));
+  $('buildPickMenu').innerHTML = builds().map((b) => `
+    <button class="pick-item ${b.id === sel ? 'active' : ''} ${b.exeExists ? '' : 'warn'}" role="option" aria-selected="${b.id === sel}" data-build-pick="${esc(b.id)}" data-k="bp-${esc(b.id)}" style="--c:${esc(b.color || COLORS[1])}">
+      <i></i><div><b>${esc(b.name)}</b><small>${esc(buildHint(b))}</small></div>${b.id === sel ? '<em>Em uso</em>' : ''}
+    </button>`).join('');
 
   const deck = Boolean(S.config.steamDeck);
   $('tglDeck').checked = deck;
-  $('deckHint').textContent = deck ? `Abre em ${deckLabel()}` : 'Resolução normal';
+  $('deckHint').textContent = !deck ? 'Resolução normal' : deckLabel() ? `Abre em ${deckLabel()}` : 'Não muda a resolução desta build';
 
   const ach = S.achievementsStatus || {};
   const achOff = typeof p.disableAchievements === 'boolean' ? p.disableAchievements : Boolean(S.config.disableAchievements);
@@ -545,7 +595,7 @@ function renderLive() {
   } else pill.classList.add('hidden');
 }
 
-// Fotos de fundo: o que estiver em <dados>\imagens.
+// Fotos de fundo: o que estiver em <dados>\imagens e as capturas do jogo.
 let photoTimer = null, photoIdx = 0, photoList = '';
 function renderPhotos() {
   const list = S.photos || [];
@@ -565,7 +615,7 @@ function renderPhotos() {
     photoIdx = (photoIdx + 1) % imgs.length;
   };
   requestAnimationFrame(show);
-  if (imgs.length > 1) photoTimer = setInterval(show, 12000);
+  if (imgs.length > 1) photoTimer = setInterval(() => { if (!calm) show(); }, 12000);
 }
 
 // Jogar / Só aplicar, com a tela de "preparando".
@@ -1867,6 +1917,7 @@ function wire() {
     if (e.key === 'Escape') {
       const open = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')].pop();
       if (open) closeModal(open.id);
+      else if (buildMenuOpen()) { openBuildMenu(false); $('buildPickBtn').focus(); }
       else if (!$('launching').classList.contains('hidden')) $('launching').classList.add('hidden');
     }
     if (e.key === 'F11') {
@@ -1885,10 +1936,17 @@ function wire() {
   $('btnCloseGame').addEventListener('click', closeGame);
   $('statAch').addEventListener('click', () => { achProfileId = selectedProfileId; achData = null; switchTab('achievements'); });
   $('rowMods').addEventListener('click', () => { modsProfileId = selectedProfileId; switchTab('mods'); renderMods(); });
-  $('buildChips').addEventListener('click', (e) => { const b = e.target.closest('[data-build-pick]'); if (b) useBuild(b.dataset.buildPick); });
+  $('buildPickBtn').addEventListener('click', () => (builds().length ? openBuildMenu(!buildMenuOpen()) : switchTab('builds')));
+  $('buildPickMenu').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-build-pick]');
+    if (!b) return;
+    openBuildMenu(false);
+    useBuild(b.dataset.buildPick);
+  });
+  document.addEventListener('mousedown', (e) => { if (buildMenuOpen() && !e.target.closest('#buildPick')) openBuildMenu(false); });
   $('tglDeck').addEventListener('change', async (e) => {
     const on = e.target.checked;
-    if (await api('/api/settings', { method: 'POST', body: { steamDeck: on } })) toast(on ? 'Steam Deck ligado' : 'Steam Deck desligado', on ? `O Jogar abre em ${deckLabel()}.` : 'O Jogar volta a resolução de antes.');
+    if (await api('/api/settings', { method: 'POST', body: { steamDeck: on } })) toast(on ? 'Steam Deck ligado' : 'Steam Deck desligado', !on ? 'O Jogar volta a resolução de antes.' : deckLabel() ? `O Jogar abre em ${deckLabel()}.` : 'Não sei mudar a resolução desta build: ela abre como está.');
   });
   $('tglAch').addEventListener('change', async (e) => {
     const p = selectedProfile();
@@ -2350,15 +2408,18 @@ async function refresh() {
 }
 
 function startLoops() {
-  setInterval(() => fetch('/api/heartbeat', { method: 'POST' }).catch(() => {}), 3000);
+  checkWindow();
+  setInterval(checkWindow, 3000);
   let last = 0;
+  const every = () => (gameOpen() && windowActive ? 5000 : 15000);
   setInterval(() => {
     if (document.hidden || document.querySelector('.modal-backdrop:not(.hidden)') || !$('busy').classList.contains('hidden')) return;
-    const every = gameOpen() ? 5000 : 15000;
-    if (performance.now() - last < every) return;
+    if (performance.now() - last < every()) return;
     last = performance.now();
     refresh();
   }, 1000);
+  // Voltou pra janela: atualiza logo, mas não no meio do clique que a trouxe pra frente (redesenhar ali perde o clique).
+  window.addEventListener('windowactive', () => { if (windowActive) last = performance.now() - every() + 1000; });
   setInterval(renderLive, 1000);
   window.addEventListener('beforeunload', () => navigator.sendBeacon?.('/api/window-closed', ''));
 }
@@ -2388,11 +2449,12 @@ boot();
 // ===========================================================================
 // Controle (DualSense / Xbox / controle virtual do Apollo)
 // Direcional ou analógico anda, A aperta, B volta, Y abre as opções do perfil,
-// LB/RB trocam de aba, Start joga, analógico direito rola.
+// L1/R1 trocam de aba (o direcional não passa por elas), Start joga, analógico direito rola.
 // ===========================================================================
 (function gamepad() {
   const FOCUSABLE = 'button:not([tabindex="-1"]), a[href], input:not([type=hidden]), select, textarea, [tabindex="0"]';
   let current = null, currentKey = null;
+  let usingPad = false, lastScope = document, keyBefore = null, padKind = '';
   const held = {}, nextRepeat = {};
 
   const box = (el) => {
@@ -2411,9 +2473,40 @@ boot();
   const scope = () => {
     if (!$('launching').classList.contains('hidden')) return $('launching');
     const open = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')];
-    return open.length ? open[open.length - 1] : document;
+    if (open.length) return open[open.length - 1];
+    return buildMenuOpen() ? $('buildPickMenu') : document;
   };
-  const candidates = () => [...scope().querySelectorAll(FOCUSABLE)].filter(visible);
+  const candidates = () => [...scope().querySelectorAll(FOCUSABLE)].filter((el) => !el.closest('#tabs') && visible(el));
+
+  /** Onde o controle começa: Jogar na primeira aba, o item em uso na lista, ou a primeira coisa da tela. */
+  function focusStart() {
+    const m = scope();
+    const list = candidates();
+    const inside = m === document ? list.filter((el) => el.closest('.view.active')) : list.filter((el) => !el.closest('.modal-close'));
+    const play = $('btnPlay');
+    setFocus((list.includes(play) && play) || inside.find((el) => el.matches('.pick-item.active')) || inside[0] || list[0] || null);
+  }
+
+  /** Abriu ou fechou uma janela ou lista: o foco vai junto, e volta pra onde estava. */
+  function followScope() {
+    const m = scope();
+    if (m === lastScope) return;
+    if (lastScope === document) keyBefore = currentKey;
+    lastScope = m;
+    if (!usingPad) return;
+    const before = m === document && keyBefore ? document.querySelector(keyBefore) : null;
+    if (before && visible(before)) setFocus(before);
+    else focusStart();
+  }
+
+  /** Os nomes dos botões do controle que está ligado. */
+  function nameButtons(pad) {
+    const kind = /054c|dualsense|dualshock|playstation|wireless controller/i.test(pad.id) ? 'ps' : 'xbox';
+    if (kind === padKind) return;
+    padKind = kind;
+    const names = kind === 'ps' ? { a: '✕', b: '○', y: '△', start: 'Options' } : { a: 'A', b: 'B', y: 'Y', start: 'Start' };
+    document.querySelectorAll('[data-pad]').forEach((k) => { if (names[k.dataset.pad]) k.textContent = names[k.dataset.pad]; });
+  }
   const keyOf = (el) => (el.id ? `#${CSS.escape(el.id)}` : el.dataset.k ? `[data-k="${CSS.escape(el.dataset.k)}"]` : null);
   const clearShown = () => document.querySelectorAll('.gp-focus').forEach((e) => e.classList.remove('gp-focus'));
 
@@ -2431,13 +2524,10 @@ boot();
   function move(dx, dy) {
     const list = candidates();
     if (!list.length) return;
-    if (!current || !list.includes(current)) {
-      const play = $('btnPlay');
-      return setFocus(list.includes(play) ? play : list[0]);
-    }
+    if (!current || !list.includes(current)) return focusStart();
     const a = box(current);
     const ax = a.left + a.width / 2, ay = a.top + a.height / 2;
-    let best = null, bestScore = Infinity;
+    let best = null, bestScore = Infinity, far = null, farScore = Infinity;
     for (const el of list) {
       if (el === current) continue;
       const b = box(el);
@@ -2451,12 +2541,14 @@ boot();
       if (overlap > 0) score = along;
       else {
         const across = dx !== 0 ? Math.abs(by - ay) : Math.abs(bx - ax);
+        // Longe pro lado: só serve pra subir ou descer, e só se não houver nada mais reto.
+        if (dy && along + across * 0.2 < farScore) { farScore = along + across * 0.2; far = el; }
         if (across > Math.abs(dx !== 0 ? bx - ax : by - ay) * 0.5) continue;
         score = 100000 + along + across * 2;
       }
       if (score < bestScore) { bestScore = score; best = el; }
     }
-    if (best) setFocus(best);
+    if (best || far) setFocus(best || far);
   }
 
   function press() {
@@ -2474,10 +2566,9 @@ boot();
   function back() {
     const m = scope();
     if (m === $('launching')) { m.classList.add('hidden'); return; }
-    if (m === document) { if (currentTab !== 'play') { switchTab('play'); clearShown(); current = null; } return; }
+    if (m === $('buildPickMenu')) { openBuildMenu(false); return; }
+    if (m === document) { if (currentTab !== 'play') { switchTab('play'); focusStart(); } return; }
     closeModal(m.id);
-    clearShown();
-    current = null;
   }
 
   function more() {
@@ -2489,12 +2580,16 @@ boot();
   }
 
   function tab(step) {
+    openBuildMenu(false);
     if (scope() !== document) return;
+    lastScope = document;
+    const key = document.querySelector(`#tabs [data-pad="${step < 0 ? 'l1' : 'r1'}"]`);
+    key?.classList.add('hit');
+    setTimeout(() => key?.classList.remove('hit'), 140);
     const tabs = [...document.querySelectorAll('.tab[data-tab]')];
     const at = Math.max(0, tabs.findIndex((t) => t.classList.contains('active')));
     tabs[(at + step + tabs.length) % tabs.length].click();
-    clearShown();
-    current = null;
+    focusStart();
   }
 
   function scroll(y) {
@@ -2504,19 +2599,21 @@ boot();
   }
 
   function edge(name, down, now, action, repeat) {
-    if (down && !held[name]) { held[name] = true; nextRepeat[name] = now + 380; action(); }
+    if (down && !held[name]) { held[name] = true; usingPad = true; nextRepeat[name] = now + 380; action(); }
     else if (down && repeat && now >= nextRepeat[name]) { nextRepeat[name] = now + 110; action(); }
     else if (!down) held[name] = false;
   }
 
   function loop() {
     const now = performance.now();
+    followScope();
     if (current && !document.contains(current) && currentKey) {
       const again = scope().querySelector(currentKey);
       if (again && visible(again)) setFocus(again);
     }
     const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
     if (pads.length && !document.body.classList.contains('has-gamepad')) document.body.classList.add('has-gamepad');
+    if (pads.length) nameButtons(pads[0]);
     if (!pads.length || !document.hasFocus()) return;
     const b = (i) => pads.some((p) => p.buttons[i]?.pressed);
     const ax = (i) => pads.reduce((v, p) => (Math.abs(p.axes[i] || 0) > Math.abs(v) ? p.axes[i] : v), 0);
@@ -2528,14 +2625,26 @@ boot();
     edge('a', b(0), now, press, false);
     edge('b', b(1), now, back, false);
     edge('y', b(3), now, more, false);
-    edge('lb', b(4), now, () => tab(-1), false);
-    edge('rb', b(5), now, () => tab(1), false);
+    edge('lb', b(4), now, () => tab(-1), true);
+    edge('rb', b(5), now, () => tab(1), true);
     edge('start', b(9), now, () => { if (scope() === document) $('btnPlay').click(); }, false);
     if (Math.abs(ry) > 0.25) scroll(ry);
   }
 
-  window.addEventListener('gamepadconnected', () => document.body.classList.add('has-gamepad'));
-  window.addEventListener('gamepaddisconnected', () => { if (![...(navigator.getGamepads?.() || [])].some(Boolean)) document.body.classList.remove('has-gamepad'); });
-  window.addEventListener('mousedown', () => { clearShown(); current = null; });
-  setInterval(loop, 16);
+  // Enquanto a página escuta ou pergunta por controles, o WebView2 procura por eles sem parar (uns 5% de um núcleo).
+  // Então só com a janela em uso.
+  const onPad = () => document.body.classList.add('has-gamepad');
+  const offPad = () => { if (![...(navigator.getGamepads?.() || [])].some(Boolean)) document.body.classList.remove('has-gamepad'); };
+  let timer = null;
+  function listen() {
+    if (windowActive === Boolean(timer)) return;
+    const change = windowActive ? 'addEventListener' : 'removeEventListener';
+    window[change]('gamepadconnected', onPad);
+    window[change]('gamepaddisconnected', offPad);
+    if (windowActive) timer = setInterval(loop, 16);
+    else { clearInterval(timer); timer = null; }
+  }
+  window.addEventListener('windowactive', listen);
+  listen();
+  window.addEventListener('mousedown', () => { usingPad = false; clearShown(); current = null; });
 })();

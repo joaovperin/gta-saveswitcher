@@ -3725,6 +3725,12 @@ impl SaveSwitcher {
                 }
             }
 
+            let l_dir = Path::new(l.launcher_dir.trim());
+            let deck_resolution = crate::resolution::effective_resolution(
+                l_dir,
+                &crate::resolution::settings_ini(l_dir, &l.game_save_dir),
+                &steam_deck_preset(&config),
+            );
             launchers_json.push(json!({
                 "id": l.id,
                 "name": l.name,
@@ -3751,6 +3757,7 @@ impl SaveSwitcher {
                 "linkedProfileName": l_linked_profile_name,
                 "modsDir": crate::mods::slot_dir(Path::new(l.launcher_dir.trim()), "mods").to_string_lossy(),
                 "pluginsDir": crate::mods::slot_dir(Path::new(l.launcher_dir.trim()), "plugins").to_string_lossy(),
+                "deckResolution": deck_resolution,
                 "launchMode": if l.launch_mode == "direct" { "direct" } else { "launcher" },
                 "directLaunch": l.direct_launch.as_ref().map(|d| json!({
                     "exe": d.exe,
@@ -3949,6 +3956,23 @@ impl SaveSwitcher {
         }))
     }
 
+    /// Steam Deck desligado: devolve na hora a config de cada build. Com o jogo aberto fica
+    /// para o próximo Jogar, porque o launcher ainda pode escrever no arquivo.
+    fn give_back_steam_deck_files(&self, cfg: &AppConfig) {
+        if !detect_running_game_processes(&self.resolve_launcher_exe(cfg)).is_empty() {
+            return;
+        }
+        for l in &cfg.launchers {
+            let dir = Path::new(l.launcher_dir.trim());
+            let settings = crate::resolution::settings_ini(dir, &l.game_save_dir);
+            match crate::resolution::apply(dir, &settings, None) {
+                Ok(Some(step)) => self.logger.info("STEAM_DECK", &format!("{}: {step}", l.name), None),
+                Ok(None) => {}
+                Err(e) => self.logger.warn("STEAM_DECK", &format!("{}: {e}", l.name), None),
+            }
+        }
+    }
+
     pub fn update_settings(&self, input: &Value) -> Result<AppConfig, AppError> {
         let mut next = self.store.get_config();
 
@@ -4143,6 +4167,9 @@ impl SaveSwitcher {
         }
 
         let saved = self.store.save_config(&next)?;
+        if input.get("steamDeck").is_some() && !saved.steam_deck {
+            self.give_back_steam_deck_files(&saved);
+        }
         if input.get("disableTrueKeys").is_some() {
             let _ = self.apply_truekeys_preference(&saved, saved.disable_true_keys, false, false);
         }
@@ -6559,11 +6586,7 @@ impl SaveSwitcher {
         // DLCs: não mexemos em options.ini / extra-env.txt ao jogar. Só o botão de DLC
         // (set_dlc_enabled) escreve esses arquivos, quando a pessoa pede.
 
-        let deck = crate::resolution::Deck {
-            resolution: crate::resolution::normalize_resolution(&cfg.steam_deck_resolution)
-                .unwrap_or_else(|| crate::resolution::DEFAULT_RESOLUTION.into()),
-            upscaler_mode: crate::resolution::normalize_upscaler_mode(&cfg.steam_deck_upscaler_mode).unwrap_or_default(),
-        };
+        let deck = steam_deck_preset(&cfg);
         let launcher_dir = Path::new(cfg.launcher_dir.trim());
         let settings_ini = crate::resolution::settings_ini(launcher_dir, &cfg.game_save_dir);
         match crate::resolution::apply(launcher_dir, &settings_ini, cfg.steam_deck.then_some(&deck)) {
@@ -7721,7 +7744,7 @@ impl SaveSwitcher {
 }
 
 // ---------------------------------------------------------------------------
-// Fotos: o que a pessoa pôr em <dados>\imagens vira fundo da tela Jogar.
+// Fotos: o que a pessoa pôr em <dados>\imagens e as capturas do jogo viram fundo da tela Jogar.
 // ---------------------------------------------------------------------------
 pub fn photo_content_type(name: &str) -> Option<&'static str> {
     let n = name.to_lowercase();
@@ -7754,12 +7777,55 @@ impl SaveSwitcher {
             })
             .unwrap_or_default();
         out.sort_by_key(|n| n.to_lowercase());
+        out.extend(self.game_captures().into_iter().map(|(name, _)| name));
         out
     }
 
-    /// (tipo, bytes) de uma foto pelo nome, só de dentro da pasta imagens.
+    /// Onde os ports guardam capturas e fotos: na pasta da build, em data, ou em Imagens\<jogo>.
+    fn capture_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for l in &self.store.get_config().launchers {
+            let dir = l.launcher_dir.trim();
+            if dir.is_empty() { continue; }
+            dirs.push(Path::new(dir).join("screenshots"));
+            dirs.push(Path::new(dir).join("data").join("screenshots"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            for e in fs::read_dir(Path::new(&home).join("Pictures")).into_iter().flatten().flatten() {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                if ["tequila", "grand theft auto vi", "gta vi", "gtavi", "gta6", "vodka", "larp"].iter().any(|k| n.starts_with(k)) {
+                    dirs.push(e.path());
+                }
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+
+    /// As 24 capturas mais novas do jogo: (nome usado na página, arquivo). Só lê, nunca copia nem apaga.
+    fn game_captures(&self) -> Vec<(String, PathBuf)> {
+        let mut found: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        for (i, dir) in self.capture_dirs().iter().enumerate() {
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let file = e.file_name().to_string_lossy().to_string();
+                let Ok(meta) = e.metadata() else { continue };
+                if !meta.is_file() || photo_content_type(&file).is_none() { continue; }
+                found.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), format!("captura-{i}-{file}"), e.path()));
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.into_iter().take(24).map(|(_, name, path)| (name, path)).collect()
+    }
+
+    /// (tipo, bytes) de uma foto pelo nome: da pasta imagens, ou uma das capturas da lista.
     pub fn photo(&self, name: &str) -> Option<(&'static str, Vec<u8>)> {
         let ctype = photo_content_type(name)?;
+        if name.starts_with("captura-") {
+            if let Some((_, path)) = self.game_captures().into_iter().find(|(n, _)| n == name) {
+                return fs::read(path).ok().map(|b| (ctype, b));
+            }
+        }
         fs::read(self.photos_dir().join(name)).ok().map(|b| (ctype, b))
     }
 }
@@ -7879,6 +7945,14 @@ impl SaveSwitcher {
     }
 }
 
+fn steam_deck_preset(cfg: &AppConfig) -> crate::resolution::Deck {
+    crate::resolution::Deck {
+        resolution: crate::resolution::normalize_resolution(&cfg.steam_deck_resolution)
+            .unwrap_or_else(|| crate::resolution::DEFAULT_RESOLUTION.into()),
+        upscaler_mode: crate::resolution::normalize_upscaler_mode(&cfg.steam_deck_upscaler_mode).unwrap_or_default(),
+    }
+}
+
 #[cfg(test)]
 mod mod_tests {
     use super::*;
@@ -7923,6 +7997,23 @@ mod mod_tests {
         let sw = SaveSwitcher::new(Some(t.0.join("data"))).unwrap();
         (t, sw)
     }
+    #[test]
+    fn turning_steam_deck_off_gives_lmb_toml_back_in_every_build() {
+        let (t, sw) = setup();
+        let toml = "[display]\nresolution = \"2560x1440\"\n";
+        let on = crate::resolution::Deck::default();
+        for id in ["a", "b"] {
+            put(t.0.join(id).join("lmb.toml"), toml);
+            crate::resolution::apply(&t.0.join(id), &t.0.join("nada.ini"), Some(&on)).unwrap();
+            assert!(read(t.0.join(id).join("lmb.toml")).contains("1920x1200"));
+        }
+        sw.update_settings(&json!({ "steamDeck": true })).unwrap();
+        sw.update_settings(&json!({ "steamDeck": false })).unwrap();
+        for id in ["a", "b"] {
+            assert_eq!(read(t.0.join(id).join("lmb.toml")), toml, "{id}");
+        }
+    }
+
     fn import(sw: &SaveSwitcher, t: &Temp, extra: Value) -> crate::mods::ModMeta {
         let mut body = json!({ "dir": t.0.join("a/mods"), "key": "mods:rain", "sourceLabel": "A" });
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());

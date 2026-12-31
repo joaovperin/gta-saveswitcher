@@ -17,6 +17,20 @@ pub struct DetectedExecutable {
     pub full_path: String,
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+}
+
+/// A janela do YAGL (ou um diálogo dele) é a que está em uso agora.
+pub fn window_in_use() -> bool {
+    let mut pid = 0u32;
+    // GetForegroundWindow pode devolver 0 durante a troca de janelas; aí o pid fica 0.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    pid == std::process::id()
+}
+
 pub fn pick_folder(title: &str, initial_dir: &str) -> Option<String> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
     if !initial_dir.trim().is_empty() && Path::new(initial_dir).exists() {
