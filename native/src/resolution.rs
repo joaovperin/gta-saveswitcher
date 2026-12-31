@@ -1,5 +1,5 @@
 //! Steam Deck: before Play, the launcher gets the preset's resolution (and DLSS mode); with it off again, what was there before comes back.
-//! VODKA keeps the resolution in launcher-config.json (launch.resolution), LARP more better in settings.ini.
+//! VODKA keeps the resolution in launcher-config.json (launch.resolution), LARP more better in lmb.toml (settings.ini before 0.8).
 //! The upscaler mode lives in settings.ini (`upscaler_mode`), beside the saves folder.
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -13,6 +13,14 @@ pub const UPSCALER_MODES: [&str; 6] = ["native", "ultra quality", "quality", "ba
 const SIDECAR: &str = ".saveswitcher-steamdeck.json";
 const LAUNCHER_JSON: &str = "launcher-config.json";
 const SETTINGS_INI: &str = "data\\7952987A\\settings.ini";
+const LMB_TOML: &str = "lmb.toml";
+/// Whole copy of lmb.toml from before Steam Deck mode went on, in case someone wants it by hand.
+const LMB_TOML_BACKUP: &str = "lmb.toml.antes-steamdeck";
+/// The resolutions LARP more better 0.8 takes; lmb.toml does not list them.
+const LMB_RESOLUTIONS: [&str; 12] = [
+    "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600",
+    "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720",
+];
 
 /// What Steam Deck mode puts in. An empty `upscaler_mode` leaves the DLSS mode alone.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +118,23 @@ fn fit(want: &str, allowed: &[String], is_resolution: bool) -> Option<String> {
     Some(format!("{w}x{h}"))
 }
 
+/// The resolution lmb.toml gets for `want`: the same one, or the nearest with the same shape
+/// (1280x800 → 1920x1200, which fills the Deck's screen), or else the largest that fits inside.
+fn fit_lmb(want: &str) -> Option<String> {
+    let allowed: Vec<String> = LMB_RESOLUTIONS.iter().map(|r| r.to_string()).collect();
+    if allowed.iter().any(|a| a == want) { return Some(want.to_string()); }
+    let (tw, th) = dims(want)?;
+    let same_shape = allowed
+        .iter()
+        .filter_map(|a| dims(a))
+        .filter(|(w, h)| w * th == h * tw)
+        .min_by_key(|(w, _)| w.abs_diff(tw));
+    match same_shape {
+        Some((w, h)) => Some(format!("{w}x{h}")),
+        None => fit(want, &allowed, true),
+    }
+}
+
 /// The text with `key = value` added right under `[picture]` (or at the end, if there is no such section).
 fn ini_insert(text: &str, key: &str, value: &str) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -149,12 +174,15 @@ fn set_ini(text: &str, key: &str, value: &str) -> Option<(String, String)> {
     Some((format!("{}{}{}", &text[..start], value, &text[end..]), old))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Format { Json, Ini, Toml }
+
 /// One value the preset changes. `label` is its name in the sidecar: the first two keep the
 /// names older versions used, so a sidecar from before still gives the right values back.
 struct Item {
     label: &'static str,
     path: PathBuf,
-    is_json: bool,
+    format: Format,
     key: &'static str,
     /// Add the line if the file lacks it.
     insert: bool,
@@ -163,7 +191,42 @@ struct Item {
 
 impl Item {
     fn put(&self, text: &str, value: &str) -> Option<(String, String)> {
-        if self.is_json { set(text, true, value) } else { set_ini(text, self.key, value) }
+        match self.format {
+            Format::Json => set(text, true, value),
+            Format::Ini => set_ini(text, self.key, value),
+            Format::Toml => {
+                let old = self.current(text)?;
+                set_ini(text, self.key, &format!("\"{value}\"")).map(|(t, _)| (t, old))
+            }
+        }
+    }
+
+    fn current(&self, text: &str) -> Option<String> {
+        match self.format {
+            Format::Json => json_value(text).map(|v| v.2),
+            Format::Ini => ini_value(text, self.key).map(|v| v.2),
+            // Only a plain "quoted" value: anything else is not ours to rewrite.
+            Format::Toml => {
+                let raw = ini_value(text, self.key)?.2;
+                let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+                (!inner.contains('"')).then(|| inner.to_string())
+            }
+        }
+    }
+
+    /// What this file really gets: a launcher that lists its values gets one of them,
+    /// never a resolution or mode it would refuse.
+    fn fitted(&self, text: &str) -> Option<String> {
+        let want = self.target.as_ref()?;
+        let is_resolution = self.key == "resolution";
+        match self.format {
+            Format::Toml if is_resolution => fit_lmb(want),
+            Format::Ini => match ini_allowed(text, self.key) {
+                Some(allowed) => fit(want, &allowed, is_resolution),
+                None => Some(want.clone()),
+            },
+            _ => Some(want.clone()),
+        }
     }
 }
 
@@ -179,6 +242,34 @@ pub fn settings_ini(launcher_dir: &Path, game_save_dir: &str) -> PathBuf {
     launcher_dir.join(SETTINGS_INI)
 }
 
+fn items(dir: &Path, settings: &Path, deck: Option<&Deck>) -> Vec<Item> {
+    let res = deck.map(|d| d.resolution.clone()).filter(|r| !r.is_empty());
+    let mode = deck.map(|d| d.upscaler_mode.clone()).filter(|m| !m.is_empty());
+    let toml = |label, key, target| Item { label, path: dir.join(LMB_TOML), format: Format::Toml, key, insert: false, target };
+    vec![
+        Item { label: LAUNCHER_JSON, path: dir.join(LAUNCHER_JSON), format: Format::Json, key: "resolution", insert: false, target: res.clone() },
+        Item { label: SETTINGS_INI, path: settings.to_path_buf(), format: Format::Ini, key: "resolution", insert: false, target: res.clone() },
+        Item { label: "settings.ini#upscaler_mode", path: settings.to_path_buf(), format: Format::Ini, key: "upscaler_mode", insert: true, target: mode.clone() },
+        // The Ray Reconstruction mode is never changed; this only gives back one an older YAGL changed.
+        Item { label: "settings.ini#rr_mode", path: settings.to_path_buf(), format: Format::Ini, key: "rr_mode", insert: false, target: None },
+        toml("lmb.toml#resolution", "resolution", res),
+        toml("lmb.toml#upscaler_mode", "upscaler_mode", mode),
+    ]
+}
+
+/// The resolution the build in `dir` opens in with `deck` on, or `None` if it has no file we know.
+pub fn effective_resolution(dir: &Path, settings: &Path, deck: &Deck) -> Option<String> {
+    items(dir, settings, Some(deck))
+        .iter()
+        .filter(|it| it.key == "resolution")
+        .filter_map(|it| {
+            let text = fs::read_to_string(&it.path).ok()?;
+            it.current(&text)?;
+            it.fitted(&text)
+        })
+        .last()
+}
+
 /// Puts the launcher in `dir` on the `deck` preset, or back where it was (`None`). Returns a line for the steps, if anything changed.
 pub fn apply(dir: &Path, settings: &Path, deck: Option<&Deck>) -> Result<Option<String>, String> {
     let sidecar = dir.join(SIDECAR);
@@ -188,24 +279,12 @@ pub fn apply(dir: &Path, settings: &Path, deck: Option<&Deck>) -> Result<Option<
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     if deck.is_none() && kept.is_empty() { return Ok(None); }
-    let res = deck.map(|d| d.resolution.clone()).filter(|r| !r.is_empty());
-    let mode = deck.map(|d| d.upscaler_mode.clone()).filter(|m| !m.is_empty());
-    let items = [
-        Item { label: LAUNCHER_JSON, path: dir.join(LAUNCHER_JSON), is_json: true, key: "resolution", insert: false, target: res.clone() },
-        Item { label: SETTINGS_INI, path: settings.to_path_buf(), is_json: false, key: "resolution", insert: false, target: res },
-        Item { label: "settings.ini#upscaler_mode", path: settings.to_path_buf(), is_json: false, key: "upscaler_mode", insert: true, target: mode.clone() },
-        // LARP more better: with Ray Reconstruction on, rr_mode sets the render size (only touched if the line is there).
-        Item { label: "settings.ini#rr_mode", path: settings.to_path_buf(), is_json: false, key: "rr_mode", insert: false, target: mode },
-    ];
+    let mut toml_was_changed = kept.keys().any(|k| k.starts_with(LMB_TOML));
     let mut changed = Vec::new();
-    for it in &items {
+    for it in &items(dir, settings, deck) {
         let Ok(text) = fs::read_to_string(&it.path) else { continue };
-        let current = if it.is_json { json_value(&text).map(|v| v.2) } else { ini_value(&text, it.key).map(|v| v.2) };
-        // A launcher that lists its values gets one of them: never a resolution or mode it would refuse.
-        let target = match (&it.target, if it.is_json { None } else { ini_allowed(&text, it.key) }) {
-            (Some(t), Some(allowed)) => fit(t, &allowed, it.key == "resolution"),
-            (t, _) => t.clone(),
-        };
+        let current = it.current(&text);
+        let target = it.fitted(&text);
         let next = match &target {
             Some(target) => {
                 // Deck on: keep what was there the first time, then put the preset in.
@@ -234,6 +313,11 @@ pub fn apply(dir: &Path, settings: &Path, deck: Option<&Deck>) -> Result<Option<
             }
         };
         if let Some((t, line)) = next {
+            if it.format == Format::Toml && deck.is_some() && !toml_was_changed {
+                let backup = dir.join(LMB_TOML_BACKUP);
+                fs::write(&backup, &text).map_err(|e| format!("{}: {e}", backup.display()))?;
+                toml_was_changed = true;
+            }
             fs::write(&it.path, t).map_err(|e| format!("{}: {e}", it.path.display()))?;
             changed.push(line);
         }
@@ -244,13 +328,18 @@ pub fn apply(dir: &Path, settings: &Path, deck: Option<&Deck>) -> Result<Option<
         fs::write(&sidecar, serde_json::to_string_pretty(&Value::Object(kept)).unwrap_or_default())
             .map_err(|e| format!("{}: {e}", sidecar.display()))?;
     }
+    let resolution = deck.and_then(|d| effective_resolution(dir, settings, d));
+    if deck.is_some() && resolution.is_none() && changed.is_empty() {
+        return Ok(Some("Steam Deck: não sei mudar a resolução desta build, então ela abre como está".into()));
+    }
     if changed.is_empty() { return Ok(None); }
+    let resolution = resolution.unwrap_or_else(|| "resolução da build".into());
     changed.dedup();
     Ok(Some(format!(
         "{} ({})",
         match deck {
-            Some(d) if !d.upscaler_mode.is_empty() => format!("Steam Deck: {} com DLSS {}", d.resolution, d.upscaler_mode),
-            Some(d) => format!("Steam Deck: {}", d.resolution),
+            Some(d) if !d.upscaler_mode.is_empty() => format!("Steam Deck: {resolution} com DLSS {}", d.upscaler_mode),
+            Some(_) => format!("Steam Deck: {resolution}"),
             None => "Steam Deck desligado: o que tinha antes voltou".into(),
         },
         changed.join(", ")
@@ -375,13 +464,13 @@ mod tests {
     }
 
     #[test]
-    fn lmb_gets_720p_and_rr_mode_then_back() {
+    fn lmb_gets_720p_and_keeps_its_rr_mode() {
         let dir = tmp("lmb");
         let ini = dir.join(SETTINGS_INI);
         fs::write(&ini, LMB_LISTED).unwrap();
         apply(&dir, &ini, Some(&deck())).unwrap();
         let t = fs::read_to_string(&ini).unwrap();
-        assert!(t.contains("resolution = 1280x720") && t.contains("upscaler_mode = balanced") && t.contains("rr_mode = balanced"), "{t}");
+        assert!(t.contains("resolution = 1280x720") && t.contains("upscaler_mode = balanced") && t.contains("rr_mode = performance"), "{t}");
         apply(&dir, &ini, None).unwrap();
         assert_eq!(fs::read_to_string(&ini).unwrap(), LMB_LISTED);
         let _ = fs::remove_dir_all(&dir);
@@ -398,6 +487,93 @@ mod tests {
         apply(&dir, &ini, None).unwrap();
         assert_eq!(fs::read_to_string(dir.join(LAUNCHER_JSON)).unwrap(), VODKA);
         assert_eq!(fs::read_to_string(&ini).unwrap(), NO_MODE);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const TOML: &str = "[meta]\nlast_version = \"0.8.1\"\n\n[display]\nframe_rate = 60\nresolution = \"2560x1440\"\n\n[graphics]\nrr_mode = \"default\"\nupscaler = \"dlss\"\nupscaler_mode = \"quality\"\n";
+
+    #[test]
+    fn lmb_toml_changes_only_with_deck_on_and_comes_back() {
+        let dir = tmp("toml");
+        let (ini, toml) = (dir.join(SETTINGS_INI), dir.join(LMB_TOML));
+        fs::write(&toml, TOML).unwrap();
+        assert!(apply(&dir, &ini, None).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&toml).unwrap(), TOML, "deck never on: the file is not touched");
+        let step = apply(&dir, &ini, Some(&deck())).unwrap().unwrap();
+        assert!(step.contains("1920x1200") && !step.contains("1280x800"), "says what was really set: {step}");
+        assert_eq!(
+            fs::read_to_string(&toml).unwrap(),
+            TOML.replace("2560x1440", "1920x1200").replace("\"quality\"", "\"balanced\"")
+        );
+        apply(&dir, &ini, None).unwrap();
+        assert_eq!(fs::read_to_string(&toml).unwrap(), TOML);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lmb_toml_is_copied_before_the_first_change_only() {
+        let dir = tmp("tomlbak");
+        let (ini, toml, bak) = (dir.join(SETTINGS_INI), dir.join(LMB_TOML), dir.join(LMB_TOML_BACKUP));
+        fs::write(&toml, TOML).unwrap();
+        apply(&dir, &ini, Some(&deck())).unwrap();
+        let big = Deck { resolution: "2560x1600".into(), upscaler_mode: "quality".into() };
+        apply(&dir, &ini, Some(&big)).unwrap();
+        assert_eq!(fs::read_to_string(&bak).unwrap(), TOML);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn other_lmb_changes_made_with_deck_on_survive() {
+        let dir = tmp("tomledit");
+        let (ini, toml) = (dir.join(SETTINGS_INI), dir.join(LMB_TOML));
+        fs::write(&toml, TOML).unwrap();
+        apply(&dir, &ini, Some(&deck())).unwrap();
+        let t = fs::read_to_string(&toml).unwrap().replace("0.8.1", "0.8.2");
+        fs::write(&toml, t).unwrap();
+        apply(&dir, &ini, None).unwrap();
+        assert_eq!(fs::read_to_string(&toml).unwrap(), TOML.replace("0.8.1", "0.8.2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lmb_toml_gets_a_resolution_it_has_in_the_same_shape() {
+        assert_eq!(fit_lmb("1280x800").as_deref(), Some("1920x1200"));
+        assert_eq!(fit_lmb("1680x1050").as_deref(), Some("1920x1200"));
+        assert_eq!(fit_lmb("2560x1600").as_deref(), Some("2560x1600"));
+        assert_eq!(fit_lmb("1600x900").as_deref(), Some("1664x936"));
+        assert_eq!(fit_lmb("1280x1024").as_deref(), Some("1280x720"));
+    }
+
+    /// O launcher-config.json e o settings.ini do Tequila, com o que importa aqui.
+    #[test]
+    fn tequila_opens_in_1200p_and_comes_back() {
+        let json = "{\n  \"launch\": {\n    \"engine\": \"native\",\n    \"resolution\": \"2560x1440\",\n    \"display\": \"default\"\n  }\n}";
+        let text = "\n[picture]\nbeer_rr = on\nupscaler = dlss\nupscaler_mode = quality\nupscaler_sharpening = off\n";
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ss-deck-tequila-{stamp}"));
+        let ini = dir.join(SETTINGS_INI);
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        fs::write(dir.join(LAUNCHER_JSON), json).unwrap();
+        fs::write(&ini, text).unwrap();
+        let big = Deck { resolution: "1920x1200".into(), upscaler_mode: "balanced".into() };
+        assert_eq!(effective_resolution(&dir, &ini, &big).as_deref(), Some("1920x1200"));
+        apply(&dir, &ini, Some(&big)).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(LAUNCHER_JSON)).unwrap(), json.replace("2560x1440", "1920x1200"));
+        assert_eq!(fs::read_to_string(&ini).unwrap(), text.replace("upscaler_mode = quality", "upscaler_mode = balanced"));
+        apply(&dir, &ini, None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(LAUNCHER_JSON)).unwrap(), json);
+        assert_eq!(fs::read_to_string(&ini).unwrap(), text);
+    }
+
+    #[test]
+    fn build_without_a_known_file_says_so() {
+        let dir = tmp("none");
+        let ini = dir.join(SETTINGS_INI);
+        let step = apply(&dir, &ini, Some(&deck())).unwrap().unwrap();
+        assert!(step.contains("abre como está"), "{step}");
+        assert_eq!(effective_resolution(&dir, &ini, &deck()), None);
+        fs::write(dir.join(LMB_TOML), TOML).unwrap();
+        assert_eq!(effective_resolution(&dir, &ini, &deck()).as_deref(), Some("1920x1200"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

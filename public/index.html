@@ -45,14 +45,14 @@
         <div class="brand-text"><b>YAGL</b><span id="appVersion">Yet Another GTA VI Launcher</span></div>
       </div>
       <nav class="tabs" id="tabs">
-        <kbd class="pad-only">LB</kbd>
+        <kbd class="pad-only shoulder" data-pad="l1">L1</kbd>
         <button class="tab active" data-tab="play"><svg><use href="#i-play"/></svg><span>Jogar</span></button>
         <button class="tab" data-tab="mods"><svg><use href="#i-mods"/></svg><span>Mods</span><em id="tabModsCount"></em></button>
         <button class="tab" data-tab="builds"><svg><use href="#i-builds"/></svg><span>Builds</span><em id="tabBuildsCount"></em></button>
         <button class="tab" data-tab="achievements"><svg><use href="#i-trophy"/></svg><span>Conquistas</span></button>
         <button class="tab" data-tab="backups"><svg><use href="#i-shield"/></svg><span>Backups</span><em id="tabBackupsCount"></em></button>
         <button class="tab" data-tab="settings"><svg><use href="#i-gear"/></svg><span>Ajustes</span><i class="tab-dot hidden" id="tabSettingsDot"></i></button>
-        <kbd class="pad-only">RB</kbd>
+        <kbd class="pad-only shoulder" data-pad="r1">R1</kbd>
         <i class="tab-ink" id="tabInk"></i>
       </nav>
       <div class="top-right">
@@ -98,7 +98,12 @@
 
           <aside class="launch" id="launchPanel">
             <div class="launch-label">Build</div>
-            <div class="chips" id="buildChips"></div>
+            <div class="pick" id="buildPick">
+              <button class="pick-btn" id="buildPickBtn" aria-haspopup="listbox" aria-expanded="false">
+                <i></i><div><b id="buildPickName">—</b><small id="buildPickHint"></small></div><svg class="pick-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <div class="pick-menu hidden" id="buildPickMenu" role="listbox"></div>
+            </div>
             <div class="toggles">
               <label class="toggle-row" id="rowDeck">
                 <svg class="row-ico"><use href="#i-deck"/></svg>
@@ -123,7 +128,7 @@
               </button>
             </div>
             <button class="play" id="btnPlay">
-              <svg><use href="#i-play"/></svg><span id="playLabel">JOGAR</span><kbd class="pad-only">Start</kbd>
+              <svg><use href="#i-play"/></svg><span id="playLabel">JOGAR</span><kbd class="pad-only" data-pad="start">Start</kbd>
             </button>
             <div class="launch-sub">
               <button class="link" id="btnApplyOnly" title="Troca o save e os mods sem abrir o jogo">Só aplicar</button>
@@ -141,7 +146,7 @@
             </div>
           </div>
           <div class="shelf-row" id="profileShelf"></div>
-          <p class="shelf-hint pad-only">Y abre as opções do perfil</p>
+          <p class="shelf-hint pad-only"><kbd data-pad="y">Y</kbd> abre as opções do perfil</p>
         </div>
       </section>
 
@@ -351,7 +356,7 @@
     <footer class="bottombar">
       <div class="ticker" id="ticker"><div class="ticker-track" id="tickerTrack"></div></div>
       <div class="hints pad-only">
-        <span><kbd>A</kbd>escolher</span><span><kbd>B</kbd>voltar</span><span><kbd>Y</kbd>opções</span><span><kbd>LB</kbd><kbd>RB</kbd>abas</span><span><kbd>Start</kbd>jogar</span>
+        <span><kbd data-pad="a">A</kbd>escolher</span><span><kbd data-pad="b">B</kbd>voltar</span><span><kbd data-pad="y">Y</kbd>opções</span><span><kbd data-pad="l1">L1</kbd><kbd data-pad="r1">R1</kbd>abas</span><span><kbd data-pad="start">Start</kbd>jogar</span>
       </div>
     </footer>
   </div>
