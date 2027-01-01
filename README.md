@@ -43,6 +43,10 @@ Dá pra adicionar pelo link do repositório (GitHub, GitLab ou qualquer site com
 
 O download só vale se vier do próprio repositório, por HTTPS. No GitHub o SHA-256 é obrigatório; nos outros sites ele é conferido quando o projeto publica um `SHA256SUMS`.
 
+Mods com scripts do VISE (`.luau`, com ou sem `.asi`) vão pras pastas `plugins` e `scripts` do VISE que a build usa.
+
+Em **Catálogo** aparecem os mods publicados no GitHub e em sites de mods, lidos na hora. Em **Fontes** dá pra desligar, tirar e cadastrar outras: `github.com/topics/assunto`, um catálogo em JSON, um feed RSS/Atom ou um sitemap. O YAGL respeita o `robots.txt`, e um site que não dá pra ler vira um atalho pro navegador.
+
 ## Builds
 
 Cada build pode ter um repositório (nos mesmos sites), que dá pra trocar em **Editar**. Se a build informa o dela (`recomplauncher.json` ou `version.json`), o YAGL usa esse. Ele compara com a versão da build (`version.json`, `BUILD.txt` ou as propriedades do exe) e avisa quando sai outra, com o link da página. Trocar os arquivos da build fica com você.

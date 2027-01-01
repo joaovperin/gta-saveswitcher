@@ -160,10 +160,12 @@
             <p>Escolha o perfil e ligue o que ele usa. O que está ligado entra na build quando você joga.</p>
           </div>
           <div class="row gap-s">
+            <div class="seg" id="modsSeg"><button class="active" data-mods-view="mine" data-k="mv-mine">Seus mods</button><button data-mods-view="catalog" data-k="mv-catalog">Catálogo</button></div>
             <button class="btn ghost" id="btnModUpdates"><svg><use href="#i-refresh"/></svg>Conferir atualizações</button>
             <button class="btn" id="btnAddMod"><svg><use href="#i-plus"/></svg>Adicionar mod</button>
           </div>
         </div>
+        <div id="modsMine">
         <div class="bar">
           <div class="bar-left">
             <span class="bar-label">Perfil</span>
@@ -182,6 +184,20 @@
             <button class="link" id="btnLooseAll">Cadastrar todos</button>
           </div>
           <div class="mods-list" id="modsLooseList"></div>
+        </div>
+        </div>
+        <div class="hidden" id="modsCatalog">
+          <div class="bar">
+            <div class="bar-left"><div class="chips" id="catSources"></div></div>
+            <div class="row gap-s">
+              <label class="search"><svg><use href="#i-search"/></svg><input type="text" id="catSearch" placeholder="Buscar mod" maxlength="60" spellcheck="false" autocomplete="off" /></label>
+              <select id="catSort" aria-label="Ordem"><option value="top">Mais populares</option><option value="new">Mais novos</option><option value="name">Nome</option></select>
+              <button class="btn ghost" id="btnCatSources"><svg><use href="#i-gear"/></svg>Fontes</button>
+            </div>
+          </div>
+          <p class="hint cat-note" id="catNote"></p>
+          <div class="cat-grid" id="catGrid"></div>
+          <div class="cat-more"><button class="btn ghost hidden" id="btnCatMore">Mostrar mais</button></div>
         </div>
       </section>
 
@@ -457,6 +473,22 @@
         </form>
         <div class="or"><span>ou do computador</span></div>
         <div class="menu-list" id="addList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fontes do catálogo -->
+  <div class="modal-backdrop hidden" id="sourcesModal">
+    <div class="modal wide">
+      <div class="modal-header"><h2>Fontes do catálogo</h2><button class="modal-close" data-close-modal="sourcesModal"><svg><use href="#i-x"/></svg></button></div>
+      <div class="modal-body">
+        <div class="src-list" id="srcList"></div>
+        <form class="field" id="srcForm">
+          <label for="srcUrl">Cadastrar outra</label>
+          <div class="row gap-s"><input type="text" id="srcUrl" maxlength="300" placeholder="https://site.com, feed, mods.json ou github.com/topics/assunto" spellcheck="false" autocomplete="off" /><button type="submit" class="btn primary">Cadastrar</button></div>
+          <p class="hint">Se o site não tiver uma lista que dê pra ler, ou pedir pra não ler, ele vira um atalho que abre no navegador.</p>
+        </form>
+        <button class="link hidden" id="btnSrcRestore">Trazer de volta as fontes que vieram com o YAGL</button>
       </div>
     </div>
   </div>

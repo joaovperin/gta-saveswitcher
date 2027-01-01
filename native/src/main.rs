@@ -2,6 +2,7 @@
 
 mod app_update;
 mod build_updates;
+mod catalog;
 mod cloud;
 mod errors;
 mod fs_utils;
@@ -377,6 +378,15 @@ fn handle_api(
         ("POST", "/api/mod-updates/install") => {
             let res = switcher.install_mod_update(&body)?;
             Ok((200, json!({ "ok": true, "updated": res, "state": switcher.get_state()? })))
+        }
+
+        ("GET", "/api/catalog") => Ok((200, switcher.mod_catalog(query.contains("live=1"))?)),
+
+        ("POST", "/api/catalog/sources") => Ok((200, switcher.change_mod_sources(&body)?)),
+
+        ("POST", "/api/catalog/open") => {
+            switcher.open_catalog_page(&body)?;
+            Ok((200, json!({ "ok": true })))
         }
 
         ("POST", "/api/game/close") => {
