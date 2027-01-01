@@ -48,6 +48,8 @@ pub struct Item {
     pub page: String,
     /// Como em parse_repo. Vazio: só dá pra abrir a página.
     pub repo: String,
+    /// O único launcher onde ele roda, se foi feito só pra um. Não dá pra instalar daqui.
+    pub only: String,
     /// O nome sem enfeite, pra reconhecer o mesmo mod em outra fonte e na biblioteca.
     pub plain: String,
     /// As páginas dele nas outras fontes.
@@ -412,8 +414,6 @@ fn parse_catalog(body: &[u8], from: &str) -> Result<Vec<Item>, String> {
     };
     let out: Vec<Item> = list
         .iter()
-        // Os mods feitos pro próprio VIper (sem "framework") não rodam em outro lugar.
-        .filter(|m| !viper || ["vise", "external"].contains(&m["framework"].as_str().unwrap_or("")))
         .filter_map(|m| {
             let title = short(&text(m, &["name", "title"]), 80);
             let link = |names: &[&str]| join(from, &text(m, names)).unwrap_or_default();
@@ -424,8 +424,11 @@ fn parse_catalog(body: &[u8], from: &str) -> Result<Vec<Item>, String> {
                 page = if repo.is_empty() { return None } else { crate::mod_updates::repo_url(&repo) };
             }
             let stamp = ["updatedAt", "updated_at", "updated", "date", "releasedAt", "addedAt"].iter().map(|n| m[*n].as_i64().map_or_else(|| when(m[*n].as_str().unwrap_or("")), |t| if t < 100_000_000_000 { t * 1000 } else { t })).find(|t| *t > 0);
+            // Os mods feitos pro próprio VIper (sem "framework") não rodam em outro lugar.
+            let only = if viper && !["vise", "external"].contains(&m["framework"].as_str().unwrap_or("")) { "VIper" } else { "" };
             (!title.is_empty()).then(|| Item {
                 title,
+                only: only.into(),
                 summary: short(&text(m, &["summary", "description"]), 280),
                 author: short(&text(m, &["author", "authors"]), 60),
                 picture: link(&["thumbnailUrl", "thumbnails", "thumbnail", "image", "picture", "icon"]),
@@ -654,6 +657,9 @@ fn absorb(o: &mut Item, i: Item) {
     if o.summary.is_empty() {
         o.summary = i.summary;
     }
+    if o.only.is_empty() {
+        o.only = i.only;
+    }
     if !i.picture.is_empty() && (o.picture.is_empty() || o.picture.starts_with("https://opengraph.")) {
         o.picture = i.picture;
     }
@@ -709,10 +715,15 @@ fn merge(lists: Vec<(String, Vec<Item>)>) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (source, items) in lists {
+        // Um repositório com vários mods não diz qual é qual: cada um fica com a própria página.
+        let mut pages: HashMap<String, HashSet<String>> = HashMap::new();
+        for i in items.iter().filter(|i| !i.repo.is_empty()) {
+            pages.entry(i.repo.to_lowercase()).or_default().insert(i.page.to_lowercase());
+        }
         for mut i in items {
             i.sources = vec![source.clone()];
             i.plain = plain_name(&i.title);
-            let key = if i.repo.is_empty() { i.page.to_lowercase() } else { i.repo.to_lowercase() };
+            let key = if i.repo.is_empty() || pages.get(&i.repo.to_lowercase()).is_some_and(|p| p.len() > 1) { i.page.to_lowercase() } else { i.repo.to_lowercase() };
             if let Some(&at) = seen.get(&key) {
                 absorb(&mut out[at], i);
                 continue;
@@ -805,10 +816,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_json_catalogs_and_leaves_viper_only_mods_out() {
+    fn reads_json_catalogs_and_marks_viper_only_mods() {
         let j = br#"{"mods":[{"id":"a","name":"A","framework":"vise","source":"https://github.com/o/a","author":{"name":"X"},"downloads":5,"thumbnailUrl":"/t.jpg"},{"id":"b","name":"B","abi":2,"url":"https://viper-mods.com/mods/b.dll"},{"id":"c","name":"C","framework":"external","externalUrl":"https://gitlab.com/o/c"}]}"#;
         let v = parse_catalog(j, "https://viper-mods.com/mods.json").unwrap();
-        assert_eq!(v.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["A", "C"]);
+        assert_eq!(v.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
+        assert_eq!(v.iter().map(|i| i.only.as_str()).collect::<Vec<_>>(), ["", "VIper", ""]);
         assert_eq!((v[0].repo.as_str(), v[0].author.as_str(), v[0].picture.as_str(), v[0].page.as_str()), ("o/a", "X", "https://viper-mods.com/t.jpg", "https://viper-mods.com/mods/a"));
         assert_eq!(parse_catalog(j, "https://other.com/mods.json").unwrap().len(), 2, "sem repositório nem página pública, fica o que dá pra abrir");
         assert!(parse_catalog(b"{}", "https://a.com").is_err());
@@ -846,6 +858,8 @@ mod tests {
         let a = Item { title: "A".into(), repo: "O/a".into(), stars: 3, picture: "https://opengraph.githubassets.com/1/O/a".into(), ..Default::default() };
         let b = Item { title: "A mod".into(), repo: "o/A".into(), downloads: 9, picture: "https://s.com/a.jpg".into(), ..Default::default() };
         let m = merge(vec![("github".into(), vec![a]), ("viper".into(), vec![b])]);
+        let many = ["p1", "p2"].map(|p| Item { title: p.into(), repo: "o/a".into(), page: p.into(), ..Default::default() }).to_vec();
+        assert_eq!(merge(vec![("viper".into(), many)]).len(), 2, "dois mods no mesmo repositório");
         assert_eq!(m.len(), 1);
         assert_eq!((m[0].stars, m[0].downloads, m[0].picture.as_str(), m[0].sources.len()), (3, 9, "https://s.com/a.jpg", 2));
     }

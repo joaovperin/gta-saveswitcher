@@ -1183,10 +1183,10 @@ function renderCatalog() {
     const own = owned(i);
     return `
       <div class="cat-card">
-        <div class="cat-pic" style="--g:${hueColor(i.title)}"><span>${esc(initials(i.title))}</span>${i.picture ? `<img src="${esc(i.picture)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : ''}</div>
+        <div class="cat-pic" style="--g:${hueColor(i.title)}"><span>${esc(initials(i.title))}</span>${i.picture ? `<img src="${esc(i.picture)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : ''}${i.only ? `<em title="Não roda nas outras builds sem ser adaptado">Só no ${esc(i.only)}</em>` : ''}</div>
         <div class="cat-text"><b title="${esc(i.title)}">${esc(i.title)}</b><small>${esc([i.author, by(i)].filter(Boolean).join(' · '))}</small><p>${esc(i.summary)}</p><small>${esc(facts)}</small></div>
         <div class="cat-foot">
-          ${own.length ? ownedCell(own) : i.repo ? `<button class="btn" data-cat-add="${esc(i.repo)}" data-k="ca-${esc(i.repo)}">${icon('in')}Instalar</button>` : ''}
+          ${own.length ? ownedCell(own) : i.only ? (i.repo ? `<button class="btn ghost" data-cat-open="${esc(repoUrl(i.repo))}" data-k="cc-${esc(i.page)}">${icon('link')}Ver código</button>` : '') : i.repo ? `<button class="btn" data-cat-add="${esc(i.repo)}" data-k="ca-${esc(i.repo)}">${icon('in')}Instalar</button>` : ''}
           <button class="link" data-cat-pages="${esc(i.page)}" data-k="cp-${esc(i.page)}">Abrir página</button>
         </div>
       </div>`;
