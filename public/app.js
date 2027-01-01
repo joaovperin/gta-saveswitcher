@@ -2449,7 +2449,8 @@ boot();
 // ===========================================================================
 // Controle (DualSense / Xbox / controle virtual do Apollo)
 // Direcional ou analógico anda, A aperta, B volta, Y abre as opções do perfil,
-// L1/R1 trocam de aba (o direcional não passa por elas), Start joga, analógico direito rola.
+// L1/R1 trocam de aba (o direcional não passa por elas), X joga, analógico direito rola.
+// O Start fica livre: Start + Select + L1 + R1 é o atalho de sair do Moonlight, e abria o jogo sem querer.
 // ===========================================================================
 (function gamepad() {
   const FOCUSABLE = 'button:not([tabindex="-1"]), a[href], input:not([type=hidden]), select, textarea, [tabindex="0"]';
@@ -2504,7 +2505,7 @@ boot();
     const kind = /054c|dualsense|dualshock|playstation|wireless controller/i.test(pad.id) ? 'ps' : 'xbox';
     if (kind === padKind) return;
     padKind = kind;
-    const names = kind === 'ps' ? { a: '✕', b: '○', y: '△', start: 'Options' } : { a: 'A', b: 'B', y: 'Y', start: 'Start' };
+    const names = kind === 'ps' ? { a: '✕', b: '○', y: '△', x: '□' } : { a: 'A', b: 'B', y: 'Y', x: 'X' };
     document.querySelectorAll('[data-pad]').forEach((k) => { if (names[k.dataset.pad]) k.textContent = names[k.dataset.pad]; });
   }
   const keyOf = (el) => (el.id ? `#${CSS.escape(el.id)}` : el.dataset.k ? `[data-k="${CSS.escape(el.dataset.k)}"]` : null);
@@ -2627,7 +2628,7 @@ boot();
     edge('y', b(3), now, more, false);
     edge('lb', b(4), now, () => tab(-1), true);
     edge('rb', b(5), now, () => tab(1), true);
-    edge('start', b(9), now, () => { if (scope() === document) $('btnPlay').click(); }, false);
+    edge('x', b(2), now, () => { if (scope() === document) $('btnPlay').click(); }, false);
     if (Math.abs(ry) > 0.25) scroll(ry);
   }
 
