@@ -853,6 +853,7 @@ function renderMods() {
   $('btnModsAllOff').classList.toggle('hidden', !bulk);
   $('btnModUpdates').disabled = modUpdatesBusy;
   renderLooseMods();
+  if (cat && !$('modsCatalog').classList.contains('hidden')) renderCatalog();
 
   if (!lib.length) {
     const found = looseMods().length;
@@ -1100,6 +1101,134 @@ function openAddModal() {
   openModal('addModal');
   $('addRepo').focus();
 }
+
+// ===========================================================================
+// Catálogo: os mods que as fontes publicam
+// ===========================================================================
+let cat = null;        // { sources, items, canRestore }
+let catHtml = '', catBusy = false, catSource = '', catShown = 60;
+const catLists = (s) => s.enabled && s.kind !== 'site';
+const nf = (n) => Number(n).toLocaleString('pt-BR');
+
+function showModsView(view) {
+  const c = view === 'catalog';
+  document.querySelectorAll('[data-mods-view]').forEach((b) => b.classList.toggle('active', b.dataset.modsView === view));
+  $('modsMine').classList.toggle('hidden', c);
+  $('modsCatalog').classList.toggle('hidden', !c);
+  if (c) loadCatalog();
+}
+
+const catOpen = () => currentTab === 'mods' && !$('modsCatalog').classList.contains('hidden');
+
+/** Mostra na hora o que já estava guardado e lê as fontes de novo. */
+async function loadCatalog(quiet = false) {
+  if (catBusy) return;
+  catBusy = true;
+  const take = (r) => { if (r) cat = r; renderCatalog(); renderSources(); };
+  if (!cat) take(await api('/api/catalog', { quiet: true }));
+  else renderCatalog();
+  const before = cat?.items.length ? new Set(cat.items.map((i) => i.page)) : null;
+  const r = await api('/api/catalog?live=1', { quiet });
+  catBusy = false;
+  take(r);
+  const fresh = r && before ? r.items.filter((i) => !before.has(i.page) && i.updated > Date.now() - 3 * 864e5) : [];
+  if (fresh.length) toast(fresh.length === 1 ? 'Mod novo no catálogo' : `${nf(fresh.length)} mods novos no catálogo`, names(fresh.slice(0, 3).map((i) => i.title)));
+}
+// Em tempo real enquanto o catálogo está na tela, e só com alguém usando a janela.
+setInterval(() => { if (catOpen() && windowActive && !gameOpen()) loadCatalog(true); }, 60000);
+
+/** O mod da biblioteca que é este do catálogo: pelo repositório, ou pelo nome quando um dos dois não tem um. */
+const plainName = (t) => String(t || '').toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').replace(/(^|\s)v?\d+\.\S*/g, ' ').replace(/[^\p{L}\p{N}]/gu, '');
+function owned(i) {
+  const repo = i.repo.toLowerCase();
+  const all = repo ? mods().filter((m) => m.repo && m.repo.toLowerCase() === repo) : [];
+  const same = (m) => [m.name, m.key.split(':').pop()].map(plainName).some((n) => n === i.plain
+    || (n.length >= 12 && i.sources.join() === 'gta6repo' && i.plain.startsWith(n))); // ele emenda a descrição no nome
+  return all.length ? all : i.plain.length > 3 ? mods().filter((m) => (!repo || !m.repo) && same(m)) : [];
+}
+function ownedCell(list) {
+  const up = list.find((m) => updateOf(m.key)?.status === 'update');
+  return up ? versionCell(updateOf(up.key), up.key) : `<span class="cat-have">${icon('check')}Na biblioteca</span>`;
+}
+/** Um mod que está em várias fontes tem uma página em cada. */
+function openPages(i) {
+  const all = [i.page, ...i.others];
+  if (all.length === 1) return openPage(i.page);
+  openMenu(i.title, all.map((u) => ({ icon: 'link', label: new URL(u).hostname.replace(/^www\./, ''), go: () => openPage(u) })));
+}
+
+function catFound() {
+  const q = fold($('catSearch').value).split(/\s+/).filter(Boolean);
+  const list = (cat?.items || []).filter((i) => (!catSource || (catSource === '*' ? owned(i).length : i.sources.includes(catSource)))
+    && q.every((w) => fold(`${i.title} ${i.author} ${i.summary}`).includes(w)));
+  const by = { new: (a, b) => b.updated - a.updated, name: (a, b) => a.title.localeCompare(b.title, 'pt-BR') }[$('catSort').value]
+    || ((a, b) => (b.stars * 5 + b.downloads) - (a.stars * 5 + a.downloads) || b.updated - a.updated);
+  return list.sort(by);
+}
+
+function renderCatalog() {
+  const srcs = cat?.sources || [];
+  if (catSource && catSource !== '*' && !srcs.some((s) => s.id === catSource && catLists(s))) catSource = '';
+  const chip = (id, name) => `<button class="chip ${catSource === id ? 'active' : ''}" data-cat-source="${esc(id)}" data-k="cs-${esc(id || 'all')}"><span>${esc(name)}</span></button>`;
+  $('catSources').innerHTML = chip('', 'Todos') + (mods().length ? chip('*', 'Já tenho') : '') + srcs.filter(catLists).map((s) => chip(s.id, s.name)).join('')
+    + srcs.filter((s) => s.enabled && s.kind === 'site').map((s) => `<button class="chip" data-cat-open="${esc(s.url)}" data-k="co-${esc(s.id)}" title="Abre no navegador">${icon('link')}<span>${esc(s.name)}</span></button>`).join('');
+  const found = catFound();
+  const bad = srcs.filter((s) => s.error).map((s) => s.name);
+  const at = Math.max(0, ...srcs.map((s) => s.at || 0));
+  $('catNote').textContent = !cat?.items.length ? (catBusy ? 'Lendo as fontes…' : 'Nenhum mod por aqui. Veja as fontes.')
+    : `${nf(found.length)} mods · ${catBusy ? 'atualizando…' : `atualizado às ${new Date(at).toLocaleTimeString('pt-BR')}`}${bad.length ? `. Sem resposta agora: ${names(bad)}. O motivo está em Fontes.` : ''}`;
+  const by = (i) => i.sources.map((id) => srcs.find((s) => s.id === id)?.name).filter(Boolean).join(', ');
+  const html = found.slice(0, catShown).map((i) => {
+    const facts = [i.stars ? `★ ${nf(i.stars)}` : '', i.downloads ? `${nf(i.downloads)} downloads` : '', i.updated ? relDate(i.updated).split(',')[0] : ''].filter(Boolean).join(' · ');
+    const own = owned(i);
+    return `
+      <div class="cat-card">
+        <div class="cat-pic" style="--g:${hueColor(i.title)}"><span>${esc(initials(i.title))}</span>${i.picture ? `<img src="${esc(i.picture)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : ''}</div>
+        <div class="cat-text"><b title="${esc(i.title)}">${esc(i.title)}</b><small>${esc([i.author, by(i)].filter(Boolean).join(' · '))}</small><p>${esc(i.summary)}</p><small>${esc(facts)}</small></div>
+        <div class="cat-foot">
+          ${own.length ? ownedCell(own) : i.repo ? `<button class="btn" data-cat-add="${esc(i.repo)}" data-k="ca-${esc(i.repo)}">${icon('in')}Instalar</button>` : ''}
+          <button class="link" data-cat-pages="${esc(i.page)}" data-k="cp-${esc(i.page)}">Abrir página</button>
+        </div>
+      </div>`;
+  }).join('');
+  // Só redesenha se mudou: as capas não piscam e o foco do controle fica onde estava.
+  if (html !== catHtml) {
+    const k = document.activeElement?.closest?.('#catGrid') && document.activeElement.dataset.k;
+    $('catGrid').innerHTML = catHtml = html;
+    $('catGrid').querySelectorAll('img').forEach((im) => { im.onerror = () => im.remove(); });
+    if (k) $('catGrid').querySelector(`[data-k="${CSS.escape(k)}"]`)?.focus({ preventScroll: true });
+  }
+  $('btnCatMore').classList.toggle('hidden', found.length <= catShown);
+}
+
+function renderSources() {
+  const about = (s) => s.kind === 'site' ? 'Atalho: abre no navegador'
+    : s.error ? s.error : s.count != null ? `${nf(s.count)} mods · lido ${relDate(s.at)}` : s.enabled ? 'Ainda não li' : 'Desligada';
+  $('srcList').innerHTML = (cat?.sources || []).map((s) => `
+    <div class="src-row">
+      <div><b>${esc(s.name)}</b><small class="${s.error ? 'bad' : ''}" title="${esc(s.url)}">${esc(about(s))}</small></div>
+      <button class="link" data-src-remove="${esc(s.id)}" data-k="srm-${esc(s.id)}">Tirar</button>
+      <input type="checkbox" class="switch" data-src-on="${esc(s.id)}" data-k="son-${esc(s.id)}" ${s.enabled ? 'checked' : ''} title="Ligar ou desligar" />
+    </div>`).join('') || '<p class="hint">Nenhuma fonte. Cadastre uma aqui embaixo.</p>';
+  $('btnSrcRestore').classList.toggle('hidden', !cat?.canRestore);
+}
+
+async function changeSource(body, busy) {
+  const r = await api('/api/catalog/sources', { method: 'POST', body, busy });
+  await loadCatalog();
+  return r;
+}
+
+async function addSource(url) {
+  const r = await changeSource({ do: 'add', url }, 'Vendo o que esse site tem…');
+  if (!r) return;
+  $('srcUrl').value = '';
+  const n = cat?.sources.find((s) => s.id === r.source.id)?.count;
+  if (r.source.kind === 'site') toast(`${r.source.name} virou um atalho`, r.message, 'warn');
+  else toast(`${r.source.name} cadastrada`, n != null ? `${nf(n)} mods no catálogo.` : '');
+}
+
+const openPage = (url) => api('/api/catalog/open', { method: 'POST', body: { url } });
 
 async function addFromRepo(repo, asset) {
   const r = await api('/api/mods/scan', { method: 'POST', body: { repo, asset }, busy: 'Baixando…' });
@@ -2046,7 +2175,7 @@ function wire() {
     const row = e.target.closest('[data-mod-id]');
     if (row) openModModal(row.dataset.modId);
   });
-  $('btnModUpdates').addEventListener('click', () => { scanBuildsQuietly(); checkModUpdates(true); });
+  $('btnModUpdates').addEventListener('click', () => { if (catOpen()) loadCatalog(); scanBuildsQuietly(); checkModUpdates(true); });
   $('modsLooseList').addEventListener('click', (e) => {
     if (modVersionClick(e)) return;
     const b = e.target.closest('[data-mod-add]');
@@ -2054,6 +2183,26 @@ function wire() {
   });
   $('btnLooseAll').addEventListener('click', () => scanMods({}, 'Cadastrar mods', looseMods().map((c) => c.key)));
   $('btnAddMod').addEventListener('click', openAddModal);
+  $('modsSeg').addEventListener('click', (e) => { const b = e.target.closest('[data-mods-view]'); if (b) showModsView(b.dataset.modsView); });
+  $('modsCatalog').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b || modVersionClick(e)) return;
+    if (b.dataset.catSource !== undefined) { catSource = b.dataset.catSource; catShown = 60; renderCatalog(); }
+    else if (b.dataset.catPages) openPages(cat.items.find((i) => i.page === b.dataset.catPages));
+    else if (b.dataset.catOpen) openPage(b.dataset.catOpen);
+    else if (b.dataset.catAdd) addFromRepo(b.dataset.catAdd);
+  });
+  $('catSearch').addEventListener('input', () => { catShown = 60; renderCatalog(); });
+  $('catSort').addEventListener('change', () => { catShown = 60; renderCatalog(); });
+  $('btnCatMore').addEventListener('click', () => { catShown += 60; renderCatalog(); });
+  $('btnCatSources').addEventListener('click', () => { renderSources(); openModal('sourcesModal'); });
+  $('srcForm').addEventListener('submit', (e) => { e.preventDefault(); if ($('srcUrl').value.trim()) addSource($('srcUrl').value); });
+  $('srcList').addEventListener('change', (e) => { const id = e.target.dataset.srcOn; if (id) changeSource({ do: 'enable', id, enabled: e.target.checked }); });
+  $('srcList').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-src-remove]');
+    if (b) changeSource({ do: 'remove', id: b.dataset.srcRemove });
+  });
+  $('btnSrcRestore').addEventListener('click', () => changeSource({ do: 'restore' }));
   $('addRepoForm').addEventListener('submit', (e) => { e.preventDefault(); const r = $('addRepo').value.trim(); if (r) addFromRepo(r); });
   $('smList').addEventListener('change', (e) => {
     const d = e.target.dataset;

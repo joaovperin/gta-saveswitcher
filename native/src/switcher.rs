@@ -7175,7 +7175,8 @@ impl SaveSwitcher {
         let repo = Self::repo_input(input)?;
         let builds = self.builds_input(input);
         // Um download traz a config de fábrica. Se o mod já está em uso, vale a de lá.
-        let places = self.mod_places(&self.store.get_config());
+        let cfg = self.store.get_config();
+        let places = self.mod_places(&cfg);
         let settings = if places.iter().any(|(_, c)| Path::new(&c.dir) == Path::new(&cand.dir)) {
             None
         } else {
@@ -7183,7 +7184,11 @@ impl SaveSwitcher {
                 .iter()
                 .find(|m| m.key == key)
                 .and_then(|m| self.library_candidate(m))
-                .or_else(|| places.into_iter().map(|(_, c)| c).filter(|c| c.key == key).max_by_key(|c| c.newest_ms))
+                // Com a mesma data em duas builds, vale a da que está em uso.
+                .or_else(|| {
+                    let used = |l: &LauncherProfile| cfg.selected_launcher_id.as_deref() == Some(l.id.as_str());
+                    places.into_iter().filter(|(_, c)| c.key == key).max_by_key(|(l, c)| (c.newest_ms, used(l))).map(|(_, c)| c)
+                })
         };
         let mut m = crate::mods::import(&self.store.data_dir, &cand, name, &source, settings.as_ref()).map_err(Self::mods_error)?;
         if repo.is_some() || builds.is_some() {
@@ -7475,6 +7480,46 @@ impl SaveSwitcher {
             .arg(crate::mod_updates::releases_url(&repo))
             .spawn()
             .map_err(|e| AppError::from_io(e, "abrir a página de versões", None))?;
+        Ok(())
+    }
+
+    fn catalog_error(e: String) -> AppError {
+        AppError::new("ERR_CATALOG", "Não deu certo com o catálogo", e)
+    }
+
+    /// Os mods que as fontes publicam, pra escolher e instalar.
+    pub fn mod_catalog(&self, live: bool) -> Result<Value, AppError> {
+        let mut v = crate::catalog::list(&self.store.data_dir, live).map_err(Self::catalog_error)?;
+        v["ok"] = json!(true);
+        Ok(v)
+    }
+
+    /// Cadastra, liga, desliga ou tira uma fonte. "message" diz quando um site só deu pra atalho.
+    pub fn change_mod_sources(&self, input: &Value) -> Result<Value, AppError> {
+        use crate::catalog as cat;
+        let data = &self.store.data_dir;
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let mut out = json!({ "ok": true });
+        match text("do") {
+            "add" => {
+                let (s, why) = cat::add(data, text("url"), text("name")).map_err(Self::catalog_error)?;
+                out["source"] = json!(s);
+                out["message"] = json!(why);
+            }
+            "enable" => cat::enable(data, text("id"), input["enabled"] == json!(true)).map_err(Self::catalog_error)?,
+            "remove" => cat::remove(data, text("id")).map_err(Self::catalog_error)?,
+            "restore" => cat::restore(data).map_err(Self::catalog_error)?,
+            _ => return Err(Self::catalog_error("Pedido desconhecido.".into())),
+        }
+        Ok(out)
+    }
+
+    pub fn open_catalog_page(&self, input: &Value) -> Result<(), AppError> {
+        let url = crate::catalog::clean_url(input.get("url").and_then(|v| v.as_str()).unwrap_or("")).map_err(Self::catalog_error)?;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .spawn()
+            .map_err(|e| AppError::from_io(e, "abrir a página", None))?;
         Ok(())
     }
 
