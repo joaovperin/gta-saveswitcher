@@ -559,11 +559,11 @@ pub fn pick_new<'a>(repo: &str, r: &'a Release, wanted: Option<&str>) -> Result<
     let usable: Vec<&Asset> = r
         .assets
         .iter()
-        .filter(|a| [".zip", ".dll", ".asi"].iter().any(|e| a.name.to_lowercase().ends_with(e)))
+        .filter(|a| [".zip", ".dll", ".asi", ".luau"].iter().any(|e| a.name.to_lowercase().ends_with(e)))
         .filter(|a| wanted.map_or(true, |w| a.name == w))
         .collect();
     match usable[..] {
-        [] => Err(format!("A versão {} não tem um .zip, .dll ou .asi pra baixar. Veja na página do mod.", r.version())),
+        [] => Err(format!("A versão {} não tem um .zip, .dll, .asi ou .luau pra baixar. Veja na página do mod.", r.version())),
         [a] => checked(repo, a).map(|(a, sha)| Pick::One(a, sha)),
         _ => Ok(Pick::Many(usable.iter().map(|a| a.name.clone()).collect())),
     }
@@ -718,7 +718,8 @@ fn brings_scripts(from: &Path, unpacked: &Path) -> bool {
     beside.into_iter().flatten().any(|d| !all_files(&d.join("scripts")).is_empty())
 }
 
-/// Põe em `out` o que a biblioteca pode guardar de um pacote baixado: pastas mods/plugins.
+/// Põe em `out` o que a biblioteca pode guardar de um pacote baixado. Um pacote com scripts do
+/// VISE vai inteiro: quem separa é mods::stage_vise.
 pub fn library_layout(repo: &str, unpacked: &Path, out: &Path) -> Result<(), String> {
     let refuse = || "Esse mod também traz scripts do VISE, que a biblioteca não guarda. Instale na build pela página do mod.".to_string();
     if let Some(s) = SOURCES.iter().find(|s| s.repo.eq_ignore_ascii_case(repo)) {
@@ -730,10 +731,6 @@ pub fn library_layout(repo: &str, unpacked: &Path, out: &Path) -> Result<(), Str
             return Err(refuse());
         }
         return files.iter().try_for_each(|(src, rel)| mods::copy_tree(src, &out.join(rel)));
-    }
-    let asi = all_files(unpacked).into_iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi")));
-    if asi.is_some_and(|p| brings_scripts(p.parent().unwrap_or(unpacked), unpacked)) {
-        return Err(refuse());
     }
     mods::copy_tree(unpacked, out)
 }
@@ -1266,11 +1263,10 @@ mod tests {
         assert!(!t.0.join("out/plugins/Kerosene/update.bat").exists());
         assert_eq!(version_of(Path::new(&found[0].dir), k.binary, Some(k), &[]).as_deref(), Some("0.14.5-alpha"));
 
-        // Um pacote com scripts do VISE não cabe na biblioteca, que só guarda mods e plugins.
+        // Um mod com receita se atualiza por ela, e a dele não guarda scripts.
         put(&t.0.join("m/plugins/mirror.asi"), "Mirror Styles 1.0.2 loaded");
         put(&t.0.join("m/scripts/mirror_tracker.luau"), "s");
         assert!(library_layout("Vausito/mirror-styles", &t.0.join("m"), &t.0.join("o2")).unwrap_err().contains("scripts"));
-        assert!(library_layout("quem/sabe", &t.0.join("m"), &t.0.join("o3")).unwrap_err().contains("scripts"));
         put(&t.0.join("n/Rain.dll"), "x");
         library_layout("quem/sabe", &t.0.join("n"), &t.0.join("o4")).unwrap();
         assert_eq!(mods::scan_source(&t.0.join("o4"))[0].key, "mods:rain");

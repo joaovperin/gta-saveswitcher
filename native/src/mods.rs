@@ -9,6 +9,9 @@
 //!   então a config vale pra todas as builds.
 //! - desligado: tira só a DLL/ASI. Configs e pastas ficam; sem a DLL o jogo não carrega o mod.
 //!
+//! Um mod com scripts do VISE (.luau, com ou sem .asi) usa o slot "vise": os arquivos dele ficam em
+//! `plugins\` e `scripts\` a partir da pasta do VISE, e um script vale como uma DLL.
+//!
 //! Nada é apagado se não for cópia exata do que está na biblioteca: o diferente vai para
 //! `.saveswitcher-mods-backup\<data>\` dentro da build.
 
@@ -31,7 +34,7 @@ pub struct ModMeta {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    /// "mods" ou "plugins": em qual pasta da build ele mora.
+    /// "mods", "plugins" ou "vise": em qual pasta da build ele mora.
     pub slot: String,
     /// "<slot>:<nome do arquivo sem extensão>", pra achar o mesmo mod em outra build.
     pub key: String,
@@ -45,6 +48,11 @@ pub struct ModMeta {
     /// Ids das builds em que ele pode entrar. None: em todas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builds: Option<Vec<String>>,
+    /// De qual release veio, e de qual arquivo dela. Um script não traz a versão dentro dele.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
     #[serde(default)]
     pub added_at: String,
     #[serde(default)]
@@ -185,11 +193,36 @@ fn common_prefix(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }
 
+fn is_script(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("luau"))
+}
+
+/// Uma biblioteca de funções do VISE (scripts\lib): só roda se outro script chamar.
+fn is_lib(rel: &Path) -> bool {
+    rel.to_string_lossy().replace('\\', "/").to_lowercase().starts_with("scripts/lib/")
+}
+
+/// O que o jogo carrega: é isto que sai da build quando o mod é desligado.
+pub fn is_code(slot: &str, rel: &Path) -> bool {
+    is_binary(rel) || (slot == "vise" && is_script(rel) && !is_lib(rel))
+}
+
+/// A pasta do VISE que o jogo usa: a que tem a pasta de plugins. No Tequila é a "native".
+pub fn vise_home(build: &Path) -> Option<PathBuf> {
+    let plugins = slot_dir(build, "plugins");
+    let home = plugins.parent()?;
+    let named = plugins.file_name()?.eq_ignore_ascii_case("plugins");
+    (named && (home.join("vise_core.dll").is_file() || home.join("vise.ini").is_file())).then(|| home.to_path_buf())
+}
+
 /// A pasta da build onde fica um mod desse tipo.
 /// Os .asi são carregados pelo VISE, da pasta `plugins_dir` (padrão "plugins") ao lado do
 /// vise.ini / vise_core.dll: na raiz na VODKA, em bin no LARP more better. Uma pasta
 /// plugins solta na raiz de uma build com VISE em bin não é lida por ninguém.
 pub fn slot_dir(build: &Path, slot: &str) -> PathBuf {
+    if slot == "vise" {
+        return vise_home(build).unwrap_or_else(|| build.to_path_buf());
+    }
     if slot != "plugins" {
         return build.join("mods");
     }
@@ -327,6 +360,9 @@ fn fingerprint(dir: &Path, binaries: &[String]) -> String {
 /// O resumo das DLL/ASI de um mod da biblioteca, pra comparar com o que está nas builds.
 pub fn library_fingerprint(data_dir: &Path, m: &ModMeta) -> String {
     let dir = files_dir(data_dir, &m.id);
+    if m.slot == "vise" {
+        return scan_slot(&dir, "vise").pop().map(|c| c.fingerprint).unwrap_or_default();
+    }
     let binaries: Vec<String> = walk(&dir)
         .into_iter()
         .filter(|r| is_binary(r) && r.components().count() == 1)
@@ -338,6 +374,9 @@ pub fn library_fingerprint(data_dir: &Path, m: &ModMeta) -> String {
 /// Os mods soltos dentro de uma pasta mods/plugins: cada DLL/ASI com o que tem o mesmo nome
 /// (o .ini, a pasta) e as pastas de nome parecido (MenyooDX12.dll + menyooStuff).
 pub fn scan_slot(dir: &Path, slot: &str) -> Vec<Candidate> {
+    if slot == "vise" {
+        return scan_vise(dir).into_iter().collect();
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return vec![];
     };
@@ -396,6 +435,117 @@ pub fn scan_slot(dir: &Path, slot: &str) -> Vec<Candidate> {
             }
         })
         .collect()
+}
+
+/// Um mod com scripts, já arrumado por stage_vise: `dir` tem só o que é dele.
+fn scan_vise(dir: &Path) -> Option<Candidate> {
+    let entries: Vec<String> = ["plugins", "scripts"].iter().filter(|d| dir.join(d).is_dir()).map(|d| d.to_string()).collect();
+    let mut code: Vec<PathBuf> = entries.iter().flat_map(|e| walk(&dir.join(e)).into_iter().map(move |r| Path::new(e).join(r))).filter(|r| is_binary(r) || is_script(r)).collect();
+    // O principal primeiro: o .asi, ou o script solto de nome mais curto.
+    code.sort_by_key(|r| (!is_binary(r), is_lib(r), r.components().count(), r.as_os_str().len(), r.clone()));
+    let main = code.first().filter(|r| is_code("vise", r))?;
+    let owner = if main.components().count() > 2 { main.components().nth(1)?.as_os_str() } else { main.file_name()? };
+    let stem = stem_of(&owner.to_string_lossy());
+    let package: serde_json::Value = fs::read(dir.join("mods.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let name = package["name"].as_str().map(str::trim).filter(|n| !n.is_empty() && package["schema"].as_str().is_some_and(|s| s.starts_with("vise."))).map(|n| n.chars().take(60).collect());
+    let binaries: Vec<String> = code.iter().map(|r| r.to_string_lossy().to_string()).collect();
+    let (size_bytes, newest_ms) = measure(dir, &entries);
+    Some(Candidate {
+        key: format!("vise:{stem}"),
+        slot: "vise".into(),
+        name: name.unwrap_or_else(|| owner.to_string_lossy().split('.').next().unwrap_or(&stem).to_string()),
+        dir: dir.to_string_lossy().to_string(),
+        entries,
+        fingerprint: fingerprint(dir, &binaries),
+        binaries,
+        size_bytes,
+        newest_ms,
+    })
+}
+
+/// Arruma em `out` um pacote com scripts do VISE, nas pastas plugins e scripts. false: não tem
+/// scripts, é um mod comum. `theirs` diz se um arquivo de scripts\lib já é do VISE ou de outro.
+pub fn stage_vise(from: &Path, out: &Path, theirs: impl Fn(&str) -> bool) -> Result<bool, String> {
+    const NOT_MOD: [&str; 15] = ["optional", "source", "src", "docs", "doc", "images", "screenshots", "examples", "example", "test", "tests", "tools", "library", "types", "node_modules"];
+    let parts = |r: &Path| -> Vec<String> { r.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect() };
+    let all = walk(from);
+    let useful: Vec<&PathBuf> = all
+        .iter()
+        .filter(|r| {
+            let p = parts(r);
+            let inside = p.iter().position(|d| d == "scripts" || d == "plugins").unwrap_or(p.len() - 1);
+            !p[..inside].iter().any(|d| NOT_MOD.contains(&d.as_str()))
+        })
+        .collect();
+    // Um .luau dentro de plugins ou mods é dado daquele mod, não um script do VISE.
+    let scripts: Vec<&PathBuf> = useful
+        .iter()
+        .copied()
+        .filter(|r| is_script(r) && !parts(r).iter().take_while(|d| *d != "scripts").any(|d| d == "plugins" || d == "mods"))
+        .collect();
+    if scripts.is_empty() {
+        return Ok(false);
+    }
+    let home_of = |r: &Path| -> Option<PathBuf> {
+        let at = parts(r).iter().position(|d| d == "scripts")?;
+        Some(r.components().take(at).collect())
+    };
+    let mut homes: Vec<PathBuf> = scripts.iter().filter_map(|r| home_of(r)).collect();
+    homes.sort_by_key(|h| (h.components().count(), h.clone()));
+    homes.dedup();
+    let mut take: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let home = match homes.first() {
+        Some(h) => {
+            if homes.len() > 1 {
+                return Err("O pacote traz uma versão pra cada build, e não sei qual é a sua. Instale pela página do mod.".into());
+            }
+            take.extend(useful.iter().filter_map(|r| {
+                let rel = r.strip_prefix(h).ok()?;
+                let first = parts(rel).first()?.clone();
+                (rel.components().count() > 1 && (first == "scripts" || first == "plugins")).then(|| ((*r).clone(), Path::new(&first).join(rel.components().skip(1).collect::<PathBuf>())))
+            }));
+            h.clone()
+        }
+        // Os scripts vieram soltos: com eles vão as pastas que eles usam, de nome parecido.
+        None => {
+            let h = scripts.iter().filter_map(|r| r.parent()).min_by_key(|p| p.components().count()).unwrap_or(Path::new("")).to_path_buf();
+            let stems: Vec<String> = scripts.iter().filter(|r| r.parent() == Some(&h)).map(|r| stem_of(&r.file_name().unwrap_or_default().to_string_lossy())).collect();
+            for r in &useful {
+                let Ok(rel) = r.strip_prefix(&h) else { continue };
+                let p = parts(rel);
+                let goes = if p.len() == 1 {
+                    is_script(rel)
+                } else {
+                    p[0] == "lib" || scripts.contains(r) && p[0] != "plugins" || stems.iter().any(|s| common_prefix(s, &p[0]) >= 4)
+                };
+                if goes {
+                    take.push(((*r).clone(), Path::new("scripts").join(rel)));
+                } else if p[0] == "plugins" && p.len() > 1 {
+                    take.push(((*r).clone(), rel.to_path_buf()));
+                }
+            }
+            h
+        }
+    };
+    for r in &useful {
+        let name = r.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        if r.parent() == Some(&home) && name.ends_with(".asi") {
+            take.push(((*r).clone(), Path::new("plugins").join(r.file_name().unwrap_or_default())));
+        } else if name == "vise_core.dll" || is_binary(r) && !take.iter().any(|(t, _)| t == *r) {
+            return Err(format!("O pacote também traz o {}, que não é só um mod do VISE. Instale pela página do mod.", r.display()));
+        }
+    }
+    for (src, rel) in take {
+        if is_lib(&rel) && theirs(&rel.components().skip(2).collect::<PathBuf>().to_string_lossy()) {
+            continue;
+        }
+        copy_file(&from.join(src), &out.join(rel))?;
+    }
+    let package = from.join(&home).join("mods.json");
+    if package.is_file() {
+        copy_file(&package, &out.join("mods.json"))?;
+    }
+    Ok(true)
 }
 
 pub fn scan_build(build: &Path) -> Vec<Candidate> {
@@ -470,6 +620,8 @@ pub fn import(data_dir: &Path, cand: &Candidate, name: Option<&str>, source: &st
                 source: String::new(),
                 repo: None,
                 builds: None,
+                version: None,
+                asset: None,
                 added_at: now.clone(),
                 updated_at: now.clone(),
             }
@@ -527,17 +679,27 @@ pub fn remove(data_dir: &Path, id: &str) -> Result<(), String> {
 
 /// Arquivos novos que o mod criou dentro das pastas dele na build (um preset do Menyoo, por
 /// exemplo) vão pra biblioteca. Retorna quantos.
-fn pull_new_files(lib: &Path, slot: &Path) -> Result<usize, String> {
+fn pull_new_files(lib: &Path, slot: &Path, kind: &str) -> Result<usize, String> {
     let mut n = 0;
+    if kind == "vise" {
+        // plugins e scripts são de todo mundo: do mod são só as pastas dele lá dentro.
+        for d in ["plugins", "scripts"] {
+            n += pull_new_files(&lib.join(d), &slot.join(d), d)?;
+        }
+        return Ok(n);
+    }
     let Ok(rd) = fs::read_dir(lib) else { return Ok(0) };
     for e in rd.flatten() {
         if !e.path().is_dir() {
             continue;
         }
         let name = e.file_name();
+        if kind == "scripts" && name.eq_ignore_ascii_case("lib") {
+            continue;
+        }
         for rel in walk(&slot.join(&name)) {
             let in_lib = lib.join(&name).join(&rel);
-            if !in_lib.exists() && !is_binary(&rel) {
+            if !in_lib.exists() && !is_binary(&rel) && !is_script(&rel) {
                 copy_file(&slot.join(&name).join(&rel), &in_lib)?;
                 n += 1;
             }
@@ -552,8 +714,8 @@ pub fn apply(data_dir: &Path, build: &Path, wanted: &[(ModMeta, bool)]) -> Resul
     let mut r = ApplyReport::default();
     for (m, on) in wanted {
         let lib = files_dir(data_dir, &m.id);
-        if !lib.is_dir() {
-            continue;
+        if !lib.is_dir() || (m.slot == "vise" && vise_home(build).is_none()) {
+            continue; // sem VISE ninguém leria os scripts
         }
         let slot = slot_dir(build, &m.slot);
         let files = walk(&lib);
@@ -567,7 +729,7 @@ pub fn apply(data_dir: &Path, build: &Path, wanted: &[(ModMeta, bool)]) -> Resul
                     r.copied += 1;
                 } else if same_content(&src, &dst) {
                     continue;
-                } else if is_binary(rel) {
+                } else if is_binary(rel) || is_script(rel) {
                     copy_file(&dst, &aside(rel))?;
                     r.kept_aside += 1;
                     copy_file(&src, &dst)?;
@@ -580,11 +742,11 @@ pub fn apply(data_dir: &Path, build: &Path, wanted: &[(ModMeta, bool)]) -> Resul
                     r.copied += 1;
                 }
             }
-            r.pulled += pull_new_files(&lib, &slot)?;
+            r.pulled += pull_new_files(&lib, &slot, &m.slot)?;
             r.on.push(m.name.clone());
         } else {
             let mut touched = false;
-            for rel in files.iter().filter(|r| is_binary(r)) {
+            for rel in files.iter().filter(|r| is_code(&m.slot, r)) {
                 let src = lib.join(rel);
                 let dst = slot.join(rel);
                 if !dst.is_file() {
@@ -599,7 +761,7 @@ pub fn apply(data_dir: &Path, build: &Path, wanted: &[(ModMeta, bool)]) -> Resul
                 touched = true;
             }
             if touched {
-                for rel in files.iter().filter(|r| !is_binary(r)) {
+                for rel in files.iter().filter(|r| !is_binary(r) && !is_script(r)) {
                     let src = lib.join(rel);
                     let dst = slot.join(rel);
                     if dst.is_file() && !same_content(&src, &dst) && mtime(&dst) > mtime(&src) {
@@ -607,7 +769,7 @@ pub fn apply(data_dir: &Path, build: &Path, wanted: &[(ModMeta, bool)]) -> Resul
                         r.pulled += 1;
                     }
                 }
-                r.pulled += pull_new_files(&lib, &slot)?;
+                r.pulled += pull_new_files(&lib, &slot, &m.slot)?;
             }
             r.off.push(m.name.clone());
         }
@@ -615,12 +777,27 @@ pub fn apply(data_dir: &Path, build: &Path, wanted: &[(ModMeta, bool)]) -> Resul
     Ok(r)
 }
 
+/// Tira da build as bibliotecas de scripts de um mod que vai sair da biblioteca. Ficam as que outro
+/// mod também usa e as que foram mexidas.
+pub fn drop_libs(data_dir: &Path, build: &Path, m: &ModMeta) -> Result<(), String> {
+    let Some(home) = vise_home(build).filter(|_| m.slot == "vise") else { return Ok(()) };
+    let lib = files_dir(data_dir, &m.id);
+    let others: Vec<PathBuf> = list(data_dir).iter().filter(|o| o.slot == "vise" && o.id != m.id).map(|o| files_dir(data_dir, &o.id)).collect();
+    for rel in walk(&lib).iter().filter(|r| is_lib(r)) {
+        let dst = home.join(rel);
+        if !others.iter().any(|o| o.join(rel).is_file()) && same_content(&lib.join(rel), &dst) {
+            fs::remove_file(&dst).map_err(|e| err("tirar", &dst, e))?;
+        }
+    }
+    Ok(())
+}
+
 /// Como o mod está numa build: "on" (igual à biblioteca), "differs" (tem, mas outra versão)
 /// ou "off" (não tem a DLL/ASI).
 pub fn status_in(data_dir: &Path, build: &Path, m: &ModMeta) -> &'static str {
     let lib = files_dir(data_dir, &m.id);
     let slot = slot_dir(build, &m.slot);
-    let bins: Vec<PathBuf> = walk(&lib).into_iter().filter(|r| is_binary(r)).collect();
+    let bins: Vec<PathBuf> = walk(&lib).into_iter().filter(|r| is_code(&m.slot, r)).collect();
     if bins.is_empty() {
         return "off";
     }
@@ -637,9 +814,10 @@ pub fn status_in(data_dir: &Path, build: &Path, m: &ModMeta) -> &'static str {
 /// O primeiro arquivo de configuração do mod, se tiver.
 pub fn config_file(data_dir: &Path, m: &ModMeta) -> Option<PathBuf> {
     let lib = files_dir(data_dir, &m.id);
+    let depth = if m.slot == "vise" { 2 } else { 1 };
     walk(&lib)
         .into_iter()
-        .filter(|r| r.components().count() == 1)
+        .filter(|r| r.components().count() == depth)
         .find(|r| is_config(r))
         .map(|r| lib.join(r))
 }
@@ -782,6 +960,63 @@ mod tests {
         assert_eq!(status_in(&data, &other, &m), "differs");
         apply(&data, &other, &[(m.clone(), true)]).unwrap();
         assert_eq!(read(&other.join("mods/VarIableWeather.dll")), "weather v1");
+    }
+
+    #[test]
+    fn script_packages_are_sorted_into_plugins_and_scripts() {
+        let t = temp("scripts");
+        let case = |name: &str, files: &[&str]| {
+            let (z, o) = (t.0.join(name), t.0.join(format!("{name}-out")));
+            files.iter().for_each(|f| put(&z.join(f), f));
+            stage_vise(&z, &o, |lib| lib == "vise_helpers.luau").map(|yes| (yes, walk(&o).iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect::<Vec<_>>(), scan_vise(&o).map(|c| c.key)))
+        };
+        let key = |k: &str| Some(format!("vise:{k}"));
+        let (_, files, k) = case("loose", &["helpme.luau", "helpme/ring.opus", "README.md", "images/a.png"]).unwrap();
+        assert_eq!((files, k), (vec!["scripts/helpme/ring.opus".to_string(), "scripts/helpme.luau".into()], key("helpme")));
+        let (_, files, k) = case("both", &["p/bin/plugins/karma.asi", "p/bin/scripts/adjust.luau", "p/bin/scripts/lib/mine.luau", "p/bin/scripts/lib/vise_helpers.luau", "p/source/x.luau"]).unwrap();
+        assert_eq!((files, k), (vec!["plugins/karma.asi".to_string(), "scripts/adjust.luau".into(), "scripts/lib/mine.luau".into()], key("karma")));
+        let (_, _, k) = case("two", &["scripts/epilogue_vi.luau", "scripts/epilogue_vi_tomas.luau", "library/x.cpp"]).unwrap();
+        assert_eq!(k, key("epilogue_vi"));
+        let (_, _, k) = case("folder", &["scripts/gyro/main.luau"]).unwrap();
+        assert_eq!(k, key("gyro"));
+        assert!(!case("common", &["plugins/a.asi", "plugins/a/data.luau"]).unwrap().0, "script dentro de plugins é dado do mod");
+        assert!(case("many", &["larp/scripts/a.luau", "vodka/scripts/a.luau"]).is_err());
+        assert!(case("bundle", &["scripts/a.luau", "vise_core.dll"]).is_err());
+    }
+
+    #[test]
+    fn a_script_mod_is_turned_on_and_off() {
+        let t = temp("script-on");
+        // Como no Tequila: a raiz aponta os plugins pra pasta do VISE que o jogo usa.
+        let b = t.0.join("b");
+        put(&b.join("vise.ini"), "plugins_dir = native\\plugins");
+        put(&b.join("native/vise_core.dll"), "v");
+        put(&b.join("native/scripts/outro/dele.json"), "{}");
+        let z = t.0.join("z");
+        put(&z.join("scripts/rain.luau"), "1");
+        put(&z.join("scripts/rain/a.wav"), "a");
+        put(&z.join("scripts/lib/rain_lib.luau"), "l");
+        stage_vise(&z, &t.0.join("s"), |_| false).unwrap();
+        let data = t.0.join("data");
+        let m = import(&data, &scan_vise(&t.0.join("s")).unwrap(), None, "x", None).unwrap();
+        let s = b.join("native/scripts");
+        apply(&data, &b, &[(m.clone(), true)]).unwrap();
+        assert_eq!(status_in(&data, &b, &m), "on");
+        assert!(s.join("rain/a.wav").is_file() && s.join("lib/rain_lib.luau").is_file());
+        put(&s.join("rain/novo.json"), "{}");
+        apply(&data, &b, &[(m.clone(), false)]).unwrap();
+        assert_eq!(status_in(&data, &b, &m), "off");
+        assert!(!s.join("rain.luau").exists() && s.join("lib/rain_lib.luau").is_file());
+        let lib = files_dir(&data, &m.id);
+        assert!(lib.join("scripts/rain/novo.json").is_file() && !lib.join("scripts/outro").exists(), "só o que é dele volta");
+        put(&s.join("lib/vise_helpers.luau"), "do VISE");
+        drop_libs(&data, &b, &m).unwrap();
+        assert!(!s.join("lib/rain_lib.luau").exists() && s.join("lib/vise_helpers.luau").is_file());
+        // Sem VISE não há quem leia.
+        let c = t.0.join("c");
+        fs::create_dir_all(&c).unwrap();
+        apply(&data, &c, &[(m, true)]).unwrap();
+        assert!(!c.join("scripts").exists());
     }
 
     #[test]

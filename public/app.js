@@ -807,7 +807,7 @@ function openConfirm({ title, text = '', details = [], options = [], nameFor = n
 // ===========================================================================
 // MODS
 // ===========================================================================
-const SLOT_LABEL = { mods: 'pasta mods', plugins: 'plugins (.asi)' };
+const SLOT_LABEL = { mods: 'pasta mods', plugins: 'plugins (.asi)', vise: 'pasta do VISE (plugins e scripts)' };
 const modOn = (p, m) => Boolean(p.mods?.[m.id] ?? m.defaultOn);
 const buildName = (id) => builds().find((b) => b.id === id)?.name || id;
 const updateOf = (key) => (modUpdates || []).find((u) => u.key === key);
@@ -1248,7 +1248,7 @@ async function scanMods(body, title, only = null) {
 }
 
 function openFound(list, title) {
-  if (!list.length) { toast('Não achei nenhum mod ali', 'Procuro arquivos .dll e .asi (e o que vem junto com eles).', 'warn'); return; }
+  if (!list.length) { toast('Não achei nenhum mod ali', 'Procuro arquivos .dll, .asi e .luau (e o que vem junto com eles).', 'warn'); return; }
   const same = (c) => c.libraryId && c.places.every((pl) => pl.fingerprint === c.libraryFingerprint);
   const known = list.filter(same).map((c) => c.name);
   // Entra só onde já está. Um mod que veio de fora vai pra build em uso, até a pessoa abrir pras outras.
@@ -1289,7 +1289,7 @@ function renderScan() {
       ? `<select data-scan-pick="${i}" data-k="sp-${i}">${c.places.map((pl, j) => `<option value="${j}" ${j === c.pick ? 'selected' : ''}>Versão de ${esc(pl.launcherName)}</option>`).join('')}</select>`
       : '<span></span>';
     const note = !c.isNew ? 'Já está na biblioteca, mas esta versão é diferente. Marque pra trocar.'
-      : c.fromVise ? 'Este vem junto com o VISE' : `${place.entries.join(', ')} · ${place.formattedSize}`;
+      : c.fromVise ? 'Este vem junto com o VISE' : `${(c.slot === 'vise' ? place.binaries.map((b) => b.split('\\').pop()) : place.entries).slice(0, 6).join(', ')} · ${place.formattedSize}`;
     return `
       <div class="scan-item ${c.on ? 'on' : ''}">
         <label class="scan-top">
@@ -1319,7 +1319,7 @@ async function importScanned() {
     const place = c.places[c.pick];
     const r = await api('/api/mods/import', {
       method: 'POST',
-      body: { dir: place.dir, key: c.key, sourceLabel: place.launcherName, repo: c.repo, builds: c.builds },
+      body: { dir: place.dir, key: c.key, sourceLabel: place.launcherName, version: c.version, asset: c.asset, repo: c.repo, builds: c.builds },
       busy: `Guardando ${c.name} (${i + 1} de ${picks.length})…`,
       onError: (e) => { failed = e; }
     });

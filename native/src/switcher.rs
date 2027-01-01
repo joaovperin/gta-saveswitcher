@@ -6982,7 +6982,7 @@ impl SaveSwitcher {
                 let lib = crate::mods::files_dir(data, &m.id);
                 let binaries: Vec<String> = crate::mods::walk(&lib)
                     .into_iter()
-                    .filter(|r| crate::mods::is_binary(r))
+                    .filter(|r| crate::mods::is_code(&m.slot, r))
                     .map(|r| r.to_string_lossy().to_string())
                     .collect();
                 let present_in: Vec<&str> = dirs
@@ -7074,6 +7074,7 @@ impl SaveSwitcher {
         let github = Self::repo_input(input)?.filter(|r| !r.is_empty());
         let source_path = input.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
         let mut from = "Pasta escolhida".to_string();
+        let mut release: Option<String> = None;
         if github.is_some() || !source_path.is_empty() {
             // O que chegou antes já foi copiado pra biblioteca (ou a pessoa desistiu).
             let arriving = crate::mods::library_dir(data).join(".chegando");
@@ -7083,7 +7084,10 @@ impl SaveSwitcher {
             if let Some(repo) = &github {
                 let wanted = input.get("asset").and_then(|v| v.as_str());
                 match self.fetch_mod(repo, wanted, &dest)? {
-                    Ok(version) => from = format!("{repo} {version}"),
+                    Ok(version) => {
+                        from = format!("{repo} {version}");
+                        release = Some(version);
+                    }
                     Err(names) => return Ok(json!({ "repo": repo, "choose": names })),
                 }
                 dir = dest;
@@ -7094,8 +7098,11 @@ impl SaveSwitcher {
             if !dir.is_dir() {
                 return Err(AppError::new("ERR_PATH_NOT_FOUND", "Pasta não encontrada", format!("\"{}\" não existe.", source_path)).with_status(404));
             }
-            for c in crate::mods::scan_source(&dir) {
-                found.push((None, c));
+            let staged = arriving.join("vise");
+            if self.stage_vise(&cfg, &library, &dir, &staged).map_err(Self::mods_error)? {
+                found.extend(crate::mods::scan_slot(&staged, "vise").into_iter().map(|c| (None, c)));
+            } else {
+                found.extend(crate::mods::scan_source(&dir).into_iter().map(|c| (None, c)));
             }
         } else {
             for l in &cfg.launchers {
@@ -7104,7 +7111,9 @@ impl SaveSwitcher {
                     continue;
                 }
                 for c in crate::mods::scan_build(Path::new(d)) {
-                    found.push((Some(l), c));
+                    if !self.is_from_scripts(&library, &c) {
+                        found.push((Some(l), c));
+                    }
                 }
             }
         }
@@ -7152,6 +7161,8 @@ impl SaveSwitcher {
                     "versions": versions,
                     "libraryId": lib.map(|m| m.id.clone()),
                     "repo": repo,
+                    "version": release,
+                    "asset": input.get("asset").and_then(|v| v.as_str()),
                     "libraryFingerprint": lib_fp
                 })
             })
@@ -7191,6 +7202,12 @@ impl SaveSwitcher {
                 })
         };
         let mut m = crate::mods::import(&self.store.data_dir, &cand, name, &source, settings.as_ref()).map_err(Self::mods_error)?;
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).map(String::from);
+        if m.slot == "vise" {
+            m.version = text("version");
+            m.asset = text("asset");
+            crate::mods::save(&self.store.data_dir, &m).map_err(Self::mods_error)?;
+        }
         if repo.is_some() || builds.is_some() {
             if repo.is_some() {
                 m.repo = Self::unless_known(&m.key, repo);
@@ -7266,6 +7283,7 @@ impl SaveSwitcher {
                 continue;
             }
             let r = crate::mods::apply(&self.store.data_dir, Path::new(d), &[(m.clone(), false)]).map_err(Self::mods_error)?;
+            crate::mods::drop_libs(&self.store.data_dir, Path::new(d), &m).map_err(Self::mods_error)?;
             if r.removed > 0 {
                 builds += 1;
             }
@@ -7334,14 +7352,44 @@ impl SaveSwitcher {
     /// Onde um mod está nas builds.
     fn mod_places(&self, cfg: &AppConfig) -> Vec<(LauncherProfile, crate::mods::Candidate)> {
         let mut out = Vec::new();
+        let library = crate::mods::list(&self.store.data_dir);
         for l in &cfg.launchers {
             let d = l.launcher_dir.trim();
             if d.is_empty() || !Path::new(d).is_dir() {
                 continue;
             }
-            out.extend(crate::mods::scan_build(Path::new(d)).into_iter().map(|c| (l.clone(), c)));
+            out.extend(crate::mods::scan_build(Path::new(d)).into_iter().filter(|c| !self.is_from_scripts(&library, c)).map(|c| (l.clone(), c)));
         }
         out
+    }
+
+    /// O .asi achado numa build é a parte de um mod com scripts que já está na biblioteca?
+    fn is_from_scripts(&self, library: &[crate::mods::ModMeta], c: &crate::mods::Candidate) -> bool {
+        c.slot == "plugins"
+            && library.iter().filter(|m| m.slot == "vise").any(|m| {
+                let lib = crate::mods::files_dir(&self.store.data_dir, &m.id).join("plugins");
+                c.binaries.iter().any(|b| lib.join(b).is_file())
+            })
+    }
+
+    /// Separa um pacote com scripts do VISE. false: é um mod comum.
+    fn stage_vise(&self, cfg: &AppConfig, library: &[crate::mods::ModMeta], from: &Path, to: &Path) -> Result<bool, String> {
+        use crate::mods;
+        let homes: Vec<PathBuf> = cfg.launchers.iter().filter_map(|l| mods::vise_home(Path::new(l.launcher_dir.trim()))).collect();
+        let ours: Vec<PathBuf> = library.iter().filter(|m| m.slot == "vise").map(|m| mods::files_dir(&self.store.data_dir, &m.id)).collect();
+        let has = |dirs: &[PathBuf], name: &str| dirs.iter().any(|d| d.join("scripts/lib").join(name).is_file());
+        if !mods::stage_vise(from, to, |name| has(&homes, name) && !has(&ours, name))? {
+            return Ok(false);
+        }
+        for c in mods::scan_slot(to, "vise") {
+            for m in library.iter().filter(|m| m.slot == "plugins") {
+                let dir = mods::files_dir(&self.store.data_dir, &m.id);
+                if c.binaries.iter().filter_map(|b| b.strip_prefix("plugins\\")).any(|b| dir.join(b).is_file()) {
+                    return Err(format!("\"{}\" já está na biblioteca, mas sem os scripts. Tire ele de lá e instale de novo pra guardar tudo junto.", m.name));
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// A cópia da biblioteca, vista como a pasta mods/plugins de uma build.
@@ -7432,6 +7480,7 @@ impl SaveSwitcher {
                 .map(|(l, c)| (l, Self::candidate_version(c, recipe, list)))
                 .collect();
             let have = match lib {
+                Some(m) if m.slot == "vise" => m.version.clone(),
                 Some(m) => self.library_candidate(m).and_then(|c| Self::candidate_version(&c, recipe, list)),
                 None => Self::oldest(here.iter().filter_map(|(_, v)| v.clone())),
             };
@@ -7558,6 +7607,9 @@ impl SaveSwitcher {
         let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let cfg = self.store.get_config();
         let lib = crate::mods::list(&self.store.data_dir).into_iter().find(|m| m.key == key);
+        if let Some(m) = lib.as_ref().filter(|m| m.slot == "vise") {
+            return self.update_script_mod(m);
+        }
         let binary = lib
             .as_ref()
             .and_then(|m| self.library_candidate(m))
@@ -7585,6 +7637,41 @@ impl SaveSwitcher {
         })();
         let _ = fs::remove_dir_all(&tmp);
         result
+    }
+
+    /// Um mod com scripts é trocado inteiro na biblioteca, com a config que já estava em uso. A build
+    /// escolhida já muda; as outras, no próximo Jogar.
+    fn update_script_mod(&self, m: &crate::mods::ModMeta) -> Result<Value, AppError> {
+        let fail = Self::mod_update_error;
+        let repo = crate::mod_updates::repo_of(&m.key, m.repo.as_deref());
+        if repo.is_empty() {
+            return Err(fail("Esse mod não tem repositório cadastrado.".into()));
+        }
+        let cfg = self.store.get_config();
+        self.fail_if_game_running(&cfg)?;
+        let mut r = self.scan_mods(&json!({ "repo": repo }))?;
+        if let Some(names) = r["choose"].as_array() {
+            // O mesmo arquivo de antes, que só muda o número no nome.
+            let same = |n: &str| n.chars().filter(|c| !c.is_ascii_digit() && *c != '.').collect::<String>();
+            let before = m.asset.as_deref().map(same);
+            let hits: Vec<&str> = names.iter().filter_map(|n| n.as_str()).filter(|n| before.as_deref() == Some(same(n).as_str())).collect();
+            let [one] = hits[..] else {
+                return Err(fail("Não sei qual arquivo da versão nova é o seu. Instale de novo pelo repositório.".into()));
+            };
+            r = self.scan_mods(&json!({ "repo": repo, "asset": one }))?;
+        }
+        let none = vec![];
+        let c = r["candidates"].as_array().unwrap_or(&none).iter().find(|c| c["key"] == json!(m.key));
+        let c = c.ok_or_else(|| fail("O pacote da versão nova não tem esse mod onde eu esperava.".into()))?;
+        let place = &c["places"][0];
+        let new = self.import_mod(&json!({ "dir": place["dir"], "key": m.key, "sourceLabel": place["launcherName"], "version": c["version"], "asset": c["asset"] }))?;
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pid) = &cfg.selected_profile_id {
+            self.apply_mods_unlocked(&cfg, pid, false)?;
+        }
+        let on = |l: &&LauncherProfile| crate::mods::status_in(&self.store.data_dir, Path::new(l.launcher_dir.trim()), &new) == "on";
+        let builds: Vec<String> = cfg.launchers.iter().filter(on).map(|l| l.name.clone()).collect();
+        Ok(json!({ "name": new.name, "from": m.version, "to": new.version, "builds": builds, "failed": [], "files": 0 }))
     }
 
     /// Um .zip vira a pasta com o conteúdo; uma DLL/ASI solta vai pra pasta com o nome dela.
