@@ -315,24 +315,45 @@ input.deck-in, select.deck-in { width: 170px; flex: none; }
     linear-gradient(160deg, #13111c, #0a0a10 60%);
   isolation: isolate;
 }
-.stage-photos { position: absolute; inset: 0; z-index: -2; }
-.stage-photos img {
-  position: absolute; inset: 0; width: 100%; height: 100%;
-  object-fit: cover; object-position: center 30%;
-  opacity: 0;
-  transform: scale(1.06);
-  transition: opacity 1.6s ease, transform 12s linear;
-}
-.stage-photos img.on { opacity: 1; transform: scale(1); }
-.stage.has-photo::before {
-  content: ''; position: absolute; inset: 0; z-index: -1;
+/* Fotos: atrás da tela Jogar inteira, sem cortar. Onde a forma da janela é outra, a sobra é a própria foto borrada. */
+.app { isolation: isolate; }
+.stage-photos { position: fixed; inset: 0; z-index: -1; opacity: 0; visibility: hidden; transition: opacity .4s ease, visibility 0s .4s; }
+.app.has-photo:has(#view-play.active) .stage-photos { opacity: 1; visibility: visible; transition: opacity .4s ease; }
+.stage-photos .photo { position: absolute; inset: 0; overflow: hidden; opacity: 0; transition: opacity 1.6s ease; }
+.stage-photos .photo.on { opacity: 1; }
+.stage-photos img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.stage-photos img.fill { inset: -40px; width: calc(100% + 80px); height: calc(100% + 80px); object-fit: cover; filter: blur(28px) brightness(.55); }
+.stage-photos::after {
+  content: ''; position: absolute; inset: 0;
   background:
-    linear-gradient(90deg, rgba(7, 7, 11, .92) 0%, rgba(7, 7, 11, .72) 38%, rgba(7, 7, 11, .25) 62%, rgba(7, 7, 11, .7) 100%),
-    linear-gradient(0deg, rgba(7, 7, 11, .75), transparent 45%),
-    color-mix(in srgb, var(--accent) 14%, transparent);
+    linear-gradient(90deg, rgba(7, 7, 11, .78) 0%, rgba(7, 7, 11, .45) 42%, rgba(7, 7, 11, .1) 68%, rgba(7, 7, 11, .25) 100%),
+    linear-gradient(0deg, rgba(7, 7, 11, .7), transparent 42%);
+  transition: opacity .35s ease;
 }
+.app.has-photo .stage { border-color: transparent; background: none; }
+.app.has-photo .ptile { backdrop-filter: blur(16px); background-color: rgba(10, 10, 16, .6); }
+.app.has-photo .bottombar { backdrop-filter: blur(14px); }
+
+/* Só a foto: o resto da tela sai da frente. */
+.app > :not(.stage-photos):not(.peek-bar) { transition: opacity .3s ease; }
+body.peek .app > :not(.stage-photos):not(.peek-bar) { opacity: 0; pointer-events: none; }
+body.peek .stage-photos { cursor: pointer; }
+body.peek .stage-photos::after { opacity: 0; }
+body.peek .stage-photos .photo { transition-duration: .35s; }
+.peek-bar {
+  position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 5;
+  display: none; align-items: center; gap: 14px;
+  padding: 8px 14px; border-radius: 999px;
+  background: rgba(7, 7, 11, .6); border: 1px solid var(--line); backdrop-filter: blur(14px);
+  font-size: 13px;
+}
+body.peek .peek-bar { display: flex; }
+.peek-bar button { padding: 4px 10px; border-radius: 999px; font-weight: 700; }
+.peek-bar button:hover { background: rgba(255, 255, 255, .1); }
+.peek-open { display: none; }
+.app.has-photo .peek-open { display: inline-flex; }
 .stage-sky { position: absolute; inset: auto 0 0 0; height: 55%; z-index: -1; pointer-events: none; opacity: .55; }
-.stage.has-photo .stage-sky { opacity: .2; }
+.app.has-photo .stage-sky { display: none; }
 .stage-sky i {
   position: absolute; left: -10%; right: -10%;
   height: 2px; border-radius: 2px;

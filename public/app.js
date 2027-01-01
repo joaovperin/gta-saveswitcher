@@ -600,22 +600,38 @@ let photoTimer = null, photoIdx = 0, photoList = '';
 function renderPhotos() {
   const list = S.photos || [];
   const key = list.join('|');
-  const box = $('stagePhotos');
-  $('stage').classList.toggle('has-photo', list.length > 0);
+  $('app').classList.toggle('has-photo', list.length > 0);
+  if (!list.length) peek(false);
   if (key === photoList) return;
   photoList = key;
-  clearInterval(photoTimer);
   const order = [...list].sort(() => Math.random() - 0.5);
-  box.innerHTML = order.map((n) => `<img alt="" src="/img/${encodeURIComponent(n)}" loading="lazy" />`).join('');
-  const imgs = [...box.querySelectorAll('img')];
-  if (!imgs.length) return;
-  photoIdx = 0;
-  const show = () => {
-    imgs.forEach((im, i) => im.classList.toggle('on', i === photoIdx));
-    photoIdx = (photoIdx + 1) % imgs.length;
-  };
-  requestAnimationFrame(show);
-  if (imgs.length > 1) photoTimer = setInterval(() => { if (!calm) show(); }, 12000);
+  $('stagePhotos').innerHTML = order.map((n) => `<div class="photo"><img alt="" src="/img/${encodeURIComponent(n)}" loading="lazy" /></div>`).join('');
+  $('stagePhotos').querySelectorAll('img').forEach((im) => im.addEventListener('load', () => fillAround(im)));
+  requestAnimationFrame(() => showPhoto(0));
+}
+
+/** A foto aparece inteira. Se a janela tem outra forma, a mesma foto borrada preenche a sobra. */
+function fillAround(im) {
+  const off = Math.abs((im.naturalWidth / im.naturalHeight) / (innerWidth / innerHeight) - 1) > 0.005;
+  const fill = im.parentElement.querySelector('.fill');
+  if (off && !fill) im.insertAdjacentHTML('beforebegin', `<img class="fill" alt="" src="${im.src}" />`);
+  else if (!off && fill) fill.remove();
+}
+
+function showPhoto(i) {
+  const all = [...$('stagePhotos').children];
+  clearInterval(photoTimer);
+  if (!all.length) return;
+  photoIdx = (i + all.length) % all.length;
+  all.forEach((el, n) => el.classList.toggle('on', n === photoIdx));
+  $('peekCount').textContent = `${photoIdx + 1} de ${all.length}`;
+  if (all.length > 1) photoTimer = setInterval(() => { if (!calm) showPhoto(photoIdx + 1); }, 12000);
+}
+
+/** Esconde a tela e deixa só a foto. */
+const peeking = () => document.body.classList.contains('peek');
+function peek(on) {
+  document.body.classList.toggle('peek', on && currentTab === 'play' && (S.photos || []).length > 0);
 }
 
 // Jogar / Só aplicar, com a tela de "preparando".
@@ -1913,7 +1929,19 @@ function wire() {
   document.querySelectorAll('.tab[data-tab]').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)));
   window.addEventListener('resize', moveInk);
   document.querySelectorAll('[data-close-modal]').forEach((b) => b.addEventListener('click', () => closeModal(b.dataset.closeModal)));
+  $('btnPeek').addEventListener('click', () => peek(true));
+  $('peekPrev').addEventListener('click', () => showPhoto(photoIdx - 1));
+  $('peekNext').addEventListener('click', () => showPhoto(photoIdx + 1));
+  $('peekClose').addEventListener('click', () => peek(false));
+  $('stagePhotos').addEventListener('click', () => peek(false));
+  window.addEventListener('resize', () => $('stagePhotos').querySelectorAll('img:not(.fill)').forEach((im) => { if (im.naturalWidth) fillAround(im); }));
   document.addEventListener('keydown', (e) => {
+    if (peeking() && e.key !== 'F11') {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') showPhoto(photoIdx + (e.key === 'ArrowLeft' ? -1 : 1));
+      else peek(false);
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'Escape') {
       const open = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')].pop();
       if (open) closeModal(open.id);
@@ -2449,7 +2477,7 @@ boot();
 // ===========================================================================
 // Controle (DualSense / Xbox / controle virtual do Apollo)
 // Direcional ou analógico anda, A aperta, B volta, Y abre as opções do perfil,
-// L1/R1 trocam de aba (o direcional não passa por elas), X joga, analógico direito rola.
+// L1/R1 trocam de aba (o direcional não passa por elas), X joga, R2 mostra só as fotos, analógico direito rola.
 // O Start fica livre: Start + Select + L1 + R1 é o atalho de sair do Moonlight, e abria o jogo sem querer.
 // ===========================================================================
 (function gamepad() {
@@ -2619,6 +2647,13 @@ boot();
     const b = (i) => pads.some((p) => p.buttons[i]?.pressed);
     const ax = (i) => pads.reduce((v, p) => (Math.abs(p.axes[i] || 0) > Math.abs(v) ? p.axes[i] : v), 0);
     const lx = ax(0), ly = ax(1), ry = ax(3);
+    if (peeking()) { // só a foto na tela: os lados trocam, o resto volta
+      edge('left', b(14) || lx < -0.6, now, () => showPhoto(photoIdx - 1), true);
+      edge('right', b(15) || lx > 0.6, now, () => showPhoto(photoIdx + 1), true);
+      [['a', 0], ['b', 1], ['x', 2], ['y', 3], ['lb', 4], ['rb', 5], ['r2', 7]].forEach(([name, i]) => edge(name, b(i), now, () => peek(false), false));
+      return;
+    }
+    edge('r2', b(7), now, () => { if (scope() === document) peek(true); }, false);
     edge('up', b(12) || ly < -0.6, now, () => move(0, -1), true);
     edge('down', b(13) || ly > 0.6, now, () => move(0, 1), true);
     edge('left', b(14) || lx < -0.6, now, () => move(-1, 0), true);
