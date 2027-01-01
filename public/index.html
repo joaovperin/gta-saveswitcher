@@ -38,6 +38,8 @@
   </svg>
 
   <div class="app" id="app">
+    <div class="stage-photos" id="stagePhotos"></div>
+    <div class="peek-bar"><button id="peekPrev" tabindex="-1" aria-label="Foto anterior">‹</button><span id="peekCount"></span><button id="peekNext" tabindex="-1" aria-label="Próxima foto">›</button><button id="peekClose" tabindex="-1">Voltar <kbd class="pad-only" data-pad="b">B</kbd></button></div>
     <!-- ===== TOPO ===== -->
     <header class="topbar">
       <div class="brand">
@@ -67,7 +69,7 @@
       <!-- ===== JOGAR ===== -->
       <section class="view active" id="view-play">
         <div class="stage" id="stage">
-          <div class="stage-photos" id="stagePhotos"></div><div class="stage-sky"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="stage-sky"><i></i><i></i><i></i><i></i><i></i></div>
           <div class="stage-empty hidden" id="stageEmpty">
             <h1>Bora começar</h1>
             <p>Crie um perfil a partir de um save que você já tem, ou importe um .zip exportado antes.</p>
@@ -77,7 +79,7 @@
             </div>
           </div>
           <div class="stage-info" id="stageInfo">
-            <div class="eyebrow"><span id="stageEyebrow">Perfil</span><span class="flag hidden" id="stageFlag"></span></div>
+            <div class="eyebrow"><span id="stageEyebrow">Perfil</span><span class="flag hidden" id="stageFlag"></span><button class="btn ghost small peek-open" id="btnPeek">Ver fotos <kbd class="pad-only" data-pad="r2">R2</kbd></button></div>
             <h1 class="stage-name" id="stageName">—</h1>
             <p class="stage-desc" id="stageDesc"></p>
             <div class="stats">
